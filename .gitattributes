@@ -1,0 +1,7 @@
+# Shell scripts are executed on the Linux host (ai-sandbox.sh,
+# ai-sandbox-remote.sh, vscode-connect.sh, drop-in profiles, tests) and must
+# keep LF endings in the working tree. With core.autocrlf=true a Windows
+# checkout otherwise hands out CRLF copies, and a manual scp/install of a
+# profile then fails on the host with: line N: $'\r': command not found
+# (ai-sandbox.ps1 is unaffected: it uploads through ConvertTo-LfBase64).
+*.sh text eol=lf

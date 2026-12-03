@@ -57,9 +57,20 @@ profile_deepseek_credentials() {
   [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
   model="${DEEPSEEK_MODEL:-deepseek-v4-pro}"
   small="${DEEPSEEK_SMALL_MODEL:-deepseek-flash}"
+  # Claude Code has no metadata for a non-Anthropic model ID, so it warns that
+  # it "assumes a context window of 1m" and defaults max output to 32k. Both
+  # are wrong to leave implicit: DeepSeek documents 1M context and 384K output
+  # (api-docs.deepseek.com/quick_start/pricing), and Claude Code caps an
+  # unresolved ID at 128000 output tokens whatever it is told. Declaring both
+  # silences the warning and lifts output 4x.
+  ctx="${DEEPSEEK_CONTEXT_TOKENS:-1000000}"
+  out="${DEEPSEEK_MAX_OUTPUT_TOKENS:-128000}"
   for v in "$model" "$small"; do
     # names only, so a config value can never break out of the JSON string
     [[ "$v" =~ ^[A-Za-z0-9_.:/-]+(\[1m\])?$ ]] || die "invalid DeepSeek model name '$v'"
+  done
+  for v in "$ctx" "$out"; do
+    [[ "$v" =~ ^[0-9]{1,9}$ ]] || die "DEEPSEEK_CONTEXT_TOKENS / DEEPSEEK_MAX_OUTPUT_TOKENS must be plain token counts"
   done
   tmp="$(mktemp)"
   cat > "$tmp" <<EOF
@@ -71,7 +82,9 @@ profile_deepseek_credentials() {
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "$model",
     "ANTHROPIC_DEFAULT_SONNET_MODEL": "$model",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "$small",
-    "CLAUDE_CODE_SUBAGENT_MODEL": "$small"
+    "CLAUDE_CODE_SUBAGENT_MODEL": "$small",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "$ctx",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "$out"
   }
 }
 EOF
