@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
 echo "vzdump $*" >> "$MOCK_T/calls.log"
 [ "$1" = path ] && echo /dev/mock-thin-$RANDOM
+# MOCK_DUMPDIR=<dir>: write an archive (and its log) there, named and
+# announced like real vzdump; a sequence number keeps names unique and ordered
+if [ -n "${MOCK_DUMPDIR:-}" ]; then
+  n=$(( $(cat "$MOCK_T/vzdump.seq" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$MOCK_T/vzdump.seq"
+  a="$MOCK_DUMPDIR/vzdump-lxc-$1-2026_12_12-10_00_$(printf '%02d' "$n").tar.zst"
+  mkdir -p "$MOCK_DUMPDIR"; echo "archive $n" > "$a"; echo "log $n" > "${a%.tar.zst}.log"
+  echo "INFO: creating vzdump archive '$a'"
+fi
 exit 0

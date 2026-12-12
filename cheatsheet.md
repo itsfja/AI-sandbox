@@ -16,6 +16,10 @@ cd $HOME\AI-sandbox
 - In VS Code, use the agent the sandbox is for (deepseek and claude:
   **Claude Code**, the ✱ icon). Close any other agent's panel that asks you
   to sign in.
+- **After a rebuild from the Proxmox GUI**, run
+  `.\ai-sandbox.ps1 connect <agent>` before reopening VS Code from its recent
+  list. Every rebuild has a new SSH host key, which `connect` pins; until
+  then VS Code says `Host key verification failed`.
 
 | Command | Does |
 | --- | --- |
@@ -89,7 +93,7 @@ Don't `ssh-add` the desktop key (`~\.ssh\ai-sandbox-pve`): a plain
 
 | Command | Does |
 | --- | --- |
-| `cd /root/AI-sandbox && git pull` | update everything (only once `main`'s CI is green) |
+| `cd /root/AI-sandbox && git pull` | update everything (only once `main`'s CI is green); then `git pull` in `$HOME\AI-sandbox` on the desktop |
 | `/root/ai-sandbox.sh agents` | list the agents |
 | `/root/ai-sandbox.sh status` | every sandbox: state, IP, firewall |
 | `/root/ai-sandbox.sh up <agent>` / `down <agent>` | same as from the desktop |
@@ -109,4 +113,5 @@ There's no Restart: use Stop, then Start.
 | host `/root/.ai-sandbox/profiles/` | drop-in agents (`codex.sh`, `opencode.sh`) |
 | desktop `%USERPROFILE%\.ai-sandbox\desktop.env` | Proxmox address, written by `init` |
 | desktop `~\.ssh\ai-sandbox-pve` | desktop key (opens only the sandbox commands) |
-| desktop `~\.ssh\ai-sandbox` | sandbox key (fetched on first `connect`) |
+| desktop `~\.ssh\ai-sandbox` | sandbox key (fetched on first `connect`, and again if the host's changes) |
+| desktop `~\.ssh\ai-sandbox-<agent>.known_hosts` | the sandbox's pinned SSH host key (rewritten by `connect`, `ssh` and `up`) |

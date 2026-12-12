@@ -15,6 +15,8 @@
 #   ssh     <agent> [cmd]  ssh in with the managed key (or run cmd)
 #   shell   <agent>  root shell inside the CT (pct enter)
 #   ip      <agent>  current IP (empty if not running)
+#   sshinfo <agent>  IP, SSH host key and sandbox public key, for desktop
+#                    scripts that pin the host key (KEY=value lines)
 #   export  <agent>  desktop bundle: keypair + ssh-config (after 'up')
 #   agents           list the agent profiles this script knows
 #   bake             build a golden template (every agent CLI) in a free slot;
@@ -22,7 +24,7 @@
 #   timer [on|off]   weekly `bake` via a systemd timer (BAKE_SCHEDULE); no
 #                    argument shows its schedule, next run and last result
 #   refresh-stub     INTERNAL — re-park a pristine stub onto the new golden
-#   update           self-update from main (previous copy kept as .bak)
+#   update           install main's copy now (previous copy kept as .bak)
 #   hook             INTERNAL — called by the PVE hookscript shim (vmid, phase)
 #   park-deferred    INTERNAL — run by systemd after a GUI Stop (agent, vmid)
 #
@@ -56,7 +58,8 @@
 #                   teardowns are rescue-archived with vzdump first
 #   HARDENED        default-deny agent config (connectors/MCP/auto-approve)
 #                   plus a host-side PVE egress firewall (lan-block)
-#   SELF-UPDATING   build paths sha256-check against main and self-install
+#   SELF-CHECKING   up/bake sha256-check against main and report drift;
+#                   installing it is opt-in (AUTO_UPDATE=on) or `update`
 #
 # Optional: a `provision.sh` beside this script, or <agent>/provision.sh
 # under $STATE_DIR, runs INSIDE the fresh CT after base provisioning.
@@ -212,10 +215,10 @@ check_profile_ctids() {
 SANDBOX_TAG="${SANDBOX_TAG:-ai-sandbox}"   # ownership tag; guard_ct() enforces it
 HOOK_VOL_ID="local:snippets/ai-sandbox-hook.sh"
 HOOK_SNIPPET_DIR="${HOOK_SNIPPET_DIR:-/var/lib/vz/snippets}"
-AUTO_UPDATE="${AUTO_UPDATE:-on}"        # on = build paths self-check against main; off = never check
+AUTO_UPDATE="${AUTO_UPDATE:-check}"     # check = up/bake report when main differs; on = also install it; off = never check
 RAW_URL="${RAW_URL:-https://raw.githubusercontent.com/itsfja/AI-sandbox/main/ai-sandbox.sh}"
 SHARED_LOCK="/run/lock/ai-sandbox.shared.lock"   # template/key/hook setup across instances
-GUARD_STAMP_TTL=600                   # seconds a work-guard pass remains valid
+GUARD_STAMP_TTL=600                   # longest a work-guard pass stays valid, and only while its operation runs
 STORAGE_CFG="${STORAGE_CFG:-/etc/pve/storage.cfg}"  # storage definitions (content/path lookup)
 FW_DIR="${FW_DIR:-/etc/pve/firewall}" # Proxmox firewall config dir (contains cluster.fw & <CTID>.fw)
 PVE_LXC_DIR="${PVE_LXC_DIR:-/etc/pve/lxc}"  # this node's CT configs (read directly; see ct_conf)
@@ -250,14 +253,14 @@ apply_defaults() {
   FORCE="${FORCE:-0}"                  # 1 = skip the work-loss guard prompt (still rescue-archives)
   RESCUE="${RESCUE:-1}"                # 1 = vzdump before an approved guarded teardown
   RESCUE_STORAGE="${RESCUE_STORAGE:-auto}"   # ordered storage IDs; "auto" = first with backup content
-  RESCUE_KEEP="${RESCUE_KEEP:-2}"      # rescue archives of this CT to keep
+  RESCUE_KEEP="${RESCUE_KEEP:-2}"      # rescue archives (made by this script) of this CT to keep; min 1
   AGENT_HARDEN="${AGENT_HARDEN:-on}"   # on = inject the profile's default-deny config
   AGENT_CONNECTORS="${AGENT_CONNECTORS:-off}"     # account/app connectors
   AGENT_MCP="${AGENT_MCP:-off}"                   # MCP servers
   AGENT_AUTO_APPROVE="${AGENT_AUTO_APPROVE:-off}" # auto-approve / YOLO / bypass modes
   FIREWALL="${FIREWALL:-on}"           # on = attach PVE firewall=1 and write per-CT rules
   EGRESS_POLICY="${EGRESS_POLICY:-lan-block}"     # lan-block | strict | off
-  EGRESS_ALLOW="${EGRESS_ALLOW:-}"     # optional comma-separated IPs/CIDRs allowed outbound
+  EGRESS_ALLOW="${EGRESS_ALLOW:-}"     # optional comma-separated IP[/CIDR][:PORT[/udp]] allowed outbound
   EGRESS_DENY="${EGRESS_DENY:-}"       # extra CIDRs lan-block drops: your site's PUBLIC IPv6 range(s)
   MODE="${MODE:-auto}"                 # auto | clone | rebuild - how sessions are built (see spawn_mode)
   TOPUP="${TOPUP:-off}"                # on = re-run the agent's CLI installer on a clone at spawn
@@ -636,24 +639,27 @@ hook_lock() {   # $1 = phase; rc 0 = lock acquired (do the work), rc 1 = passthr
   return 1
 }
 
-# Self-update: the script is installed by hand (curl one-liner), so local
+# Self-check: the script is installed by hand (curl one-liner), so local
 # copies drift silently — bugs fixed on main keep biting a stale host
 # copy (that is literally how #10 went undetected). Design:
-#   * build paths only (`up` and the GUI pre-start hook) self-check
-#     against main (RAW_URL) via a sha256 comparison; status/ip/shell
-#     stay instant and network-free.
-#   * stale -> install the current copy (bash -n validated, previous
-#     copy kept as $0.bak, atomic mv: a concurrently running instance
-#     keeps executing the old inode undisturbed) and re-exec ONCE
-#     (AI_SANDBOX_SELF_UPDATED guard), so the build that noticed the
-#     drift runs current code.
+#   * `up` and `bake` compare the running script's sha256 with main's
+#     (RAW_URL); status/ip/shell and every GUI hook stay network-free.
+#   * AUTO_UPDATE=check (default): a difference is reported, and nothing
+#     is installed. Installing is your decision: an automatic install
+#     would run whatever reaches main (a bad merge, a stolen token) as
+#     root on every host at its next build, unreviewed.
+#   * AUTO_UPDATE=on (opt-in): install the current copy (bash -n
+#     validated, previous copy kept as $0.bak, atomic mv: a concurrently
+#     running instance keeps executing the old inode undisturbed) and
+#     re-exec ONCE (AI_SANDBOX_SELF_UPDATED guard), so the build that
+#     noticed the drift runs current code. Hand edits are overwritten
+#     (they land in the .bak). Even then, the GUI pre-start hook never
+#     fetches or installs anything.
 #   * the check never blocks: an unreachable URL, a timeout, or a
 #     fetched file that fails bash -n all degrade to a warning and the
-#     current (old) script proceeds.
-#   * AUTO_UPDATE=off disables the automatic check entirely; the
-#     `update` subcommand performs the same install explicitly.
-#   * hand-edited local copies are overwritten on build paths (the
-#     edits land in the .bak); patch locally only with AUTO_UPDATE=off.
+#     current script proceeds.
+#   * AUTO_UPDATE=off: no check at all. The `update` subcommand installs
+#     main's copy on demand, whatever AUTO_UPDATE says.
 
 fetch_current_script() {   # $1 = dest path, $2 = curl timeout (s)
   curl -fsSL -m "${2:-15}" "$RAW_URL" > "$1" 2>/dev/null && bash -n "$1"
@@ -684,8 +690,12 @@ script_git_checkout() {   # echoes the checkout root, rc 0 when inside one
   return 1
 }
 
-self_check() {   # "$@" = full original argv; installs + re-execs once if stale
-  [ "$AUTO_UPDATE" = "on" ] || return 0
+self_check() {   # "$@" = full original argv; reports drift, or (AUTO_UPDATE=on) installs + re-execs once
+  case "$AUTO_UPDATE" in
+    check|on) ;;
+    off) return 0 ;;
+    *) echo "warning: AUTO_UPDATE='$AUTO_UPDATE' is not check, on or off; treating it as off" >&2; return 0 ;;
+  esac
   [ -z "${AI_SANDBOX_SELF_UPDATED:-}" ] || return 0
   local repo
   if repo="$(script_git_checkout)"; then
@@ -701,6 +711,12 @@ self_check() {   # "$@" = full original argv; installs + re-execs once if stale
   fi
   if [ "$(sha256sum "$(readlink -f "$0")" | awk '{print $1}')" = "$(sha256sum "$tmp" | awk '{print $1}')" ]; then
     rm -f "$tmp"
+    return 0
+  fi
+  if [ "$AUTO_UPDATE" != "on" ]; then
+    rm -f "$tmp"
+    echo "self-check: this copy differs from main ($RAW_URL); nothing was installed." >&2
+    echo "  review what changed on main, then run: $0 update   (AUTO_UPDATE=off silences this check)" >&2
     return 0
   fi
   bak="$(install_current_script "$tmp")"
@@ -899,8 +915,13 @@ wait_for_ip() {
 # new files, or commits not on any remote. Findings abort the teardown —
 # interactive default-No confirm, fail-closed when unattended — unless
 # FORCE=1. A pass is stamped in /run: the hookscript's pre-stop runs as a
-# separate PVE process WITHOUT the caller's environment, so a fresh stamp
-# is the only way it can know an interactive guard already said yes.
+# separate PVE process WITHOUT the caller's environment, so the stamp is
+# the only way it can know the guard already checked (or got a yes) for
+# the operation whose own pct stop / vzdump fired it. The stamp names that
+# operation's PID and counts only while that process is alive: once the
+# operation ends (or dies), the next teardown checks again, so a pass made
+# by `up` against the OLD container never waves through a `down` of the
+# new one. destroy_sandbox also removes it once the container is gone.
 
 sandbox_work_findings() {   # echoes findings for a running CT; empty = clean
   ct_running || return 0
@@ -990,7 +1011,7 @@ rescue_archive() {   # vzdump the CT to rescue storage before an approved teardo
     return 0
   }
   ct_exists || return 0
-  local storage out archive path dumpdir old
+  local storage out archive
   storage="$(rescue_storage)" || return 1
   echo "rescue: archiving CT $CTID to '$storage' before teardown ..."
   if ! out="$(vzdump "$CTID" --mode stop --storage "$storage" --compress zstd 2>&1)"; then
@@ -1000,23 +1021,62 @@ rescue_archive() {   # vzdump the CT to rescue storage before an approved teardo
   fi
   archive="$(printf '%s\n' "$out" | sed -n "s/.*creating vzdump archive '\([^']*\)'.*/\1/p" | head -n 1)"
   echo "rescue: archive created${archive:+: $archive}"
-  # retention: keep only the newest RESCUE_KEEP archives of this CT
-  path="$(storage_cfg_value "$storage" path)"
-  [ -n "$path" ] || return 0   # e.g. PBS storage manages its own retention
-  dumpdir="$path/dump"
-  ls -1t "$dumpdir"/vzdump-lxc-"$CTID"-*.tar.* 2>/dev/null |
-    tail -n +"$((RESCUE_KEEP + 1))" |
-    while read -r old; do
-      rm -f "$old" "${old%.tar.*}.log"
-      echo "rescue: pruned old archive $(basename "$old")"
-    done
+  # retention: only archives this rescue made count, never another backup
+  # of the CT (yours share the vzdump-lxc-<CTID>-* names). PBS storage
+  # (no archive file) manages its own retention.
+  [ -n "$archive" ] && [ -f "$archive" ] || return 0
+  rescue_prune "$archive"
 }
 
-guard_stamp_ok() {   # true when the last guard pass is fresher than the TTL
+# Rescue archives are listed, oldest first, in $INSTANCE_DIR/rescue-archives;
+# keep the newest RESCUE_KEEP (at least the one just made) and delete older
+# ones with their .log and .notes. A listed archive that is gone or that you
+# protected in the GUI (.protected) leaves the list and is never deleted;
+# a line that is not a vzdump archive of this CT is dropped unread.
+RESCUE_LIST_NAME="rescue-archives"
+rescue_prune() {   # $1 = the archive just made
+  local list="${INSTANCE_DIR}/${RESCUE_LIST_NAME}" keep="$RESCUE_KEEP" f drop
+  local -a live=() kept=()
+  [[ "$keep" =~ ^[0-9]+$ ]] && [ "$keep" -ge 1 ] || keep=1
+  rescue_listed "$1" || return 0
+  mkdir -p "$INSTANCE_DIR"
+  printf '%s\n' "$1" >> "$list"
+  while IFS= read -r f; do
+    rescue_listed "$f" && [ -f "$f" ] && [ ! -e "$f.protected" ] || continue
+    live+=("$f")
+  done < <(awk 'NF && !seen[$0]++' "$list")
+  drop=$(( ${#live[@]} - keep ))
+  for f in "${live[@]}"; do
+    if [ "$drop" -gt 0 ]; then
+      rm -f "$f" "${f%.tar.*}.log" "$f.notes"
+      echo "rescue: pruned old rescue archive $(basename "$f")"
+      drop=$((drop - 1))
+    else
+      kept+=("$f")
+    fi
+  done
+  printf '%s\n' "${kept[@]}" > "$list.tmp" && mv -f "$list.tmp" "$list"
+}
+rescue_listed() {   # $1 = path; a vzdump archive of this CT, in a dump directory
+  case "$1" in
+    */dump/vzdump-lxc-"$CTID"-*.tar.*) [[ "$1" != *..* ]] && [[ "$1" != *$'\n'* ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+# A pass counts only for the operation that made it: the stamp holds that
+# process's PID ($$: the script's own PID, also inside subshells), and is
+# void once the process has exited or the stamp is older than the TTL.
+guard_stamp_write() { printf '%s\n' "$$" > "$GUARD_STAMP" 2>/dev/null || true; }
+clear_guard_stamp() { rm -f "$GUARD_STAMP" 2>/dev/null || true; }
+
+guard_stamp_ok() {   # true while the operation that passed the guard is still running
   [ -f "$GUARD_STAMP" ] || return 1
-  local age
+  local age pid
   age="$(( $(date +%s) - $(stat -c %Y "$GUARD_STAMP" 2>/dev/null || echo 0) ))"
-  [ "$age" -le "$GUARD_STAMP_TTL" ]
+  [ "$age" -le "$GUARD_STAMP_TTL" ] || return 1
+  pid="$(head -n 1 "$GUARD_STAMP" 2>/dev/null)"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
 }
 
 work_guard() {   # $1 = teardown label (up|down|purge|pre-stop); fail-closed
@@ -1027,7 +1087,7 @@ work_guard() {   # $1 = teardown label (up|down|purge|pre-stop); fail-closed
   fi
   findings="$(sandbox_work_findings)"
   if [ -z "$findings" ]; then
-    touch "$GUARD_STAMP" 2>/dev/null || true
+    guard_stamp_write
     return 0
   fi
   echo "work guard ($label): the sandbox holds work that exists nowhere else:" >&2
@@ -1049,9 +1109,9 @@ work_guard() {   # $1 = teardown label (up|down|purge|pre-stop); fail-closed
   fi
   # Approval given. Stamp BEFORE vzdump: its stop-mode stop triggers the
   # pre-stop hook, which must see a fresh stamp to let the backup's stop through.
-  touch "$GUARD_STAMP" 2>/dev/null || true
+  guard_stamp_write
   if ! rescue_archive; then
-    rm -f "$GUARD_STAMP" 2>/dev/null || true
+    clear_guard_stamp
     die "work guard: rescue archive failed - nothing was destroyed. Fix backup storage (RESCUE_STORAGE), or RESCUE=0 to destroy without an archive"
   fi
   return 0
@@ -1091,6 +1151,7 @@ destroy_sandbox() {
     pct destroy "$CTID" --purge
     echo "destroyed CT $CTID"
   fi
+  clear_guard_stamp   # the pass was for the CT just destroyed; a new one gets its own check
 }
 
 # --------------------------- connector & egress hardening --------------------
@@ -1150,6 +1211,30 @@ validate_cidr_or_ip() {   # $1 = token; strict IPv4/IPv6 or CIDR validation (blo
   return 1
 }
 
+# An EGRESS_ALLOW entry: an address or CIDR (every port), or one narrowed
+# to a single port: IPv4 ADDR[/PREFIX]:PORT[/tcp|/udp], IPv6 in brackets,
+# [ADDR[/PREFIX]]:PORT[/tcp|/udp]. An unbracketed IPv6 entry is always an
+# address. Prints "ADDR PORT PROTO" (PORT and PROTO empty for every port);
+# fails on anything else, so nothing but a validated token reaches a .fw.
+parse_allow_entry() {   # $1 = entry
+  local e="$1" addr port="" proto=""
+  if [[ "$e" =~ ^\[([0-9A-Fa-f:/]+)\]:([0-9]{1,5})(/(tcp|udp))?$ ]]; then
+    addr="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"; proto="${BASH_REMATCH[4]:-tcp}"
+    [[ "$addr" == *:* ]] || return 1   # brackets hold an IPv6 address
+  elif [[ "$e" =~ ^([0-9./]+):([0-9]{1,5})(/(tcp|udp))?$ ]]; then
+    addr="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"; proto="${BASH_REMATCH[4]:-tcp}"
+    [[ "$addr" == *.* ]] || return 1
+  else
+    addr="$e"
+  fi
+  validate_cidr_or_ip "$addr" || return 1
+  if [ -n "$port" ]; then
+    port="$((10#$port))"
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+  fi
+  printf '%s %s %s\n' "$addr" "$port" "$proto"
+}
+
 validate_hardening_config() {
   validate_on_off AGENT_HARDEN "$AGENT_HARDEN"
   validate_on_off AGENT_CONNECTORS "$AGENT_CONNECTORS"
@@ -1169,7 +1254,12 @@ validate_hardening_config() {
       IFS="$saved_ifs"
       entry="$(printf '%s' "$entry" | tr -d ' \t')"
       [ -n "$entry" ] || continue
-      validate_cidr_or_ip "$entry" || die "invalid IP/CIDR '$entry' in $var"
+      if [ "$var" = EGRESS_ALLOW ]; then
+        parse_allow_entry "$entry" >/dev/null \
+          || die "invalid entry '$entry' in EGRESS_ALLOW (expected IP or IP/CIDR, optionally with :PORT or :PORT/udp; IPv6 with a port in brackets, e.g. [2001:db8::5]:8080)"
+      else
+        validate_cidr_or_ip "$entry" || die "invalid IP/CIDR '$entry' in $var"
+      fi
     done
     IFS="$saved_ifs"
   done
@@ -1246,17 +1336,15 @@ OUT ACCEPT -p udp -sport 68 -dport 67 -log nolog # DHCP client
 OUT ACCEPT -p udp -dport 53 -log nolog # DNS (UDP)
 OUT ACCEPT -p tcp -dport 53 -log nolog # DNS (TCP)
 EOF
-  if [ -n "$EGRESS_ALLOW" ]; then
-    local saved_ifs="$IFS" entry
-    IFS=','
-    for entry in $EGRESS_ALLOW; do
-      IFS="$saved_ifs"
-      entry="$(printf '%s' "$entry" | tr -d ' \t')"
-      [ -n "$entry" ] || continue
-      printf 'OUT ACCEPT -dest %s -log nolog # EGRESS_ALLOW\n' "$entry"
-    done
-    IFS="$saved_ifs"
-  fi
+  local allow a p pr
+  while IFS= read -r allow; do
+    read -r a p pr < <(parse_allow_entry "$allow") || continue   # validated already; never pass anything else
+    if [ -n "$p" ]; then
+      printf 'OUT ACCEPT -dest %s -p %s -dport %s -log nolog # EGRESS_ALLOW\n' "$a" "$pr" "$p"
+    else
+      printf 'OUT ACCEPT -dest %s -log nolog # EGRESS_ALLOW (every port)\n' "$a"
+    fi
+  done < <(csv_entries "$EGRESS_ALLOW")
   if [ "$EGRESS_POLICY" = "lan-block" ]; then
     # Your LAN is not only RFC1918: with native IPv6, every device also has
     # a PUBLIC address in the ISP-delegated prefix, which no private-range
@@ -2347,7 +2435,7 @@ cmd_hook() {
       # pct destroy/create/set on this CT from here (they would time out
       # on that lock). Boot only a pristine stub left by down / GUI Stop;
       # anything else aborts the Start (non-zero exit) with directions.
-      self_check hook "$vmid" "$phase"
+      # No self-check here: a Start must never fetch, let alone run, code.
       # checked before hook_lock: the park job holds the serial lock, and a
       # lock holder would otherwise make this phase pass through and boot
       # a CT that was never checked (this is also what refuses GUI Restart)
@@ -2380,8 +2468,9 @@ cmd_hook() {
     pre-stop)
       # Last moment the sandbox is alive: GUI Stop/Restart cannot
       # prompt, so findings abort the stop (PVE aborts the action when a
-      # hookscript exits non-zero) unless a CLI guard pass was stamped
-      # moments ago. Read-only; never blocks a clean sandbox.
+      # hookscript exits non-zero) unless the CLI operation running this
+      # stop (up, down, purge, or its rescue vzdump) already passed the
+      # guard. Read-only; never blocks a clean sandbox.
       work_guard pre-stop || die "work guard: refusing to stop CT $CTID with unextracted work"
       ;;
     post-stop)
@@ -2485,6 +2574,27 @@ cmd_shell() {
   pct enter "$CTID"
 }
 
+# What a desktop needs to reach the sandbox safely, in one call, as
+# KEY=value lines: its IP; its SSH host key, read straight from the
+# container (every rebuild mints a new one), so the desktop can pin it
+# instead of trusting whatever answers at that IP; and the public half of
+# the managed sandbox key, so the desktop can tell its saved copy is stale.
+# userkey is left out with an SSH_PUBKEY override (no managed key).
+cmd_sshinfo() {
+  ct_running || die "$AGENT sandbox not running; run '$0 up $AGENT' first"
+  local ip hostkey re='^ssh-ed25519 [A-Za-z0-9+/]+=*( .*)?$'
+  ip="$(sandbox_ip)"
+  [ -n "$ip" ] || die "no IP for the $AGENT sandbox (check ${BRIDGE}/DHCP)"
+  hostkey="$(ct_run cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | head -n 1)" || true
+  [[ "$hostkey" =~ $re ]] \
+    || die "could not read the $AGENT sandbox's SSH host key (/etc/ssh/ssh_host_ed25519_key.pub in CT $CTID); rebuild it: $0 up $AGENT"
+  printf 'ip=%s\n' "$ip"
+  printf 'hostkey=%s\n' "$(cut -d' ' -f1,2 <<<"$hostkey")"
+  if [ -z "$SSH_PUBKEY" ] && [ -f "${SSH_KEY_FILE}.pub" ]; then
+    printf 'userkey=%s\n' "$(head -n 1 "${SSH_KEY_FILE}.pub" | cut -d' ' -f1,2)"
+  fi
+}
+
 # Manual self-update: install main's copy explicitly. Works regardless of
 # AUTO_UPDATE; never re-execs. cmp against the current file first so a
 # no-op is quiet.
@@ -2512,7 +2622,7 @@ load_dropin_profiles
 cmd="${1:-}"
 [ $# -gt 0 ] && shift
 case "$cmd" in
-  up|down|purge|reset|shell|ip|export) select_agent "${1:-}" ;;
+  up|down|purge|reset|shell|ip|sshinfo|export) select_agent "${1:-}" ;;
   ssh)    # ssh <agent> [command...]; the agent may come from AGENT= instead
     if [ $# -gt 0 ] && profile_exists "$1"; then select_agent "$1"; shift
     else select_agent ""; fi ;;
@@ -2531,6 +2641,7 @@ case "$cmd" in
   reset)  cmd_down; cmd_up ;;
   status) if [ -n "${AGENT:-}" ]; then cmd_status; else cmd_status_all; fi ;;
   ip)     sandbox_ip ;;
+  sshinfo) cmd_sshinfo ;;
   shell)  cmd_shell ;;
   ssh)    cmd_ssh "$@" ;;
   export) cmd_export ;;

@@ -65,10 +65,11 @@ profile_opencode_verify() { echo "opencode --version"; }
 # DEEPSEEK_API_KEY in secrets.env (an empty file is enough), the local model
 # is the only one and the default. The sandbox firewall drops LAN addresses
 # (EGRESS_POLICY=lan-block) or everything not allowed (strict), so the
-# llama-server address must be in EGRESS_ALLOW: a deliberate, narrow hole,
-# which this profile names but never opens itself.
+# llama-server address and port must be in EGRESS_ALLOW (for the example,
+# EGRESS_ALLOW=192.168.3.50:8080): a deliberate, narrow hole, which this
+# profile names but never opens itself.
 profile_opencode_credentials() {
-  local key model tmp url lmodel host providers=() i
+  local key model tmp url lmodel host port providers=() i
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   url="${LOCAL_LLM_URL:-}"
   lmodel="${LOCAL_LLM_MODEL:-local-model}"
@@ -96,12 +97,14 @@ EOF
     [[ "$url" =~ ^https?://([A-Za-z0-9.-]+)(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] \
       || die "invalid LOCAL_LLM_URL '$url' (expected http://<address>:<port>/v1)"
     host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]#:}"
+    [ -n "$port" ] || { [[ "$url" == https:* ]] && port=443 || port=80; }
     [[ "$lmodel" =~ ^[A-Za-z0-9_.:-]+$ ]] || die "invalid LOCAL_LLM_MODEL '$lmodel'"
     case "$host" in
       localhost|127.*|0.0.0.0)
         die "LOCAL_LLM_URL points at the sandbox itself ($host); use the address of the machine that runs llama-server" ;;
     esac
-    profile_opencode_egress_note "$host"
+    profile_opencode_egress_note "$host" "$((10#$port))"
     providers+=("$(cat <<EOF
     "local": {
       "name": "Local llama-server",
@@ -137,15 +140,17 @@ EOF
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.config/opencode/opencode.json; default $model${url:+; local model via $url})"
 }
 
-# Warn when the sandbox firewall will drop traffic to LOCAL_LLM_URL's host:
-# EGRESS_POLICY=strict drops everything not in EGRESS_ALLOW, lan-block drops
-# private, loopback, link-local and CGNAT IPv4 (and names that resolve to
-# them, which the host cannot check here).
-profile_opencode_egress_note() {   # $1 = host from LOCAL_LLM_URL
-  local h="$1" o1 o2 o3 o4 a e net bits n1 n2 n3 n4 b mask private=0
+# Warn when the sandbox firewall will drop traffic to LOCAL_LLM_URL's host
+# and port: EGRESS_POLICY=strict drops everything not in EGRESS_ALLOW,
+# lan-block drops private, loopback, link-local and CGNAT IPv4 (and names
+# that resolve to them, which the host cannot check here). An EGRESS_ALLOW
+# entry covers it when its address or CIDR does and it has no port or this
+# port (over TCP).
+profile_opencode_egress_note() {   # $1 = host from LOCAL_LLM_URL, $2 = its port
+  local h="$1" port="$2" o1 o2 o3 o4 a e bits n1 n2 n3 n4 b mask private=0
   [ "${EGRESS_POLICY:-lan-block}" != off ] || return 0
   if [[ ! "$h" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
-    echo "note: LOCAL_LLM_URL uses a name ($h); if it resolves to a LAN address, the sandbox firewall drops it unless EGRESS_ALLOW lists that address" >&2
+    echo "note: LOCAL_LLM_URL uses a name ($h); if it resolves to a LAN address, the sandbox firewall drops it unless EGRESS_ALLOW lists that address and port (ADDRESS:$port)" >&2
     return 0
   fi
   o1="${BASH_REMATCH[1]}"; o2="${BASH_REMATCH[2]}"; o3="${BASH_REMATCH[3]}"; o4="${BASH_REMATCH[4]}"
@@ -157,15 +162,18 @@ profile_opencode_egress_note() {   # $1 = host from LOCAL_LLM_URL
   fi
   [ "$EGRESS_POLICY" = strict ] || [ "$private" -eq 1 ] || return 0
   while IFS= read -r e; do
-    [[ "$e" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$ ]] || continue
+    [[ "$e" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?(:([0-9]{1,5})(/(tcp|udp))?)?$ ]] || continue
     n1="${BASH_REMATCH[1]}"; n2="${BASH_REMATCH[2]}"; n3="${BASH_REMATCH[3]}"; n4="${BASH_REMATCH[4]}"
     bits="${BASH_REMATCH[6]:-32}"
+    if [ -n "${BASH_REMATCH[8]}" ]; then   # narrowed to one port: this one, over TCP?
+      [ "$((10#${BASH_REMATCH[8]}))" -eq "$port" ] && [ "${BASH_REMATCH[10]:-tcp}" = tcp ] || continue
+    fi
     b=$(( (n1 << 24) | (n2 << 16) | (n3 << 8) | n4 ))
     mask=$(( bits == 0 ? 0 : (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF ))
     [ $(( a & mask )) -eq $(( b & mask )) ] && return 0
   done < <(csv_entries "${EGRESS_ALLOW:-}")
-  echo "warning: EGRESS_POLICY=$EGRESS_POLICY drops traffic to $h, so OpenCode cannot reach LOCAL_LLM_URL." >&2
-  echo "  to allow just that address, add EGRESS_ALLOW=$h to ${STATE_DIR}/${AGENT}/config.env, then run: up $AGENT" >&2
+  echo "warning: EGRESS_POLICY=$EGRESS_POLICY drops traffic to $h port $port, so OpenCode cannot reach LOCAL_LLM_URL." >&2
+  echo "  to allow just that port, add EGRESS_ALLOW=$h:$port to ${STATE_DIR}/${AGENT}/config.env, then run: up $AGENT" >&2
 }
 
 profile_opencode_credential_paths() { echo /root/.config/opencode/opencode.json; }

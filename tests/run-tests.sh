@@ -144,6 +144,55 @@ check "  ...and it still exists" grep -q wordpress "$T/conf/1051.conf"
 out="$(run "$S" hook 1051 pre-start 2>&1)"; rc=$?
 check_sh "hook ignores a CT that is not ai-sandbox-*" '[ $rc -eq 0 ] && grep -q wordpress "$T/conf/1051.conf"'
 
+echo "== work guard: a pass counts only for the operation that made it"
+fresh
+WORK='  /root/proj: 0 modified, 0 new, 2 unpushed'
+STAMP=/run/lock/ai-sandbox.mistral.workguard-ok
+prestop() { env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" MOCK_WORK="$WORK" bash -c "$(hookvars) $S hook 1051 pre-stop" 2>&1; }
+run "$S" up mistral >/dev/null 2>&1   # its guard passes on the (absent) old CT
+check "up leaves no guard stamp behind" [ ! -e "$STAMP" ]
+out="$(run MOCK_WORK="$WORK" "$S" down mistral 2>&1)"; rc=$?
+check_sh "down right after up still scans the new sandbox and refuses" '[ $rc -ne 0 ] && grep -q "work guard (down): the sandbox holds work" <<<"$out" && grep -q "/root/proj: 0 modified, 0 new, 2 unpushed" <<<"$out"'
+check "  ...leaving it running, not parked" [ -e "$T/run/1051" ]
+( exit 0 ) & dead=$!; wait "$dead"
+printf '%s\n' "$dead" > "$STAMP"
+out="$(run MOCK_WORK="$WORK" "$S" down mistral 2>&1)"; rc=$?
+check_sh "a fresh stamp from an operation that has ended counts for nothing" '[ $rc -ne 0 ] && grep -q "work guard (down)" <<<"$out"'
+sleep 30 & live=$!
+printf '%s\n' "$live" > "$STAMP"
+out="$(prestop)"; rc=$?
+check "pre-stop lets the stop of the operation that passed the guard through" [ $rc -eq 0 ]
+kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
+out="$(prestop)"; rc=$?
+check_sh "  ...and refuses once that operation has ended" '[ $rc -ne 0 ] && grep -q "refusing to stop CT 1051 with unextracted work" <<<"$out"'
+out="$(run MOCK_WORK="$WORK" FORCE=1 RESCUE=0 "$S" down mistral 2>&1)"; rc=$?
+check_sh "FORCE=1 still proceeds past the findings" '[ $rc -eq 0 ] && grep -q "FORCE=1 - rescue-archiving, then proceeding" <<<"$out"'
+check "  ...and leaves no stamp for the next operation" [ ! -e "$STAMP" ]
+
+echo "== rescue retention: only archives the rescue made are pruned"
+fresh
+WORK='  /root/proj: 0 modified, 0 new, 2 unpushed'
+DUMP="$T/bk/dump"; LIST="$T/state/mistral/rescue-archives"
+printf 'dir: local\n\tpath /var/lib/vz\n\tcontent vztmpl,iso\n\ndir: backup1\n\tpath %s/bk\n\tcontent backup\n' "$T" > "$T/storage.cfg"
+mkdir -p "$DUMP"
+mine="$DUMP/vzdump-lxc-1051-2026_01_01-00_00_00.tar.zst"   # your own, older backup of the same CT
+echo mine > "$mine"; touch -d '2026-01-01 00:00' "$mine"
+RB() { run STORAGE_CFG="$T/storage.cfg" MOCK_DUMPDIR="$DUMP" MOCK_WORK="$WORK" FORCE=1 "$@"; }
+run "$S" up mistral >/dev/null 2>&1
+for _ in 1 2 3; do out="$(RB RESCUE_KEEP=2 "$S" up mistral 2>&1)"; done
+check_sh "three forced rebuilds archive three times and keep the newest two" '[ "$(ls "$DUMP"/vzdump-lxc-1051-2026_12_12-*.tar.zst | wc -l)" -eq 2 ] && [ ! -e "$DUMP/vzdump-lxc-1051-2026_12_12-10_00_01.tar.zst" ] && [ ! -e "$DUMP/vzdump-lxc-1051-2026_12_12-10_00_01.log" ]'
+check_sh "  ...saying which one went" 'grep -q "rescue: pruned old rescue archive vzdump-lxc-1051-2026_12_12-10_00_01.tar.zst" <<<"$out"'
+check "  ...and never touching your own, older backup of the CT" [ -f "$mine" ]
+check "  ...the list holds the two kept archives" [ "$(wc -l < "$LIST")" -eq 2 ]
+touch "$DUMP/vzdump-lxc-1051-2026_12_12-10_00_02.tar.zst.protected"
+echo "$T/precious" >> "$LIST"; echo keep > "$T/precious"
+out="$(RB RESCUE_KEEP=2 "$S" up mistral 2>&1)"
+check "an archive you protected in the GUI is kept" [ -f "$DUMP/vzdump-lxc-1051-2026_12_12-10_00_02.tar.zst" ]
+check "  ...and a list line that is no archive of this CT deletes nothing" [ -f "$T/precious" ]
+check_sh "  ...both leave the list" '! grep -qE "10_00_02|precious" "$LIST"'
+out="$(RB RESCUE_KEEP=0 "$S" up mistral 2>&1)"
+check_sh "RESCUE_KEEP=0 still keeps the archive just made" '[ -f "$DUMP/vzdump-lxc-1051-2026_12_12-10_00_05.tar.zst" ] && [ ! -e "$DUMP/vzdump-lxc-1051-2026_12_12-10_00_04.tar.zst" ]'
+
 echo "== GUI hook path + down + status/export"
 fresh
 run "$S" up mistral >/dev/null 2>&1
@@ -307,6 +356,41 @@ check "  ...without touching the network" bash -c "! grep -q 'could not fetch' <
 out="$(run "$S" update 2>&1)"; rc=$?
 check_sh "update refuses in a git checkout, pointing at git pull" '[ $rc -ne 0 ] && grep -q "git -C .* pull" <<<"$out"'
 rm -rf "$T/.git"
+# RAW_URL served from a file (cygpath: a Windows curl needs a drive path)
+fileurl() { if command -v cygpath >/dev/null 2>&1; then echo "file:///$(cygpath -m "$1")"; else echo "file://$1"; fi; }
+printf '#!/usr/bin/env bash\necho "NEW COPY RAN: $*"\n' > "$T/main-copy.sh"
+before="$(sha256sum "$S" | cut -d' ' -f1)"
+out="$(run env -u AUTO_UPDATE RAW_URL="$(fileurl "$T/main-copy.sh")" FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "by default the self-check reports that main differs" '[ $rc -eq 0 ] && grep -q "self-check: this copy differs from main" <<<"$out" && ! grep -q "NEW COPY RAN" <<<"$out"'
+check "  ...and installs nothing" [ "$(sha256sum "$S" | cut -d' ' -f1)" = "$before" ]
+out="$(env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" bash -c "$(hookvars) AUTO_UPDATE=on RAW_URL=$(fileurl "$T/main-copy.sh") $S hook 1051 pre-start" 2>&1)"
+check_sh "GUI pre-start never fetches, even with AUTO_UPDATE=on" '! grep -qE "self-check|self-update|NEW COPY RAN" <<<"$out"'
+check "  ...and installs nothing" [ "$(sha256sum "$S" | cut -d' ' -f1)" = "$before" ]
+out="$(run AUTO_UPDATE=on RAW_URL="$(fileurl "$T/main-copy.sh")" FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "AUTO_UPDATE=on installs main and re-runs the command on it" '[ $rc -eq 0 ] && grep -q "NEW COPY RAN: up mistral" <<<"$out" && cmp -s "$S" "$T/main-copy.sh" && [ -f "$S.bak" ]'
+cp "$S.bak" "$S"
+out="$(run AUTO_UPDATE=yes FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "an unknown AUTO_UPDATE value warns and checks nothing" '[ $rc -eq 0 ] && grep -q "AUTO_UPDATE=.yes. is not check, on or off" <<<"$out" && ! grep -q "self-check:" <<<"$out"'
+
+echo "== sshinfo: IP, host key and sandbox public key for the desktop scripts"
+fresh
+HK='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockHostKeyForTestsOnly000000000000000'
+out="$(run "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "sshinfo refuses when the sandbox is not running" '[ $rc -ne 0 ] && grep -q "mistral sandbox not running" <<<"$out"'
+run "$S" up mistral >/dev/null 2>&1
+out="$(run "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "sshinfo refuses without a readable ed25519 host key" '[ $rc -ne 0 ] && grep -q "could not read the mistral sandbox.s SSH host key" <<<"$out"'
+mkdir -p "$T/ct/1051/etc/ssh"
+echo "$HK root@ai-sandbox-mistral" > "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub"
+out="$(run "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "sshinfo prints the IP, the host key read from the CT (no comment) and the sandbox public key" '[ $rc -eq 0 ] && grep -qx "ip=192.168.3.77" <<<"$out" && grep -qx "hostkey=$HK" <<<"$out" && grep -qx "userkey=$(cut -d" " -f1,2 "$T/state/ssh/ai-sandbox.pub")" <<<"$out"'
+echo "ssh-ed25519 AAAA;touch /tmp/x root@x" > "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub"
+out="$(run "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "sshinfo refuses a malformed host key" '[ $rc -ne 0 ] && ! grep -q "^hostkey=" <<<"$out"'
+echo "$HK" > "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub"
+ssh-keygen -q -t ed25519 -N "" -C mine -f "$T/mykey" >/dev/null
+out="$(run SSH_PUBKEY="$T/mykey.pub" "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "with SSH_PUBKEY (no managed key) sshinfo leaves userkey out" '[ $rc -eq 0 ] && grep -qx "hostkey=$HK" <<<"$out" && ! grep -q "^userkey=" <<<"$out"'
 
 echo "== IPv6: EGRESS_DENY and the public-IPv6 warning"
 fresh
@@ -327,6 +411,23 @@ out="$(run EGRESS_DENY='2a10::/48;DROP' "$S" up mistral 2>&1)"; rc=$?
 check_sh "invalid EGRESS_DENY entry rejected (no .fw injection)" '[ $rc -ne 0 ] && grep -qF "invalid IP/CIDR '\''2a10::/48;DROP'\'' in EGRESS_DENY" <<<"$out"'
 out="$(run MOCK_IPV6="$V6" EGRESS_POLICY=strict FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"
 check "strict policy (drops everything) -> no IPv6 warning" bash -c "! grep -q 'public IPv6' <<<\"\$1\"" _ "$out"
+
+echo "== EGRESS_ALLOW: an entry can open one port instead of every port"
+fresh
+out="$(run EGRESS_ALLOW='192.168.3.50:8080, 10.0.0.0/8:53/udp,[2001:db8::5]:443,[2001:db8:1::/64]:5353/udp,192.168.3.60' FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check "entries with ports are accepted" [ $rc -eq 0 ]
+check "  IPv4:PORT opens that TCP port only" grep -qx 'OUT ACCEPT -dest 192.168.3.50 -p tcp -dport 8080 -log nolog # EGRESS_ALLOW' "$T/fw/1051.fw"
+check "  CIDR:PORT/udp opens that UDP port only" grep -qx 'OUT ACCEPT -dest 10.0.0.0/8 -p udp -dport 53 -log nolog # EGRESS_ALLOW' "$T/fw/1051.fw"
+check "  [IPv6]:PORT opens that TCP port only" grep -qx 'OUT ACCEPT -dest 2001:db8::5 -p tcp -dport 443 -log nolog # EGRESS_ALLOW' "$T/fw/1051.fw"
+check "  [IPv6/prefix]:PORT/udp opens that UDP port only" grep -qx 'OUT ACCEPT -dest 2001:db8:1::/64 -p udp -dport 5353 -log nolog # EGRESS_ALLOW' "$T/fw/1051.fw"
+check "  an address alone still opens every port, and says so" grep -qx 'OUT ACCEPT -dest 192.168.3.60 -log nolog # EGRESS_ALLOW (every port)' "$T/fw/1051.fw"
+check "  ...all before the LAN drops" bash -c "[ \$(grep -n 'EGRESS_ALLOW' '$T/fw/1051.fw' | tail -n 1 | cut -d: -f1) -lt \$(grep -n '10.0.0.0/8 -log nolog # block' '$T/fw/1051.fw' | cut -d: -f1) ]"
+out="$(run EGRESS_ALLOW=2001:db8::5:443 FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check "an unbracketed IPv6 entry is an address, never ADDRESS:PORT" grep -qx 'OUT ACCEPT -dest 2001:db8::5:443 -log nolog # EGRESS_ALLOW (every port)' "$T/fw/1051.fw"
+for bad in '192.168.3.50:0' '192.168.3.50:65536' '192.168.3.50:80/icmp' '192.168.3.50:80;DROP' '[192.168.3.50]:80' '192.168.3.50:' '2001:db8::5]:443' '[2001:db8::5]:443/tcp -i eth0'; do
+  out="$(run EGRESS_ALLOW="$bad" "$S" up mistral 2>&1)"; rc=$?
+  check_sh "invalid EGRESS_ALLOW entry '$bad' refused (no .fw injection)" '[ $rc -ne 0 ] && grep -q "invalid entry .* in EGRESS_ALLOW" <<<"$out"'
+done
 
 echo "== provisioned marker: failed provisioning is visible (#15)"
 fresh
@@ -795,10 +896,19 @@ check_sh "LOCAL_LLM_URL adds a local provider beside DeepSeek; DeepSeek stays th
 import json,sys; d=json.load(open(sys.argv[1])); l=d[\"providers\"][\"local\"]
 assert set(d[\"providers\"])=={\"deepseek\",\"local\"} and d[\"model\"]==\"deepseek/deepseek-v4-pro\"
 assert l[\"package\"]==\"@opencode/ai/providers/openai-compatible\" and l[\"settings\"][\"baseURL\"]==\"http://192.168.3.50:8080/v1\" and list(l[\"models\"])==[\"local-model\"]" "$U"'
-check_sh "  ...and warns that lan-block drops the LAN address, naming the EGRESS_ALLOW fix" 'grep -q "EGRESS_POLICY=lan-block drops traffic to 192.168.3.50" <<<"$out" && grep -q "add EGRESS_ALLOW=192.168.3.50 to .*/opencode/config.env" <<<"$out"'
+check_sh "  ...and warns that lan-block drops the LAN address, naming a one-port EGRESS_ALLOW fix" 'grep -q "EGRESS_POLICY=lan-block drops traffic to 192.168.3.50 port 8080" <<<"$out" && grep -q "add EGRESS_ALLOW=192.168.3.50:8080 to .*/opencode/config.env" <<<"$out"'
 printf 'LOCAL_LLM_URL=http://192.168.3.50:8080/v1\nEGRESS_ALLOW=192.168.3.0/24\n' > "$T/state/opencode/config.env"
 out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
 check_sh "  ...no warning once EGRESS_ALLOW covers it (CIDR)" '[ $rc -eq 0 ] && ! grep -q "drops traffic to" <<<"$out"'
+printf 'LOCAL_LLM_URL=http://192.168.3.50:8080/v1\nEGRESS_ALLOW=192.168.3.50:8080\n' > "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "  ...no warning when EGRESS_ALLOW opens just that port" '[ $rc -eq 0 ] && ! grep -q "drops traffic to" <<<"$out"'
+printf 'LOCAL_LLM_URL=http://192.168.3.50:8080/v1\nEGRESS_ALLOW=192.168.3.50:9090,192.168.3.50:8080/udp\n' > "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "  ...but still warns when the entries open another port, or UDP only" '[ $rc -eq 0 ] && grep -q "drops traffic to 192.168.3.50 port 8080" <<<"$out"'
+printf 'LOCAL_LLM_URL=http://192.168.3.50/v1\n' > "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "  ...a URL without a port means port 80" 'grep -q "add EGRESS_ALLOW=192.168.3.50:80 to" <<<"$out"'
 : > "$T/state/opencode/secrets.env"
 printf 'LOCAL_LLM_URL=http://192.168.3.50:8080/v1\nLOCAL_LLM_MODEL=qwen3-coder\nEGRESS_ALLOW=192.168.3.50\n' > "$T/state/opencode/config.env"
 out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?

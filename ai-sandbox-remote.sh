@@ -19,6 +19,8 @@
 #   agents                    list agent profiles
 #   status [agent]            one agent, or every ai-sandbox CT
 #   ip     <agent>            current sandbox IP
+#   sshinfo <agent>           IP, SSH host key (read from the container, for
+#                             the desktop to pin) and sandbox public key
 #   up|down|reset <agent>     the ai-sandbox.sh lifecycle (work guard intact)
 #   key [agent]               print the sandbox SSH private key (the one that
 #                             opens every sandbox, and nothing else)
@@ -66,7 +68,7 @@ valid_agent() { [[ "${1:-}" =~ ^[a-z][a-z0-9]{0,15}$ ]] && [ "$1" != golden ]; }
 usage_remote() {
   cat <<'EOF'
 ai-sandbox-remote verbs:
-  agents | status [agent] | ip <agent> | up <agent> | down <agent> | reset <agent>
+  agents | status [agent] | ip <agent> | sshinfo <agent> | up <agent> | down <agent> | reset <agent>
   key [agent] | secret <agent> <NAME> (value on stdin) | profile <agent> (base64 on stdin) | help
 EOF
 }
@@ -240,7 +242,7 @@ run_remote() {
       [ "$n" -le 2 ] || die "usage: status [agent]"
       if [ "$n" -eq 2 ]; then need_agent "${w[1]}"; exec "$SCRIPT" status "${w[1]}"; fi
       exec "$SCRIPT" status ;;
-    ip | up | down | reset)
+    ip | sshinfo | up | down | reset)
       [ "$n" -eq 2 ] || die "usage: $verb <agent>"
       need_agent "${w[1]}"
       exec "$SCRIPT" "$verb" "${w[1]}" ;;
@@ -359,9 +361,9 @@ remove_keys() {
 
 # --------------------------- which ai-sandbox.sh ----------------------------
 # The verbs run $SCRIPT (ai-sandbox.sh beside this file). It must be the
-# copy the host already uses: a second, curl-style copy would self-update
-# from main and, on its next build, point the PVE GUI hook shim at itself
-# instead of at your git clone. So link to the existing one when there is
+# copy the host already uses: a second, curl-style copy would drift from
+# your git clone and, on its next build, point the PVE GUI hook shim at
+# itself instead of at the clone. So link to the existing one when there is
 # one; ai-sandbox.sh resolves the link (readlink -f) for every path it uses.
 
 hook_target() {   # the script the PVE hook shim execs, if it still exists
@@ -429,7 +431,7 @@ install_script() {   # $1 = copy to install when none exists; $2 = optional path
   if [ -n "$t" ]; then link_script "$t"; return 0; fi
   [ -f "$copy" ] || die "usage: install-script <copy-of-ai-sandbox.sh> [path]"
   install -m 755 "$copy" "$SCRIPT"
-  echo "installed $SCRIPT (no existing ai-sandbox.sh found; this copy self-updates from main)"
+  echo "installed $SCRIPT (no existing ai-sandbox.sh found; '$SCRIPT update' brings it up to date with main)"
 }
 
 # --------------------------- dispatch ---------------------------------------

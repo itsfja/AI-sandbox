@@ -22,11 +22,15 @@
 # Per run:
 #   1. Fast path: try the ssh alias as-is. If it works (DHCP reservation
 #      holding, or nothing rebuilt), no host contact at all.
-#   2. Stale path (a rebuild changed the IP): ask the PVE host for the
-#      current sandbox IP, rewrite ONLY this script's marked block in
-#      ~/.ssh/config (a previous manual 'Host <alias>' block is replaced,
+#   2. Stale path (a rebuild changed the IP or the host key): ask the PVE
+#      host for the sandbox's IP and SSH host key ('ai-sandbox.sh sshinfo';
+#      the host reads the key from inside the container), pin that key in
+#      ~/.ssh/<alias>.known_hosts, rewrite ONLY this script's marked block
+#      in ~/.ssh/config (a previous manual 'Host <alias>' block is replaced,
 #      other hosts — and other agents' blocks — untouched), fetch the
-#      permanent private key once if missing, and wait for ssh to come good.
+#      private key if it is missing or no longer matches the host's, and
+#      wait for ssh to come good. The fast path is taken only once the
+#      block pins a host key, so an older unpinned block is replaced.
 #   3. Open VS Code in the remote: code --folder-uri
 #      vscode-remote://ssh-remote+ai-sandbox-<agent>/<workspace>
 # Extension push: list the agent's extension in "remote.SSH.defaultExtensions"
@@ -68,27 +72,52 @@ case "$WORKSPACE" in /*) ;; *) WORKSPACE="/$WORKSPACE" ;; esac
 
 probe() { ssh "${SSH_OPTS[@]}" "$SSH_ALIAS" true >/dev/null 2>&1; }
 
-# --- fast path: alias already works ------------------------------------
-if probe; then
+# the managed block for this alias pins a host key (StrictHostKeyChecking
+# yes + HostKeyAlias): only then is a working probe proof of the sandbox
+pinned_entry() {
+  [ -f "$CONFIG_FILE" ] || return 1
+  local block
+  block="$(awk -v b="# BEGIN $SSH_ALIAS (managed by " -v e="$MARK_END" \
+    'index($0, b) == 1 { inb = 1; next } $0 == e { inb = 0 } inb' "$CONFIG_FILE")"
+  grep -qE "^[[:space:]]*HostKeyAlias[[:space:]]+${SSH_ALIAS}[[:space:]]*$" <<<"$block" \
+    && grep -qE '^[[:space:]]*StrictHostKeyChecking[[:space:]]+yes[[:space:]]*$' <<<"$block"
+}
+
+# --- fast path: alias already works, with a pinned host key --------------
+if pinned_entry && probe; then
   launch
 fi
 
 # --- stale path: refresh from the host ---------------------------------
-note "ssh $SSH_ALIAS failed (stale IP after a rebuild?), refreshing from $PVE_HOST ..."
+note "refreshing the ssh entry for $SSH_ALIAS from $PVE_HOST (new IP or host key after a rebuild, or a first connect) ..."
 
-new_ip="$(ssh "$PVE_HOST" "$PVE_SCRIPT ip $AGENT" | head -n 1)" \
-  || die "could not reach the Proxmox host at $PVE_HOST"
+info="$(ssh "$PVE_HOST" "$PVE_SCRIPT sshinfo $AGENT")" \
+  || die "could not get the $AGENT sandbox's address and host key from $PVE_HOST (output above). Not running? Run '$PVE_SCRIPT up $AGENT' on the Proxmox host. A host script older than 'sshinfo'? Update it there (git pull)."
+new_ip="$(sed -n 's/^ip=//p' <<<"$info" | head -n 1)"
+host_key="$(sed -n 's/^hostkey=//p' <<<"$info" | head -n 1)"
+user_key="$(sed -n 's/^userkey=//p' <<<"$info" | head -n 1)"
 [ -n "$new_ip" ] || die "the $AGENT sandbox is not running (no IP). Run '$PVE_SCRIPT up $AGENT' on the Proxmox host first."
-case "$new_ip" in *[[:space:]]*) die "unexpected output from '$PVE_SCRIPT ip $AGENT': $new_ip" ;; esac
+[[ "$new_ip" =~ ^[0-9A-Fa-f:.]+$ ]] || die "unexpected IP from '$PVE_SCRIPT sshinfo $AGENT': $new_ip"
+key_re='^ssh-ed25519 [A-Za-z0-9+/]+=*$'
+[[ "$host_key" =~ $key_re ]] || die "the host returned no valid SSH host key for the $AGENT sandbox"
 note "current sandbox IP: $new_ip"
 
 mkdir -p "$SSH_DIR" && chmod 700 "$SSH_DIR"
-if [ ! -f "$KEY_FILE" ]; then
+fetch=0
+[ -f "$KEY_FILE" ] || fetch=1
+if [ "$fetch" = 0 ] && [ -n "$user_key" ] \
+   && [ "$(ssh-keygen -y -f "$KEY_FILE" 2>/dev/null | head -n 1 | cut -d' ' -f2)" != "$(cut -d' ' -f2 <<<"$user_key")" ]; then
+  note "the sandbox key at $KEY_FILE does not match the host's any more; fetching the current one"
+  fetch=1
+fi
+if [ "$fetch" = 1 ]; then
   command -v scp >/dev/null 2>&1 || die "scp not found (install openssh-client)"
   scp -q "$PVE_HOST:$PVE_KEY" "$KEY_FILE" || die "could not fetch the sandbox key from $PVE_HOST:$PVE_KEY"
   chmod 600 "$KEY_FILE"
-  note "sandbox keypair installed once at $KEY_FILE (it is permanent; rebuilds reuse it)."
+  note "sandbox key saved at $KEY_FILE (rebuilds reuse it)."
 fi
+# the host key the Proxmox host read from the container, for this alias only
+printf '%s %s\n' "$SSH_ALIAS" "$host_key" > "$SSH_DIR/$SSH_ALIAS.known_hosts"
 
 # Rewrite ONLY the managed block: drop the previous managed block and any
 # legacy unmarked 'Host <alias>' block left by the manual export flow,
@@ -113,16 +142,17 @@ fi
   printf '    HostName %s\n' "$new_ip"
   printf '    User root\n'
   printf '    IdentityFile ~/.ssh/ai-sandbox\n'
-  printf '    # disposable sandbox: every rebuild mints a FRESH host key, so strict\n'
-  printf '    # known-hosts checking would block the 2nd+ rebuild connect; scoped to\n'
-  printf '    # this Host alias only.\n'
-  printf '    StrictHostKeyChecking no\n'
-  printf '    UserKnownHostsFile /dev/null\n'
+  printf '    IdentitiesOnly yes\n'
+  printf '    # host key pinned: the one the Proxmox host read from the container on\n'
+  printf '    # the last refresh; a rebuild%ss new key is pinned the same way\n' "'"
+  printf '    HostKeyAlias %s\n' "$SSH_ALIAS"
+  printf '    UserKnownHostsFile ~/.ssh/%s.known_hosts\n' "$SSH_ALIAS"
+  printf '    StrictHostKeyChecking yes\n'
   printf '%s\n' "$MARK_END"
 } >> "$tmp"
 touch "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE"
 mv "$tmp" "$CONFIG_FILE"
-note "ssh config updated: Host $SSH_ALIAS -> $new_ip (only the managed block was touched)."
+note "ssh config updated: Host $SSH_ALIAS -> $new_ip, host key pinned (only the managed block was touched)."
 
 # A just-started sandbox may still be finishing provisioning; wait a bit.
 ok=0

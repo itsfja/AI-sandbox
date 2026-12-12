@@ -9,8 +9,8 @@ with full outbound internet access, without handing it your machine.
 AI-sandbox is the generalisation of
 [mistral-sandbox](https://github.com/itsfja/mistral-sandbox), which
 stays as it is. All of its safety machinery (ownership guard, work-loss
-guard, rescue archive, egress firewall, GUI trap, self-update) is carried
-over unchanged; what is new is that the agent is a pluggable **profile**
+guard, rescue archive, egress firewall, GUI trap, self-check) is carried
+over; what is new is that the agent is a pluggable **profile**
 and that several agents can run side by side.
 
 | Agent | Profile | Status |
@@ -74,8 +74,9 @@ For day-to-day commands on one page, see [cheatsheet.md](cheatsheet.md).
   (connectors, MCP servers, and auto-approve all off) and a host-side
   Proxmox egress firewall that blocks your LAN. See
   [Connector & egress hardening](#connector--egress-hardening).
-- **Self-updating** — build paths sha256-check the script against `main`
-  and install the current copy when stale.
+- **Self-checking** — `up` and `bake` sha256-check the script against
+  `main` and tell you when it differs. Installing that copy is your call
+  (`update`, or `AUTO_UPDATE=on`); a GUI Start never fetches code.
 - **Configurable without your shell** — settings can live in
   `config.env` files on the host, so GUI Start/Stop (which run without
   your environment) honour them too.
@@ -111,8 +112,10 @@ chmod +x /root/ai-sandbox.sh
 
 Prefer git? `git clone https://github.com/itsfja/AI-sandbox.git` and use
 the script from the checkout; every later step is identical. A curl copy
-keeps itself current (see [Self-update](#self-update)); a git checkout is
-updated with `git pull` instead, and the script never rewrites it.
+tells you when `main` has moved on, and `/root/ai-sandbox.sh update`
+installs it (see [Self-check and update](#self-check-and-update)); a git
+checkout is updated with `git pull` instead, and the script never rewrites
+it.
 
 ### 2. Add the agent's credential (one time per agent)
 
@@ -328,7 +331,7 @@ built-in ones.
 | `credential_paths` | print the in-CT path(s) `credentials` writes, one per line; `bake` refuses to template an image where any of them exists |
 | `credentials_hint` | *optional*: tell the user how to create `secrets.env` when it is missing |
 
-The repo ships one example, [`examples/profiles/codex.sh`](examples/profiles/codex.sh)
+The repo ships two examples. The first, [`examples/profiles/codex.sh`](examples/profiles/codex.sh)
 (OpenAI Codex CLI, CT 1054: npm install, `codex login --with-api-key`,
 and a `/etc/codex/requirements.toml` that forbids `never` approvals,
 `danger-full-access`, and MCP servers unless you turn them on). To use it:
@@ -342,7 +345,7 @@ chmod 600 /root/.ai-sandbox/codex/secrets.env
 /root/ai-sandbox.sh up codex
 ```
 
-A second example, [`examples/profiles/opencode.sh`](examples/profiles/opencode.sh)
+The second, [`examples/profiles/opencode.sh`](examples/profiles/opencode.sh)
 (CT 1056), runs [OpenCode](https://opencode.ai) (npm `@opencode/cli`) on
 DeepSeek's OpenAI-compatible API with the same `DEEPSEEK_API_KEY` as the
 built-in `deepseek` agent. DeepSeek is not a built-in OpenCode provider, so
@@ -363,15 +366,17 @@ network), point it at an OpenAI-compatible server such as llama-server in
 ```bash
 LOCAL_LLM_URL=http://192.168.3.50:8080/v1   # llama-server's address, not localhost
 LOCAL_LLM_MODEL=local-model                 # the model id it serves
-EGRESS_ALLOW=192.168.3.50                   # let the sandbox reach that one address
+EGRESS_ALLOW=192.168.3.50:8080              # let the sandbox reach that one port
 ```
 
 The model shows up as `local/<model>` in `/models`. With no
 `DEEPSEEK_API_KEY` (an empty `secrets.env` is enough) it is the only model
 and the default. The sandbox firewall drops LAN addresses by default, so
-`EGRESS_ALLOW` is needed: it is a deliberate hole, and `up` warns when the
-address is not covered rather than opening it for you. `localhost` is
-refused, because inside the sandbox it means the sandbox itself.
+`EGRESS_ALLOW` is needed: a deliberate hole, here for llama-server's port
+alone (an address without a port would open every port on that machine).
+`up` warns when the address and port are not covered, and names the entry
+to add, rather than opening it for you. `localhost` is refused, because
+inside the sandbox it means the sandbox itself.
 
 Claude Code on DeepSeek, shipped here as a third example until it became
 the built-in `deepseek` agent, is described under
@@ -478,19 +483,19 @@ Settings (all optional):
 | `SANDBOX_TAG` | `ai-sandbox` | ownership tag enforced by the guard |
 | `EXPORT_DIR` | `/root/ai-sandbox-export/<agent>` | where `export` writes the desktop bundle |
 | `HOST_IP` | first of `hostname -I` | host address in `export`'s scp hint |
-| `AUTO_UPDATE` | `on` | build-path self-check against `main` |
+| `AUTO_UPDATE` | `check` | `check`: `up`/`bake` say when the script differs from `main`; `on`: also install it and re-run; `off`: never fetch (see [Self-check and update](#self-check-and-update)) |
 | `RAW_URL` | this repo's `main` | where the self-check fetches from |
 | `FORCE` | `0` | `1` = proceed through the work guard without prompting (still rescue-archives) |
 | `RESCUE` | `1` | take the pre-teardown rescue archive |
 | `RESCUE_STORAGE` | `auto` | ordered list of backup storages; `auto` = first with backup content |
-| `RESCUE_KEEP` | `2` | rescue archives of the CT to keep |
+| `RESCUE_KEEP` | `2` | rescue archives of the CT to keep (at least 1); only archives the work guard made count, so your own backups of the CT are never pruned |
 | `AGENT_HARDEN` | `on` | inject the agent's default-deny policy config |
 | `AGENT_CONNECTORS` | `off` | allow account/app connectors |
 | `AGENT_MCP` | `off` | allow MCP servers |
 | `AGENT_AUTO_APPROVE` | `off` | allow auto-approve / YOLO / bypass modes |
 | `FIREWALL` | `on` | attach `firewall=1` and manage `/etc/pve/firewall/<CTID>.fw` |
 | `EGRESS_POLICY` | `lan-block` | `lan-block` / `strict` / `off` |
-| `EGRESS_ALLOW` | — | comma-separated IPs/CIDRs allowed outbound |
+| `EGRESS_ALLOW` | — | comma-separated outbound holes: `IP` or `IP/CIDR` opens every port on it; `IP:PORT`, `IP/CIDR:PORT` or `[IPv6]:PORT` opens one TCP port (`:PORT/udp` for UDP) |
 | `EGRESS_DENY` | — | extra CIDRs `lan-block` drops — set it to your site's public IPv6 prefix (e.g. your /48) |
 | `FW_DIR` | `/etc/pve/firewall` | Proxmox firewall config directory |
 | `STATE_DIR` | `/root/.ai-sandbox` | host state root (environment only) |
@@ -602,9 +607,9 @@ The desktop must run the same `ai-sandbox.sh` you run on the host, so
 `init` makes `/root/ai-sandbox.sh` that copy. It keeps an existing
 `/root/ai-sandbox.sh`. If there is none, it links it to the script the
 Proxmox GUI hooks already run, or to a git clone of this repo in `/root`
-(such as `/root/AI-sandbox`). It installs a fresh, self-updating copy only
-when it finds neither. With a git clone elsewhere, or several of them, name
-it yourself:
+(such as `/root/AI-sandbox`). It installs a fresh copy only when it finds
+neither (`/root/ai-sandbox.sh update` brings that copy up to date later).
+With a git clone elsewhere, or several of them, name it yourself:
 
 ```powershell
 .\ai-sandbox.ps1 init -PveHost root@192.168.3.188 -PveScript /opt/AI-sandbox/ai-sandbox.sh
@@ -638,11 +643,23 @@ is installed the same way first, with
 | `up` / `down` / `reset <agent>` | the same, over an interactive session, so the work guard can still ask before it destroys unpushed work |
 | `secret <agent> [-Name VAR] [-FromClipboard]` | sets `VAR` (default: the agent's key name, see [Agents](#agents)) in the agent's secrets file (`<agent>/secrets.env`, or `SECRETS_FILE` from its `config.env`), mode 600. For `claude`, a subscription token (`sk-ant-oat…`) is stored as `CLAUDE_CODE_OAUTH_TOKEN` and anything else as `ANTHROPIC_API_KEY`; setting either removes the other, since Claude Code would otherwise keep using the API key. The value is pasted at a hidden prompt (in the classic PowerShell window, paste with a right-click: Ctrl+V may not reach a hidden prompt) or, with `-FromClipboard`, read from the clipboard. It is sent on stdin, so it never appears on a command line, in history or in the host's log. Never paste a key at the normal `PS>` prompt: it lands in your PowerShell history |
 | `profile <file.sh>` | installs a drop-in profile, checked by `ai-sandbox.sh` and rolled back if refused |
-| `connect <agent> [folder]`, `ssh <agent>` | asks the host for the sandbox IP (and, once, the sandbox key), updates the `ai-sandbox-<agent>` block in `~\.ssh\config` (the same block `vscode-connect.ps1` manages), then opens VS Code or ssh |
+| `connect <agent> [folder]`, `ssh <agent>` | asks the host for the sandbox's IP and SSH host key (`sshinfo`; the host reads the key from inside the container), pins that key in `~\.ssh\ai-sandbox-<agent>.known_hosts`, fetches the sandbox key when it is missing or no longer matches the host's, updates the `ai-sandbox-<agent>` block in `~\.ssh\config` (the same block `vscode-connect.ps1` manages), then opens VS Code or ssh |
+
+**Each rebuild's SSH host key is pinned.** Every rebuild mints new host
+keys. `connect` and `ssh` ask the host for the new one, which it reads from
+inside the container, and pin it, so ssh and VS Code refuse anything else
+that answers at the sandbox's address. `up` and `reset` do the same once you
+have connected to that agent before, so an open VS Code window reconnects.
+After a rebuild started elsewhere (the Proxmox GUI, or `up` on the host),
+run `connect <agent>` once before reopening VS Code from its recent list:
+until then it fails with `Host key verification failed`, which is the pin
+doing its job. The desktop scripts need the host's `sshinfo` command, so
+update the host before the desktop.
 
 What the desktop key can and cannot do:
 
-- It can run only the verbs above, on agents `ai-sandbox.sh` knows.
+- It can run only the verbs above, plus the read-only `ip` and `sshinfo`
+  that `connect` and `ssh` use, on agents `ai-sandbox.sh` knows.
   Everything else (`purge`, `shell`, `bake`, `update`, a plain shell, port
   forwarding) is refused. The client's words are split, never evaluated by a
   shell, and every call is logged to syslog (tag `ai-sandbox-remote`)
@@ -728,9 +745,12 @@ Notes:
   Only the IP in `ssh-config` can go stale — re-run `export`, or use the
   DHCP reservation above.
 - **Rebuilds mint fresh SSH host keys**, so the bundled `ssh-config`
-  pins `StrictHostKeyChecking no` for the sandbox Host only. With a
-  hand-rolled config, expect `REMOTE HOST IDENTIFICATION HAS CHANGED`
-  after each rebuild; clear it with `ssh-keygen -R <ip>`.
+  sets `StrictHostKeyChecking no` for the sandbox Host only: it accepts
+  whatever answers at the sandbox's IP. The desktop scripts
+  (`ai-sandbox.ps1`, `vscode-connect.*`) pin each rebuild's real host key
+  instead, so prefer them where you can. With a hand-rolled config, expect
+  `REMOTE HOST IDENTIFICATION HAS CHANGED` after each rebuild; clear it with
+  `ssh-keygen -R <ip>`.
 - `export` needs a running sandbox (it embeds the current IP) and the
   managed keypair; with an `SSH_PUBKEY` override, export your own key.
 - Honest cost: the private key then also exists in the export dir and on
@@ -791,13 +811,17 @@ in PowerShell (then open a new window), or `export PVE_HOST=...` in
 
 What a run does:
 
-- Fast path: tries `ssh ai-sandbox-<agent>` as-is; if it works (say, a
-  DHCP reservation pins the IP), the Proxmox host is never contacted.
-- Stale path: asks `$PVE_HOST` for the current IP (`ai-sandbox.sh ip
-  <agent>`), rewrites **only** its own marked
-  `# BEGIN/END ai-sandbox-<agent>` block in your ssh config (other hosts
-  and other agents' blocks are untouched), fetches the permanent private
-  key once if missing, waits for ssh, then opens
+- Fast path: when its block already pins a host key, tries
+  `ssh ai-sandbox-<agent>` as-is; if that works (the same sandbox, at the
+  same IP), the Proxmox host is never contacted. A rebuild changes the
+  host key, so after one this fails and the stale path runs.
+- Stale path: asks `$PVE_HOST` for the sandbox's IP and SSH host key
+  (`ai-sandbox.sh sshinfo <agent>`; the host reads the key from inside the
+  container), pins the key in `~/.ssh/ai-sandbox-<agent>.known_hosts`,
+  rewrites **only** its own marked `# BEGIN/END ai-sandbox-<agent>` block
+  in your ssh config (other hosts and other agents' blocks are untouched),
+  fetches the private key when it is missing or no longer matches the
+  host's, waits for ssh, then opens
   `code --folder-uri vscode-remote://ssh-remote+ai-sandbox-<agent>/root`.
 
 Overrides: `AGENT` (instead of the first argument), `PVE_SCRIPT`,
@@ -959,12 +983,18 @@ echo 'EGRESS_DENY=2a10:d585:7f66::/48' >> /root/.ai-sandbox/config.env   # your 
 is empty, and suggest the /48 from the sandbox's own address.
 `EGRESS_ALLOW` still punches holes before it.
 
-```bash
-# Allow one internal LAN Git server while keeping the rest of the LAN blocked
-EGRESS_ALLOW=192.168.3.50/32 /root/ai-sandbox.sh up mistral
+An `EGRESS_ALLOW` entry is an address or CIDR, which opens **every** port
+on it, or the same with a port, which opens just that one:
+`192.168.3.50:443` (TCP), `192.168.3.0/24:53/udp`, `[2001:db8::5]:443`.
+An IPv6 entry with a port needs the brackets; without them it is an
+address. Prefer the one-port form for anything on your LAN.
 
-# Strict egress: drop all outbound except an explicit proxy or IP allowlist
-EGRESS_POLICY=strict EGRESS_ALLOW=192.168.3.10/32 /root/ai-sandbox.sh up mistral
+```bash
+# Allow one internal LAN Git server's HTTPS port while keeping the rest of the LAN blocked
+EGRESS_ALLOW=192.168.3.50:443 /root/ai-sandbox.sh up mistral
+
+# Strict egress: drop all outbound except an explicit proxy
+EGRESS_POLICY=strict EGRESS_ALLOW=192.168.3.10:3128 /root/ai-sandbox.sh up mistral
 ```
 
 **Datacenter firewall prerequisite:** Proxmox ignores per-CT `.fw` rules
@@ -1008,32 +1038,43 @@ References: [Vibe Work Connectors](https://docs.mistral.ai/vibe/work/connectors)
 | `reset <agent>` | `down` then `up` — fresh rebuild mid-work |
 | `status [agent]` | one agent's CTID, state, provisioned or not, IP and firewall; every ai-sandbox CT when no agent is given |
 | `ip <agent>` | the current IP (empty if not running) |
+| `sshinfo <agent>` | the IP, the SSH host key read from inside the CT, and the sandbox's public key, for desktop scripts that pin the host key |
 | `ssh <agent> [command]` | ssh in with the managed key (or run one command) |
 | `shell <agent>` | root shell inside the CT (`pct enter`) |
 | `export <agent>` | desktop bundle (keypair copy + ssh-config + per-OS instructions) |
 | `agents` | list the agent profiles and their default CTIDs |
 | `bake` | build a golden template with every agent's CLI in the free slot (see [Golden template](#golden-template-bake)) |
 | `timer [on\|off]` | weekly `bake` via a systemd timer; no argument shows its schedule, next run and last result |
-| `update` | self-update the script from `main` (previous copy kept beside it) |
+| `update` | install `main`'s copy of the script now (previous copy kept beside it as `.bak`); a copy in a git checkout is updated with `git pull` instead |
 | `hook` | internal — called by the PVE hookscript shim with (vmid, phase) |
 
-## Self-update
+## Self-check and update
 
-The script is installed by hand, so local copies drift. Build paths
-(`up` and GUI Start) therefore compare the running script's sha256 with
-the copy on `main` (`RAW_URL`); when they differ, the current copy is
-installed (after passing `bash -n`; the previous copy is kept as
-`ai-sandbox.sh.bak`; the swap is an atomic `mv`) and the script re-runs
-itself once. If the check cannot run (offline, timeout, invalid file) it
-warns and proceeds. `AUTO_UPDATE=off` disables it;
-`/root/ai-sandbox.sh update` does it on demand. A copy inside a git
-checkout is never self-updated (that would rewrite a tracked file and
-break the next `git pull`); update it with `git pull`.
+The script is installed by hand, so local copies drift. `up` and `bake`
+therefore compare the running script's sha256 with the copy on `main`
+(`RAW_URL`). When they differ, they say so and carry on with the copy you
+have: nothing is installed until you decide. Read what changed on `main`,
+then run `/root/ai-sandbox.sh update`, which installs it (only after it
+passes `bash -n`; the previous copy is kept as `ai-sandbox.sh.bak`; the
+swap is an atomic `mv`). If the check cannot run (offline, timeout, invalid
+file) it warns and proceeds.
 
-Honest caveats: this is code that runs as root, fetched from GitHub
-without further review — the trust boundary is this repo's `main`
-branch. Hand-edited local copies are overwritten on the next build (your
-edits land in the `.bak`); patch locally only with `AUTO_UPDATE=off`.
+| `AUTO_UPDATE` | What `up` and `bake` do |
+| --- | --- |
+| `check` *(default)* | say when the script differs from `main`; install nothing |
+| `on` | install `main`'s copy and re-run the command on it |
+| `off` | never fetch |
+
+A GUI Start never checks or fetches, whatever `AUTO_UPDATE` says: it runs
+the script you installed. A copy inside a git checkout is never checked or
+rewritten (that would change a tracked file and break the next
+`git pull`); update it with `git pull`.
+
+Honest caveat for `AUTO_UPDATE=on`: it runs code as root that was fetched
+from GitHub without review, so the trust boundary becomes this repo's
+`main` branch, and hand-edited local copies are overwritten on the next
+build (your edits land in the `.bak`). The default keeps that decision
+with you.
 
 ## Credentials (rotation and revocation)
 
@@ -1126,7 +1167,10 @@ PVE hookscript.)
   tried to park inside the Stop task. Update the script, then run
   `down <agent>` (or `up <agent>`) once.
 - `self-check: could not fetch/validate ...` (warning, build continues) —
-  the self-update check could not reach `RAW_URL`; harmless offline.
+  the self-check could not reach `RAW_URL`; harmless offline.
+- `self-check: this copy differs from main` — `main` has changed since you
+  installed the script. Read what changed, then run
+  `/root/ai-sandbox.sh update` (`AUTO_UPDATE=off` silences the check).
 - GUI console refuses every login, or ssh asks for a password — by
   design: no root password, key-only SSH. Use
   `/root/ai-sandbox.sh ssh <agent>` (or `ssh -i
@@ -1135,6 +1179,13 @@ PVE hookscript.)
   (fresh host keys). `up` and GUI Start purge the host-side entry
   automatically; on a desktop with a hand-rolled config,
   `ssh-keygen -R <ip>`.
+- `Host key verification failed` when VS Code or `ssh ai-sandbox-<agent>`
+  connects from the desktop — the sandbox was rebuilt (from the GUI, or on
+  the host) since the desktop pinned its host key. Run
+  `.\ai-sandbox.ps1 connect <agent>` (or `ssh <agent>`, or
+  `vscode-connect`) to pin the new key. If that says `'sshinfo' is not
+  allowed`, the host's copy is older than the desktop scripts: update the
+  host first.
 - `export`'s scp line points at an unreachable address — rerun with
   `HOST_IP=<reachable-address> /root/ai-sandbox.sh export <agent>`.
 - `up`, `down`, `purge`, or a GUI Stop/Restart aborts with the **work
@@ -1142,7 +1193,11 @@ PVE hookscript.)
   it and re-run; `FORCE=1` proceeds without prompting (a rescue archive
   is still taken first). Archives go to the first usable entry of
   `RESCUE_STORAGE`; if the archive fails, nothing is destroyed. Recover
-  one with `pct restore <CTID> <archive>`.
+  one with `pct restore <CTID> <archive>`. The newest `RESCUE_KEEP` rescue
+  archives are kept; only archives the work guard made count, so your own
+  backups of the CT, and any rescue archive you protect in the GUI, are
+  never pruned. Rescue archives made by an older copy of the script are not
+  on its list: delete those yourself when you no longer need them.
 - `warning: Proxmox Datacenter firewall is disabled` — per-CT egress
   rules are written but not enforced; see the
   [prerequisite](#2-host-enforced-proxmox-lxc-firewall-outside-container-control).
@@ -1152,8 +1207,9 @@ PVE hookscript.)
   [layer 2](#2-host-enforced-proxmox-lxc-firewall-outside-container-control))
   and rebuild (`down`, or `up`).
 - The container cannot reach a LAN Git server, proxy, or registry —
-  expected under `lan-block`. Punch a surgical hole with
-  `EGRESS_ALLOW=<ip>/32`.
+  expected under `lan-block`. Punch a surgical hole for just the port it
+  needs with `EGRESS_ALLOW=<ip>:<port>` (an address alone opens every port
+  on it).
 - `refusing to overwrite unmanaged firewall ruleset` — a `.fw` file
   without this script's marker sits at that CTID; inspect it, pick
   another `CTID`, or set `FIREWALL=off`.
@@ -1178,7 +1234,8 @@ Mistral-specific:
 `pvesm`, `vzdump`, `systemd-run`, and `systemctl` commands: argument
 handling, config precedence and safety, a full `up`, the ownership guard,
 the GUI hook path (including GUI Stop's deferred park), `down`, `export`,
-and two agents running in parallel. It needs root, bash, python3, and
+the work guard and rescue retention, egress rules, the self-check,
+`sshinfo`, and two agents running in parallel. It needs root, bash, python3, and
 `ssh-keygen`, and refuses to run on a real Proxmox host:
 
 ```bash
@@ -1198,7 +1255,7 @@ on your PVE host before relying on a change.
 
 Work is tracked as PTFs (fixes delivered as PRs):
 
-1. **PTF 1 — profiles and instances** *(this release)*: the Mistral
+1. **PTF 1 — profiles and instances** *(done)*: the Mistral
    sandbox refactored into an agent profile; per-agent instances that
    can run in parallel; host state and config files under
    `/root/.ai-sandbox`.
@@ -1216,10 +1273,20 @@ Work is tracked as PTFs (fixes delivered as PRs):
    `/root/.ai-sandbox/profiles/<agent>.sh`, checked before it is
    sourced; Codex CLI as a shipped example (Claude Code on DeepSeek
    started as one and is built in now).
-6. **PTF 6 — desktop control** *(this release)*: `ai-sandbox.ps1` drives
+6. **PTF 6 — desktop control** *(done)*: `ai-sandbox.ps1` drives
    `up`/`down`/`status`, secrets and drop-in profiles from a Windows desktop
    through `ai-sandbox-remote.sh`, a restricted-key dispatcher on the host
    (see [Driving it from your desktop](#driving-it-from-your-desktop-restricted-key)).
+7. **DeepSeek, OpenCode and a cheat sheet** *(done)*: Claude Code on
+   DeepSeek as the built-in `deepseek` agent; OpenCode on DeepSeek as a
+   drop-in example, optionally with a local llama-server model; a one-page
+   [cheat sheet](cheatsheet.md).
+8. **Review fixes** *(this release)*: every teardown checks the sandbox it
+   is about to destroy for unsaved work; the self-check reports instead of
+   installing (`AUTO_UPDATE=check`) and a GUI Start never fetches code;
+   desktop connections pin each rebuild's SSH host key and fetch a sandbox
+   key that changed; `EGRESS_ALLOW` entries can open a single port; rescue
+   retention prunes only the archives it made.
 
 Decisions so far: parallel instances (one CT per agent from a shared
 golden template); both API keys and subscription tokens supported where
@@ -1244,6 +1311,12 @@ the provider allows; weekly bake, no CLI update at spawn by default.
   models, LUKS-encrypt the PVE host.
 - Destructive operations are ownership-guarded and fail closed in GUI
   hooks.
+- The script never replaces itself unless you ask: by default the
+  self-check only reports that `main` has changed (`AUTO_UPDATE=check`),
+  and a GUI Start never fetches code.
+- Desktop connections through the scripts' `ai-sandbox-<agent>` entries pin
+  each rebuild's SSH host key, read by the host from inside the container,
+  so another device on your LAN cannot pose as a sandbox to them.
 - The isolation boundary includes **tool and connector access**, not
   just the container: every build disables the agent's connectors, MCP
   servers, and auto-approve by default and attaches a host-enforced
