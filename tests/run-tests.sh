@@ -154,14 +154,26 @@ check "up leaves no guard stamp behind" [ ! -e "$STAMP" ]
 out="$(run MOCK_WORK="$WORK" "$S" down mistral 2>&1)"; rc=$?
 check_sh "down right after up still scans the new sandbox and refuses" '[ $rc -ne 0 ] && grep -q "work guard (down): the sandbox holds work" <<<"$out" && grep -q "/root/proj: 0 modified, 0 new, 2 unpushed" <<<"$out"'
 check "  ...leaving it running, not parked" [ -e "$T/run/1051" ]
-( exit 0 ) & dead=$!; wait "$dead"
-printf '%s\n' "$dead" > "$STAMP"
+start_of() {   # $1 = PID; its start time, as the script records it in the stamp
+  local s; local -a f
+  s="$(cat "/proc/$1/stat")"; s="${s##*) }"; read -r -a f <<<"$s"; echo "${f[19]}"
+}
+sleep 30 & gone=$!; gone_start="$(start_of "$gone")"; kill "$gone"; wait "$gone" 2>/dev/null
+printf '%s %s\n' "$gone" "$gone_start" > "$STAMP"
 out="$(run MOCK_WORK="$WORK" "$S" down mistral 2>&1)"; rc=$?
 check_sh "a fresh stamp from an operation that has ended counts for nothing" '[ $rc -ne 0 ] && grep -q "work guard (down)" <<<"$out"'
 sleep 30 & live=$!
+printf '%s %s\n' "$live" "$(start_of "$live")" > "$STAMP"
+touch -d '20 minutes ago' "$STAMP"
+out="$(prestop)"; rc=$?
+check "pre-stop lets the stop of the operation that passed the guard through, however long its rescue backup took" [ $rc -eq 0 ]
+printf '%s 1\n' "$live" > "$STAMP"
+out="$(prestop)"; rc=$?
+check "  ...but not when that PID now belongs to another process (another start time)" [ $rc -ne 0 ]
 printf '%s\n' "$live" > "$STAMP"
 out="$(prestop)"; rc=$?
-check "pre-stop lets the stop of the operation that passed the guard through" [ $rc -eq 0 ]
+check "  ...nor for a stamp without a start time (an older script's)" [ $rc -ne 0 ]
+printf '%s %s\n' "$live" "$(start_of "$live")" > "$STAMP"
 kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
 out="$(prestop)"; rc=$?
 check_sh "  ...and refuses once that operation has ended" '[ $rc -ne 0 ] && grep -q "refusing to stop CT 1051 with unextracted work" <<<"$out"'

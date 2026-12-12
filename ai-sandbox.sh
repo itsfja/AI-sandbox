@@ -218,7 +218,6 @@ HOOK_SNIPPET_DIR="${HOOK_SNIPPET_DIR:-/var/lib/vz/snippets}"
 AUTO_UPDATE="${AUTO_UPDATE:-check}"     # check = up/bake report when main differs; on = also install it; off = never check
 RAW_URL="${RAW_URL:-https://raw.githubusercontent.com/itsfja/AI-sandbox/main/ai-sandbox.sh}"
 SHARED_LOCK="/run/lock/ai-sandbox.shared.lock"   # template/key/hook setup across instances
-GUARD_STAMP_TTL=600                   # longest a work-guard pass stays valid, and only while its operation runs
 STORAGE_CFG="${STORAGE_CFG:-/etc/pve/storage.cfg}"  # storage definitions (content/path lookup)
 FW_DIR="${FW_DIR:-/etc/pve/firewall}" # Proxmox firewall config dir (contains cluster.fw & <CTID>.fw)
 PVE_LXC_DIR="${PVE_LXC_DIR:-/etc/pve/lxc}"  # this node's CT configs (read directly; see ct_conf)
@@ -1064,25 +1063,40 @@ rescue_listed() {   # $1 = path; a vzdump archive of this CT, in a dump director
   esac
 }
 
-# A pass counts only for the operation that made it: the stamp holds that
-# process's PID ($$: the script's own PID, also inside subshells), and is
-# void once the process has exited or the stamp is older than the TTL.
-guard_stamp_write() { printf '%s\n' "$$" > "$GUARD_STAMP" 2>/dev/null || true; }
+# A pass counts only for the operation that made it, and for as long as
+# that operation runs: a rescue backup to slow storage can take far longer
+# than any fixed window, and the teardown's own stop comes after it. The
+# stamp names the process by its PID ($$: the script's own PID, also inside
+# subshells) and its start time, so a later process that is given the same
+# PID never matches. destroy_sandbox removes it once the CT is gone.
+proc_start() {   # $1 = PID; that process's start time (field 22 of /proc/<PID>/stat)
+  local s
+  local -a f
+  s="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
+  s="${s##*) }"   # field 2, the command name, may contain spaces: count from its ")"
+  read -r -a f <<<"$s"
+  [[ "${f[19]:-}" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "${f[19]}"
+}
+guard_stamp_write() {
+  local start
+  start="$(proc_start "$$")" || start=""
+  printf '%s %s\n' "$$" "$start" > "$GUARD_STAMP" 2>/dev/null || true
+}
 clear_guard_stamp() { rm -f "$GUARD_STAMP" 2>/dev/null || true; }
 
-guard_stamp_ok() {   # true while the operation that passed the guard is still running
+guard_stamp_ok() {   # true while the process that passed the guard still runs
+  local pid="" start="" now
   [ -f "$GUARD_STAMP" ] || return 1
-  local age pid
-  age="$(( $(date +%s) - $(stat -c %Y "$GUARD_STAMP" 2>/dev/null || echo 0) ))"
-  [ "$age" -le "$GUARD_STAMP_TTL" ] || return 1
-  pid="$(head -n 1 "$GUARD_STAMP" 2>/dev/null)"
-  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+  read -r pid start 2>/dev/null < "$GUARD_STAMP" || return 1
+  [[ "$pid" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ ]] || return 1
+  now="$(proc_start "$pid")" || return 1
+  [ "$now" = "$start" ]
 }
 
 work_guard() {   # $1 = teardown label (up|down|purge|pre-stop); fail-closed
   local findings ans label="${1:-teardown}"
   if guard_stamp_ok; then
-    touch "$GUARD_STAMP" 2>/dev/null || true
     return 0
   fi
   findings="$(sandbox_work_findings)"
@@ -1108,7 +1122,8 @@ work_guard() {   # $1 = teardown label (up|down|purge|pre-stop); fail-closed
     return 1
   fi
   # Approval given. Stamp BEFORE vzdump: its stop-mode stop triggers the
-  # pre-stop hook, which must see a fresh stamp to let the backup's stop through.
+  # pre-stop hook, which must see this operation's pass to let the backup's
+  # stop through, and so must the teardown's own stop once the backup is done.
   guard_stamp_write
   if ! rescue_archive; then
     clear_guard_stamp
