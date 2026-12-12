@@ -18,7 +18,8 @@ and that several agents can run side by side.
 | Mistral Vibe CLI | `mistral` | available |
 | Claude Code | `claude` | available |
 | Gemini CLI | `gemini` | available |
-| anything else (examples: OpenAI Codex CLI, Claude Code on DeepSeek) | drop-in profile | available (see [Writing a profile](#writing-a-profile)) |
+| Claude Code on DeepSeek | `deepseek` | available |
+| anything else (example: OpenAI Codex CLI) | drop-in profile | available (see [Writing a profile](#writing-a-profile)) |
 
 See [Roadmap](#roadmap) for what is coming and the design decisions behind it.
 
@@ -214,7 +215,7 @@ store and lock. Defaults:
 | `claude` | 1052 | `ai-sandbox-claude` | `ANTHROPIC_API_KEY=` or `CLAUDE_CODE_OAUTH_TOKEN=` → `/root/.claude/settings.json` | `/etc/claude-code/managed-settings.json` |
 | `gemini` | 1053 | `ai-sandbox-gemini` | `GEMINI_API_KEY=<key>` → `/root/.gemini/.env` | `/etc/gemini-cli/settings.json` |
 | `codex` (example drop-in) | 1054 | `ai-sandbox-codex` | `OPENAI_API_KEY=<key>` → `codex login --with-api-key` | `/etc/codex/requirements.toml` (mode 444) |
-| `deepseek` (example drop-in) | 1055 | `ai-sandbox-deepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.claude/settings.json` | as `claude` |
+| `deepseek` | 1055 | `ai-sandbox-deepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.claude/settings.json` | as `claude` |
 
 Override an agent's CTID with `CTID=` in its `config.env`. Instances do
 not share locks, so `up mistral` and a GUI Start of another agent can run
@@ -339,19 +340,9 @@ chmod 600 /root/.ai-sandbox/codex/secrets.env
 /root/ai-sandbox.sh up codex
 ```
 
-A second example, [`examples/profiles/deepseek.sh`](examples/profiles/deepseek.sh)
-(CT 1055), runs the same Claude Code CLI, policy and VS Code extension as
-`claude`, pointed at DeepSeek's Anthropic-compatible API with a DeepSeek
-Platform key (`DEEPSEEK_API_KEY=` from platform.deepseek.com/api_keys); no
-Anthropic account is involved. It reuses the built-in `claude` functions
-for install, verify and policy, and a bake that includes both installs
-Claude Code once. The models default to `deepseek-v4-pro` (main, Opus and
-Sonnet slots) and `deepseek-flash` (Haiku slot and subagents); set
-`DEEPSEEK_MODEL` / `DEEPSEEK_SMALL_MODEL` in
-`/root/.ai-sandbox/deepseek/config.env` to change them (`[1m]` suffix
-allowed). DeepSeek ignores prompt caching, so long sessions cost more than
-the token count suggests. The file's header has the install steps and the
-rest of DeepSeek's limits.
+Claude Code on DeepSeek, shipped here as a second example until it became
+the built-in `deepseek` agent, is described under
+[Claude Code on DeepSeek](#claude-code-on-deepseek-deepseek).
 
 A drop-in is sourced as root on every run, so the script checks it first,
 and refuses it (and stops) when:
@@ -368,10 +359,42 @@ and refuses it (and stops) when:
 - its `PROFILE_CTID` is not a number ≥ 100 or is already used by another
   profile.
 
+One exception: a leftover `deepseek.sh`, from when Claude Code on DeepSeek
+was an example drop-in, is skipped with a warning instead (never sourced),
+since `deepseek` is built in now. Remove it with
+`rm /root/.ai-sandbox/profiles/deepseek.sh`.
+
 A refused drop-in stops every command, GUI hooks included, so a bad file
 cannot start a CT half-configured; fix or remove it and the next run
 works. The built-in profiles near the top of `ai-sandbox.sh` are the
 reference for the helpers they use.
+
+### Claude Code on DeepSeek (`deepseek`)
+
+The built-in `deepseek` agent (CT 1055) runs the same Claude Code CLI,
+policy and VS Code extension as `claude`, pointed at DeepSeek's
+Anthropic-compatible API (`https://api.deepseek.com/anthropic`) with a
+DeepSeek Platform key; no Anthropic account is involved. It reuses the
+`claude` functions for install, verify and policy, so a bake that includes
+both installs Claude Code once.
+
+```bash
+install -d -m 700 /root/.ai-sandbox/deepseek
+printf 'DEEPSEEK_API_KEY=<key>\n' > /root/.ai-sandbox/deepseek/secrets.env   # platform.deepseek.com/api_keys
+chmod 600 /root/.ai-sandbox/deepseek/secrets.env
+/root/ai-sandbox.sh up deepseek
+```
+
+The models default to `deepseek-v4-pro` (main, Opus and Sonnet slots) and
+`deepseek-flash` (Haiku slot and subagents); set `DEEPSEEK_MODEL` /
+`DEEPSEEK_SMALL_MODEL` in `/root/.ai-sandbox/deepseek/config.env` to change
+them (`[1m]` suffix allowed). Claude Code has no metadata for DeepSeek's
+model IDs, so the profile declares a 1M-token context and 128000 output
+tokens (Claude Code's cap for a model it does not know);
+`DEEPSEEK_CONTEXT_TOKENS` / `DEEPSEEK_MAX_OUTPUT_TOKENS` override them.
+DeepSeek ignores prompt caching, so long sessions cost more than the token
+count suggests; MCP fields are ignored, image support depends on the model,
+and web search is billed as extra tokens.
 
 ## Configuration
 
@@ -565,12 +588,16 @@ copy it next to the clone first, as the message says.
 After that, for example for Claude Code on DeepSeek:
 
 ```powershell
-.\ai-sandbox.ps1 profile examples\profiles\deepseek.sh   # needs REMOTE_PROFILES=on (below)
 .\ai-sandbox.ps1 secret deepseek                         # asks for DEEPSEEK_API_KEY, hidden
 .\ai-sandbox.ps1 up deepseek -Code                       # build, then VS Code inside it
 .\ai-sandbox.ps1 ssh deepseek                            # or a terminal inside it
 .\ai-sandbox.ps1 down deepseek
 ```
+
+A drop-in such as [`examples/profiles/codex.sh`](examples/profiles/codex.sh)
+is installed the same way first, with
+`.\ai-sandbox.ps1 profile examples\profiles\codex.sh` (needs
+`REMOTE_PROFILES=on`, below).
 
 | Desktop command | What runs on the host |
 | --- | --- |
@@ -1154,7 +1181,8 @@ Work is tracked as PTFs (fixes delivered as PRs):
    settings policy, Node 22 for the npm package.
 5. **PTF 5 — drop-in profiles** *(done)*: any other agent as
    `/root/.ai-sandbox/profiles/<agent>.sh`, checked before it is
-   sourced; Codex CLI and Claude Code on DeepSeek as shipped examples.
+   sourced; Codex CLI as a shipped example (Claude Code on DeepSeek
+   started as one and is built in now).
 6. **PTF 6 — desktop control** *(this release)*: `ai-sandbox.ps1` drives
    `up`/`down`/`status`, secrets and drop-in profiles from a Windows desktop
    through `ai-sandbox-remote.sh`, a restricted-key dispatcher on the host

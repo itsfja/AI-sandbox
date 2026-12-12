@@ -113,23 +113,23 @@ check_sh "path traversal in the agent name is refused" '[ $rc -ne 0 ] && [ ! -e 
 
 echo "== profile (opt-in)"
 fresh
-P="$(printf 'profile_deepseek_meta() { PROFILE_CTID=1055; }\n' | base64 -w0)"
-out="$(R "profile deepseek" "$P" 2>&1)"; rc=$?
-check_sh "off by default" '[ $rc -ne 0 ] && grep -q "profile upload is off" <<<"$out" && [ ! -e "$T/state/profiles/deepseek.sh" ]'
+P="$(printf 'profile_codex_meta() { PROFILE_CTID=1054; }\n' | base64 -w0)"
+out="$(R "profile codex" "$P" 2>&1)"; rc=$?
+check_sh "off by default" '[ $rc -ne 0 ] && grep -q "profile upload is off" <<<"$out" && [ ! -e "$T/state/profiles/codex.sh" ]'
 printf 'REMOTE_PROFILES=on\n' > "$T/state/config.env"; chmod 600 "$T/state/config.env"
-out="$(R "profile deepseek" "$P" 2>&1)"; rc=$?
-D="$T/state/profiles/deepseek.sh"
-check_sh "REMOTE_PROFILES=on: installed, mode 644" '[ $rc -eq 0 ] && grep -q profile_deepseek_meta "$D" && [ "$(mode_of "$D")" = 644 ]'
-check_sh "  ...and the new agent is reported" 'grep -q "^deepseek " <<<"$out"'
-out="$(R "profile deepseek" $'\xEF\xBB\xBF'"$P"$'\r' 2>&1)"; rc=$?
+out="$(R "profile codex" "$P" 2>&1)"; rc=$?
+D="$T/state/profiles/codex.sh"
+check_sh "REMOTE_PROFILES=on: installed, mode 644" '[ $rc -eq 0 ] && grep -q profile_codex_meta "$D" && [ "$(mode_of "$D")" = 644 ]'
+check_sh "  ...and the new agent is reported" 'grep -q "^codex " <<<"$out"'
+out="$(R "profile codex" $'\xEF\xBB\xBF'"$P"$'\r' 2>&1)"; rc=$?
 check_sh "a byte-order mark and CR around the base64 are ignored" '[ $rc -eq 0 ] && head -c 3 "$D" | grep -q "^pro"'
 cp "$D" "$T/before0"
 chmod 666 "$T/state/config.env"
-out="$(R "profile deepseek" "$P" 2>&1)"; rc=$?
+out="$(R "profile codex" "$P" 2>&1)"; rc=$?
 check_sh "a group/world-writable config.env is refused, not trusted" '[ $rc -ne 0 ] && grep -q "group/other-writable" <<<"$out" && cmp -s "$D" "$T/before0"'
 chmod 600 "$T/state/config.env"
 cp "$D" "$T/before"
-out="$(R "profile deepseek" "$(printf 'profile_deepseek_meta() { :; } # REFUSE\n' | base64 -w0)" 2>&1)"; rc=$?
+out="$(R "profile codex" "$(printf 'profile_codex_meta() { :; } # REFUSE\n' | base64 -w0)" 2>&1)"; rc=$?
 check_sh "a profile ai-sandbox.sh refuses is rolled back to the previous one" '[ $rc -ne 0 ] && grep -q "refused the profile" <<<"$out" && cmp -s "$D" "$T/before"'
 out="$(R "profile newone" "$(printf '# REFUSE\nx() { :; }\n' | base64 -w0)" 2>&1)"; rc=$?
 check_sh "a refused new profile is removed" '[ $rc -ne 0 ] && [ ! -e "$T/state/profiles/newone.sh" ]'
@@ -137,6 +137,8 @@ out="$(R "profile bad" "$(printf 'f() {\n' | base64 -w0)" 2>&1)"; rc=$?
 check_sh "a syntax error is refused before install" '[ $rc -ne 0 ] && grep -q "syntax error" <<<"$out" && [ ! -e "$T/state/profiles/bad.sh" ]'
 out="$(R "profile claude" "$P" 2>&1)"; rc=$?
 check_sh "a built-in agent cannot be replaced" '[ $rc -ne 0 ] && grep -q "built-in agent" <<<"$out"'
+out="$(R "profile deepseek" "$P" 2>&1)"; rc=$?
+check_sh "  ...deepseek included (built in now)" '[ $rc -ne 0 ] && grep -q "built-in agent" <<<"$out" && [ ! -e "$T/state/profiles/deepseek.sh" ]'
 out="$(R "profile junk" "not base64 !!" 2>&1)"; rc=$?
 check_sh "invalid base64 is refused" '[ $rc -ne 0 ] && [ ! -e "$T/state/profiles/junk.sh" ]'
 

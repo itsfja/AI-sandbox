@@ -390,7 +390,7 @@ check "  ...strips SSH host keys, machine-id, authorized_keys" grep -qF 'rm -f /
 check "  ...and makes clones generate their own host keys at boot" grep -qF 'ExecStartPre=/usr/bin/ssh-keygen -A' "$T/calls.log"
 check "  ...checks every credential path" grep -q 'lxc-attach -n 1048 --clear-env -- env -i .* test -e /root/.vibe/.env$' "$T/calls.log"
 check_sh "  ...never injects a credential or policy" '! grep -q "/root/.vibe/.env\|config.toml" <(find "$T/ct/1048" -type f)'
-check "  ...stamps the image" grep -q '^baked=.* ctid=1048 agents=claude,gemini,mistral$' "$T/ct/1048/etc/ai-sandbox-golden"
+check "  ...stamps the image" grep -q '^baked=.* ctid=1048 agents=claude,deepseek,gemini,mistral$' "$T/ct/1048/etc/ai-sandbox-golden"
 check "  ...with every agent's CLI (BAKE_AGENTS=all)" grep -q 'curl -fsSL https://claude.ai/install.sh | bash' "$T/ct/1048/root/provision-base.sh"
 check "  ...records it as current on the host" [ "$(cat "$T/state/golden/current")" = 1048 ]
 check "  ...build-time firewall removed (the template never runs)" [ ! -e "$T/fw/1048.fw" ]
@@ -653,7 +653,7 @@ out="$(run AGENT_MCP=on AGENT_AUTO_APPROVE=on FORCE=1 RESCUE=0 "$S" up codex 2>&
 check_sh "  ...everything on: a valid TOML with no requirements" 'python3 -c "import tomllib,sys; assert tomllib.load(open(sys.argv[1],\"rb\"))=={}" "$R"'
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-check_sh "bake includes the drop-in agent (BAKE_AGENTS=all)" '[ $rc -eq 0 ] && grep -q "agents=claude,codex,gemini,mistral$" "$T/state/golden/stamp" && grep -q "@openai/codex" "$T/ct/1048/root/provision-base.sh"'
+check_sh "bake includes the drop-in agent (BAKE_AGENTS=all)" '[ $rc -eq 0 ] && grep -q "agents=claude,codex,deepseek,gemini,mistral$" "$T/state/golden/stamp" && grep -q "@openai/codex" "$T/ct/1048/root/provision-base.sh"'
 # --- refusals: each one stops the whole run, hooks included (fail closed)
 refused() {   # $1 = expected message (grep -E); runs `agents`
   out="$(run "$S" agents 2>&1)"; rc=$?
@@ -694,14 +694,17 @@ rm -f "$PD"/*.sh
 out="$(run "$S" agents 2>&1)"; rc=$?
 check_sh "with the bad drop-in removed, everything works again" '[ $rc -eq 0 ] && grep -q "mistral *CT 1051" <<<"$out"'
 
-echo "== example drop-in: Claude Code on DeepSeek"
+echo "== built-in: Claude Code on DeepSeek"
 fresh
 PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
-DS="$(cd "$HERE/../.." && pwd)/examples/profiles/deepseek.sh"
-dropin deepseek < "$DS"; dropin codex < "$EXAMPLE"
+dropin codex < "$EXAMPLE"
 out="$(run "$S" agents 2>&1)"; rc=$?
-check_sh "both example drop-ins load side by side (deepseek CT 1055, codex CT 1054)" '[ $rc -eq 0 ] && grep -q "deepseek *CT 1055 *Claude Code on DeepSeek" <<<"$out" && grep -q "codex *CT 1054" <<<"$out"'
+check_sh "deepseek is built in (CT 1055) and loads beside a drop-in (codex CT 1054)" '[ $rc -eq 0 ] && grep -q "deepseek *CT 1055 *Claude Code on DeepSeek" <<<"$out" && grep -q "codex *CT 1054" <<<"$out"'
 rm -f "$PD/codex.sh"
+printf 'profile_deepseek_meta() { PROFILE_CTID=1099; }\ntouch %s/sourced\n' "$T" | dropin deepseek
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "a leftover deepseek drop-in is skipped with a warning, never sourced" '[ $rc -eq 0 ] && grep -q "ignoring drop-in profile .*/deepseek.sh: .deepseek. is built in now" <<<"$out" && grep -q "deepseek *CT 1055" <<<"$out" && [ ! -e "$T/sourced" ]'
+rm -f "$PD/deepseek.sh"
 out="$(run "$S" up deepseek 2>&1)"; rc=$?
 check "up deepseek without secrets exits 0" [ $rc -eq 0 ]
 [ $rc -eq 0 ] || echo "$out" | tail -8
