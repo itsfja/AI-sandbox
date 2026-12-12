@@ -184,7 +184,7 @@ make_clone() {   # $1 = dir under $T/root
 }
 fresh_root
 out="$(IS "$T/copy.sh" "" 2>&1)"; rc=$?
-check_sh "nothing on the host: installs the copy" '[ $rc -eq 0 ] && [ -f "$T/root/ai-sandbox.sh" ] && [ ! -L "$T/root/ai-sandbox.sh" ] && grep -q fresh-copy "$T/root/ai-sandbox.sh" && grep -q "self-updates" <<<"$out"'
+check_sh "nothing on the host: installs the copy" '[ $rc -eq 0 ] && [ -f "$T/root/ai-sandbox.sh" ] && [ ! -L "$T/root/ai-sandbox.sh" ] && grep -q fresh-copy "$T/root/ai-sandbox.sh" && grep -q "brings it up to date with main" <<<"$out"'
 fresh_root; make_clone AI-sandbox
 out="$(IS "$T/copy.sh" "" 2>&1)"; rc=$?
 check_sh "a git clone beside it: links to the clone, no copy" '[ $rc -eq 0 ] && [ -L "$T/root/ai-sandbox.sh" ] && [ "$(readlink -f "$T/root/ai-sandbox.sh")" = "$(readlink -f "$T/root/AI-sandbox/ai-sandbox.sh")" ]'

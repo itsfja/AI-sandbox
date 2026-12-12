@@ -22,7 +22,7 @@
 #   timer [on|off]   weekly `bake` via a systemd timer (BAKE_SCHEDULE); no
 #                    argument shows its schedule, next run and last result
 #   refresh-stub     INTERNAL — re-park a pristine stub onto the new golden
-#   update           self-update from main (previous copy kept as .bak)
+#   update           install main's copy now (previous copy kept as .bak)
 #   hook             INTERNAL — called by the PVE hookscript shim (vmid, phase)
 #   park-deferred    INTERNAL — run by systemd after a GUI Stop (agent, vmid)
 #
@@ -56,7 +56,8 @@
 #                   teardowns are rescue-archived with vzdump first
 #   HARDENED        default-deny agent config (connectors/MCP/auto-approve)
 #                   plus a host-side PVE egress firewall (lan-block)
-#   SELF-UPDATING   build paths sha256-check against main and self-install
+#   SELF-CHECKING   up/bake sha256-check against main and report drift;
+#                   installing it is opt-in (AUTO_UPDATE=on) or `update`
 #
 # Optional: a `provision.sh` beside this script, or <agent>/provision.sh
 # under $STATE_DIR, runs INSIDE the fresh CT after base provisioning.
@@ -212,7 +213,7 @@ check_profile_ctids() {
 SANDBOX_TAG="${SANDBOX_TAG:-ai-sandbox}"   # ownership tag; guard_ct() enforces it
 HOOK_VOL_ID="local:snippets/ai-sandbox-hook.sh"
 HOOK_SNIPPET_DIR="${HOOK_SNIPPET_DIR:-/var/lib/vz/snippets}"
-AUTO_UPDATE="${AUTO_UPDATE:-on}"        # on = build paths self-check against main; off = never check
+AUTO_UPDATE="${AUTO_UPDATE:-check}"     # check = up/bake report when main differs; on = also install it; off = never check
 RAW_URL="${RAW_URL:-https://raw.githubusercontent.com/itsfja/AI-sandbox/main/ai-sandbox.sh}"
 SHARED_LOCK="/run/lock/ai-sandbox.shared.lock"   # template/key/hook setup across instances
 GUARD_STAMP_TTL=600                   # longest a work-guard pass stays valid, and only while its operation runs
@@ -636,24 +637,27 @@ hook_lock() {   # $1 = phase; rc 0 = lock acquired (do the work), rc 1 = passthr
   return 1
 }
 
-# Self-update: the script is installed by hand (curl one-liner), so local
+# Self-check: the script is installed by hand (curl one-liner), so local
 # copies drift silently — bugs fixed on main keep biting a stale host
 # copy (that is literally how #10 went undetected). Design:
-#   * build paths only (`up` and the GUI pre-start hook) self-check
-#     against main (RAW_URL) via a sha256 comparison; status/ip/shell
-#     stay instant and network-free.
-#   * stale -> install the current copy (bash -n validated, previous
-#     copy kept as $0.bak, atomic mv: a concurrently running instance
-#     keeps executing the old inode undisturbed) and re-exec ONCE
-#     (AI_SANDBOX_SELF_UPDATED guard), so the build that noticed the
-#     drift runs current code.
+#   * `up` and `bake` compare the running script's sha256 with main's
+#     (RAW_URL); status/ip/shell and every GUI hook stay network-free.
+#   * AUTO_UPDATE=check (default): a difference is reported, and nothing
+#     is installed. Installing is your decision: an automatic install
+#     would run whatever reaches main (a bad merge, a stolen token) as
+#     root on every host at its next build, unreviewed.
+#   * AUTO_UPDATE=on (opt-in): install the current copy (bash -n
+#     validated, previous copy kept as $0.bak, atomic mv: a concurrently
+#     running instance keeps executing the old inode undisturbed) and
+#     re-exec ONCE (AI_SANDBOX_SELF_UPDATED guard), so the build that
+#     noticed the drift runs current code. Hand edits are overwritten
+#     (they land in the .bak). Even then, the GUI pre-start hook never
+#     fetches or installs anything.
 #   * the check never blocks: an unreachable URL, a timeout, or a
 #     fetched file that fails bash -n all degrade to a warning and the
-#     current (old) script proceeds.
-#   * AUTO_UPDATE=off disables the automatic check entirely; the
-#     `update` subcommand performs the same install explicitly.
-#   * hand-edited local copies are overwritten on build paths (the
-#     edits land in the .bak); patch locally only with AUTO_UPDATE=off.
+#     current script proceeds.
+#   * AUTO_UPDATE=off: no check at all. The `update` subcommand installs
+#     main's copy on demand, whatever AUTO_UPDATE says.
 
 fetch_current_script() {   # $1 = dest path, $2 = curl timeout (s)
   curl -fsSL -m "${2:-15}" "$RAW_URL" > "$1" 2>/dev/null && bash -n "$1"
@@ -684,8 +688,12 @@ script_git_checkout() {   # echoes the checkout root, rc 0 when inside one
   return 1
 }
 
-self_check() {   # "$@" = full original argv; installs + re-execs once if stale
-  [ "$AUTO_UPDATE" = "on" ] || return 0
+self_check() {   # "$@" = full original argv; reports drift, or (AUTO_UPDATE=on) installs + re-execs once
+  case "$AUTO_UPDATE" in
+    check|on) ;;
+    off) return 0 ;;
+    *) echo "warning: AUTO_UPDATE='$AUTO_UPDATE' is not check, on or off; treating it as off" >&2; return 0 ;;
+  esac
   [ -z "${AI_SANDBOX_SELF_UPDATED:-}" ] || return 0
   local repo
   if repo="$(script_git_checkout)"; then
@@ -701,6 +709,12 @@ self_check() {   # "$@" = full original argv; installs + re-execs once if stale
   fi
   if [ "$(sha256sum "$(readlink -f "$0")" | awk '{print $1}')" = "$(sha256sum "$tmp" | awk '{print $1}')" ]; then
     rm -f "$tmp"
+    return 0
+  fi
+  if [ "$AUTO_UPDATE" != "on" ]; then
+    rm -f "$tmp"
+    echo "self-check: this copy differs from main ($RAW_URL); nothing was installed." >&2
+    echo "  review what changed on main, then run: $0 update   (AUTO_UPDATE=off silences this check)" >&2
     return 0
   fi
   bak="$(install_current_script "$tmp")"
@@ -2361,7 +2375,7 @@ cmd_hook() {
       # pct destroy/create/set on this CT from here (they would time out
       # on that lock). Boot only a pristine stub left by down / GUI Stop;
       # anything else aborts the Start (non-zero exit) with directions.
-      self_check hook "$vmid" "$phase"
+      # No self-check here: a Start must never fetch, let alone run, code.
       # checked before hook_lock: the park job holds the serial lock, and a
       # lock holder would otherwise make this phase pass through and boot
       # a CT that was never checked (this is also what refuses GUI Restart)

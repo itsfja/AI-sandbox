@@ -359,9 +359,9 @@ remove_keys() {
 
 # --------------------------- which ai-sandbox.sh ----------------------------
 # The verbs run $SCRIPT (ai-sandbox.sh beside this file). It must be the
-# copy the host already uses: a second, curl-style copy would self-update
-# from main and, on its next build, point the PVE GUI hook shim at itself
-# instead of at your git clone. So link to the existing one when there is
+# copy the host already uses: a second, curl-style copy would drift from
+# your git clone and, on its next build, point the PVE GUI hook shim at
+# itself instead of at the clone. So link to the existing one when there is
 # one; ai-sandbox.sh resolves the link (readlink -f) for every path it uses.
 
 hook_target() {   # the script the PVE hook shim execs, if it still exists
@@ -429,7 +429,7 @@ install_script() {   # $1 = copy to install when none exists; $2 = optional path
   if [ -n "$t" ]; then link_script "$t"; return 0; fi
   [ -f "$copy" ] || die "usage: install-script <copy-of-ai-sandbox.sh> [path]"
   install -m 755 "$copy" "$SCRIPT"
-  echo "installed $SCRIPT (no existing ai-sandbox.sh found; this copy self-updates from main)"
+  echo "installed $SCRIPT (no existing ai-sandbox.sh found; '$SCRIPT update' brings it up to date with main)"
 }
 
 # --------------------------- dispatch ---------------------------------------

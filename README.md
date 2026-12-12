@@ -9,8 +9,8 @@ with full outbound internet access, without handing it your machine.
 AI-sandbox is the generalisation of
 [mistral-sandbox](https://github.com/itsfja/mistral-sandbox), which
 stays as it is. All of its safety machinery (ownership guard, work-loss
-guard, rescue archive, egress firewall, GUI trap, self-update) is carried
-over unchanged; what is new is that the agent is a pluggable **profile**
+guard, rescue archive, egress firewall, GUI trap, self-check) is carried
+over; what is new is that the agent is a pluggable **profile**
 and that several agents can run side by side.
 
 | Agent | Profile | Status |
@@ -74,8 +74,9 @@ For day-to-day commands on one page, see [cheatsheet.md](cheatsheet.md).
   (connectors, MCP servers, and auto-approve all off) and a host-side
   Proxmox egress firewall that blocks your LAN. See
   [Connector & egress hardening](#connector--egress-hardening).
-- **Self-updating** — build paths sha256-check the script against `main`
-  and install the current copy when stale.
+- **Self-checking** — `up` and `bake` sha256-check the script against
+  `main` and tell you when it differs. Installing that copy is your call
+  (`update`, or `AUTO_UPDATE=on`); a GUI Start never fetches code.
 - **Configurable without your shell** — settings can live in
   `config.env` files on the host, so GUI Start/Stop (which run without
   your environment) honour them too.
@@ -111,8 +112,10 @@ chmod +x /root/ai-sandbox.sh
 
 Prefer git? `git clone https://github.com/itsfja/AI-sandbox.git` and use
 the script from the checkout; every later step is identical. A curl copy
-keeps itself current (see [Self-update](#self-update)); a git checkout is
-updated with `git pull` instead, and the script never rewrites it.
+tells you when `main` has moved on, and `/root/ai-sandbox.sh update`
+installs it (see [Self-check and update](#self-check-and-update)); a git
+checkout is updated with `git pull` instead, and the script never rewrites
+it.
 
 ### 2. Add the agent's credential (one time per agent)
 
@@ -478,7 +481,7 @@ Settings (all optional):
 | `SANDBOX_TAG` | `ai-sandbox` | ownership tag enforced by the guard |
 | `EXPORT_DIR` | `/root/ai-sandbox-export/<agent>` | where `export` writes the desktop bundle |
 | `HOST_IP` | first of `hostname -I` | host address in `export`'s scp hint |
-| `AUTO_UPDATE` | `on` | build-path self-check against `main` |
+| `AUTO_UPDATE` | `check` | `check`: `up`/`bake` say when the script differs from `main`; `on`: also install it and re-run; `off`: never fetch (see [Self-check and update](#self-check-and-update)) |
 | `RAW_URL` | this repo's `main` | where the self-check fetches from |
 | `FORCE` | `0` | `1` = proceed through the work guard without prompting (still rescue-archives) |
 | `RESCUE` | `1` | take the pre-teardown rescue archive |
@@ -602,9 +605,9 @@ The desktop must run the same `ai-sandbox.sh` you run on the host, so
 `init` makes `/root/ai-sandbox.sh` that copy. It keeps an existing
 `/root/ai-sandbox.sh`. If there is none, it links it to the script the
 Proxmox GUI hooks already run, or to a git clone of this repo in `/root`
-(such as `/root/AI-sandbox`). It installs a fresh, self-updating copy only
-when it finds neither. With a git clone elsewhere, or several of them, name
-it yourself:
+(such as `/root/AI-sandbox`). It installs a fresh copy only when it finds
+neither (`/root/ai-sandbox.sh update` brings that copy up to date later).
+With a git clone elsewhere, or several of them, name it yourself:
 
 ```powershell
 .\ai-sandbox.ps1 init -PveHost root@192.168.3.188 -PveScript /opt/AI-sandbox/ai-sandbox.sh
@@ -1014,26 +1017,36 @@ References: [Vibe Work Connectors](https://docs.mistral.ai/vibe/work/connectors)
 | `agents` | list the agent profiles and their default CTIDs |
 | `bake` | build a golden template with every agent's CLI in the free slot (see [Golden template](#golden-template-bake)) |
 | `timer [on\|off]` | weekly `bake` via a systemd timer; no argument shows its schedule, next run and last result |
-| `update` | self-update the script from `main` (previous copy kept beside it) |
+| `update` | install `main`'s copy of the script now (previous copy kept beside it as `.bak`); a copy in a git checkout is updated with `git pull` instead |
 | `hook` | internal — called by the PVE hookscript shim with (vmid, phase) |
 
-## Self-update
+## Self-check and update
 
-The script is installed by hand, so local copies drift. Build paths
-(`up` and GUI Start) therefore compare the running script's sha256 with
-the copy on `main` (`RAW_URL`); when they differ, the current copy is
-installed (after passing `bash -n`; the previous copy is kept as
-`ai-sandbox.sh.bak`; the swap is an atomic `mv`) and the script re-runs
-itself once. If the check cannot run (offline, timeout, invalid file) it
-warns and proceeds. `AUTO_UPDATE=off` disables it;
-`/root/ai-sandbox.sh update` does it on demand. A copy inside a git
-checkout is never self-updated (that would rewrite a tracked file and
-break the next `git pull`); update it with `git pull`.
+The script is installed by hand, so local copies drift. `up` and `bake`
+therefore compare the running script's sha256 with the copy on `main`
+(`RAW_URL`). When they differ, they say so and carry on with the copy you
+have: nothing is installed until you decide. Read what changed on `main`,
+then run `/root/ai-sandbox.sh update`, which installs it (only after it
+passes `bash -n`; the previous copy is kept as `ai-sandbox.sh.bak`; the
+swap is an atomic `mv`). If the check cannot run (offline, timeout, invalid
+file) it warns and proceeds.
 
-Honest caveats: this is code that runs as root, fetched from GitHub
-without further review — the trust boundary is this repo's `main`
-branch. Hand-edited local copies are overwritten on the next build (your
-edits land in the `.bak`); patch locally only with `AUTO_UPDATE=off`.
+| `AUTO_UPDATE` | What `up` and `bake` do |
+| --- | --- |
+| `check` *(default)* | say when the script differs from `main`; install nothing |
+| `on` | install `main`'s copy and re-run the command on it |
+| `off` | never fetch |
+
+A GUI Start never checks or fetches, whatever `AUTO_UPDATE` says: it runs
+the script you installed. A copy inside a git checkout is never checked or
+rewritten (that would change a tracked file and break the next
+`git pull`); update it with `git pull`.
+
+Honest caveat for `AUTO_UPDATE=on`: it runs code as root that was fetched
+from GitHub without review, so the trust boundary becomes this repo's
+`main` branch, and hand-edited local copies are overwritten on the next
+build (your edits land in the `.bak`). The default keeps that decision
+with you.
 
 ## Credentials (rotation and revocation)
 
@@ -1126,7 +1139,10 @@ PVE hookscript.)
   tried to park inside the Stop task. Update the script, then run
   `down <agent>` (or `up <agent>`) once.
 - `self-check: could not fetch/validate ...` (warning, build continues) —
-  the self-update check could not reach `RAW_URL`; harmless offline.
+  the self-check could not reach `RAW_URL`; harmless offline.
+- `self-check: this copy differs from main` — `main` has changed since you
+  installed the script. Read what changed, then run
+  `/root/ai-sandbox.sh update` (`AUTO_UPDATE=off` silences the check).
 - GUI console refuses every login, or ssh asks for a password — by
   design: no root password, key-only SSH. Use
   `/root/ai-sandbox.sh ssh <agent>` (or `ssh -i

@@ -332,6 +332,21 @@ check "  ...without touching the network" bash -c "! grep -q 'could not fetch' <
 out="$(run "$S" update 2>&1)"; rc=$?
 check_sh "update refuses in a git checkout, pointing at git pull" '[ $rc -ne 0 ] && grep -q "git -C .* pull" <<<"$out"'
 rm -rf "$T/.git"
+# RAW_URL served from a file (cygpath: a Windows curl needs a drive path)
+fileurl() { if command -v cygpath >/dev/null 2>&1; then echo "file:///$(cygpath -m "$1")"; else echo "file://$1"; fi; }
+printf '#!/usr/bin/env bash\necho "NEW COPY RAN: $*"\n' > "$T/main-copy.sh"
+before="$(sha256sum "$S" | cut -d' ' -f1)"
+out="$(run env -u AUTO_UPDATE RAW_URL="$(fileurl "$T/main-copy.sh")" FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "by default the self-check reports that main differs" '[ $rc -eq 0 ] && grep -q "self-check: this copy differs from main" <<<"$out" && ! grep -q "NEW COPY RAN" <<<"$out"'
+check "  ...and installs nothing" [ "$(sha256sum "$S" | cut -d' ' -f1)" = "$before" ]
+out="$(env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" bash -c "$(hookvars) AUTO_UPDATE=on RAW_URL=$(fileurl "$T/main-copy.sh") $S hook 1051 pre-start" 2>&1)"
+check_sh "GUI pre-start never fetches, even with AUTO_UPDATE=on" '! grep -qE "self-check|self-update|NEW COPY RAN" <<<"$out"'
+check "  ...and installs nothing" [ "$(sha256sum "$S" | cut -d' ' -f1)" = "$before" ]
+out="$(run AUTO_UPDATE=on RAW_URL="$(fileurl "$T/main-copy.sh")" FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "AUTO_UPDATE=on installs main and re-runs the command on it" '[ $rc -eq 0 ] && grep -q "NEW COPY RAN: up mistral" <<<"$out" && cmp -s "$S" "$T/main-copy.sh" && [ -f "$S.bak" ]'
+cp "$S.bak" "$S"
+out="$(run AUTO_UPDATE=yes FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "an unknown AUTO_UPDATE value warns and checks nothing" '[ $rc -eq 0 ] && grep -q "AUTO_UPDATE=.yes. is not check, on or off" <<<"$out" && ! grep -q "self-check:" <<<"$out"'
 
 echo "== IPv6: EGRESS_DENY and the public-IPv6 warning"
 fresh
