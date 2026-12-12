@@ -214,6 +214,17 @@ out="$(IS "$T/copy.sh" "$T/root/nope/ai-sandbox.sh" 2>&1)"; rc=$?
 check_sh "-PveScript to a missing file is refused" '[ $rc -ne 0 ] && grep -q "no ai-sandbox.sh at" <<<"$out"'
 out="$(IS "$T/copy.sh" '/root/x;rm -rf /' 2>&1)"; rc=$?
 check_sh "-PveScript with shell characters is refused" '[ $rc -ne 0 ] && grep -q "invalid path" <<<"$out"'
+fresh_root; make_clone AI-sandbox
+printf '#!/usr/bin/env bash\necho clone-dispatcher\n' > "$T/root/AI-sandbox/ai-sandbox-remote.sh"
+printf '#!/usr/bin/env bash\necho old-copy\n' > "$T/root/ai-sandbox-remote.sh"
+out="$(IS "$T/copy.sh" "" 2>&1)"; rc=$?
+check_sh "with a clone, the installed dispatcher copy becomes a link to the clone's own" '[ $rc -eq 0 ] && [ -L "$T/root/ai-sandbox-remote.sh" ] && [ "$(readlink -f "$T/root/ai-sandbox-remote.sh")" = "$(readlink -f "$T/root/AI-sandbox/ai-sandbox-remote.sh")" ] && grep -q "git pull in" <<<"$out"'
+out="$(IS "$T/copy.sh" "" 2>&1)"; rc=$?
+check_sh "  ...and is idempotent" '[ $rc -eq 0 ] && ! grep -q "git pull in" <<<"$out"'
+fresh_root
+printf '#!/usr/bin/env bash\necho old-copy\n' > "$T/root/ai-sandbox-remote.sh"
+out="$(IS "$T/copy.sh" "" 2>&1)"; rc=$?
+check_sh "without a clone, the installed dispatcher stays a file" '[ $rc -eq 0 ] && [ ! -L "$T/root/ai-sandbox-remote.sh" ] && grep -q old-copy "$T/root/ai-sandbox-remote.sh"'
 
 echo "== review fixes: failures never shrink a file"
 # a grep that fails mid-filter (as on a full /tmp): writes part, exits 2

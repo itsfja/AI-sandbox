@@ -154,20 +154,47 @@ check "up leaves no guard stamp behind" [ ! -e "$STAMP" ]
 out="$(run MOCK_WORK="$WORK" "$S" down mistral 2>&1)"; rc=$?
 check_sh "down right after up still scans the new sandbox and refuses" '[ $rc -ne 0 ] && grep -q "work guard (down): the sandbox holds work" <<<"$out" && grep -q "/root/proj: 0 modified, 0 new, 2 unpushed" <<<"$out"'
 check "  ...leaving it running, not parked" [ -e "$T/run/1051" ]
-( exit 0 ) & dead=$!; wait "$dead"
-printf '%s\n' "$dead" > "$STAMP"
+start_of() {   # $1 = PID; its start time, as the script records it in the stamp
+  local s; local -a f
+  s="$(cat "/proc/$1/stat")"; s="${s##*) }"; read -r -a f <<<"$s"; echo "${f[19]}"
+}
+sleep 30 & gone=$!; gone_start="$(start_of "$gone")"; kill "$gone"; wait "$gone" 2>/dev/null
+printf '%s %s\n' "$gone" "$gone_start" > "$STAMP"
 out="$(run MOCK_WORK="$WORK" "$S" down mistral 2>&1)"; rc=$?
 check_sh "a fresh stamp from an operation that has ended counts for nothing" '[ $rc -ne 0 ] && grep -q "work guard (down)" <<<"$out"'
 sleep 30 & live=$!
+printf '%s %s\n' "$live" "$(start_of "$live")" > "$STAMP"
+touch -d '20 minutes ago' "$STAMP"
+out="$(prestop)"; rc=$?
+check "pre-stop lets the stop of the operation that passed the guard through, however long its rescue backup took" [ $rc -eq 0 ]
+printf '%s 1\n' "$live" > "$STAMP"
+out="$(prestop)"; rc=$?
+check "  ...but not when that PID now belongs to another process (another start time)" [ $rc -ne 0 ]
 printf '%s\n' "$live" > "$STAMP"
 out="$(prestop)"; rc=$?
-check "pre-stop lets the stop of the operation that passed the guard through" [ $rc -eq 0 ]
+check "  ...nor for a stamp without a start time (an older script's)" [ $rc -ne 0 ]
+printf '%s %s\n' "$live" "$(start_of "$live")" > "$STAMP"
 kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
 out="$(prestop)"; rc=$?
 check_sh "  ...and refuses once that operation has ended" '[ $rc -ne 0 ] && grep -q "refusing to stop CT 1051 with unextracted work" <<<"$out"'
 out="$(run MOCK_WORK="$WORK" FORCE=1 RESCUE=0 "$S" down mistral 2>&1)"; rc=$?
 check_sh "FORCE=1 still proceeds past the findings" '[ $rc -eq 0 ] && grep -q "FORCE=1 - rescue-archiving, then proceeding" <<<"$out"'
 check "  ...and leaves no stamp for the next operation" [ ! -e "$STAMP" ]
+
+echo "== work guard: tool caches are never work"
+fresh
+run "$S" up mistral >/dev/null 2>&1
+mkrepo() {   # $1 = dir; a repo with one commit that no remote has
+  git -c init.defaultBranch=main init -q "$1" >/dev/null 2>&1 &&
+    git -C "$1" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m x >/dev/null 2>&1
+}
+for r in proj .codex/.tmp/plugins .cache/pre-commit/repo1 app/node_modules/dep; do mkrepo "$T/ct/1051/root/$r"; done
+out="$(run MOCK_GITSCAN=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "the real git scan reports a local-only repo of yours" '[ $rc -ne 0 ] && grep -q "/root/proj: 0 modified, 0 new, 1 unpushed" <<<"$out"'
+check_sh "  ...but no repo under .tmp (the Codex plugin cache), .cache or node_modules" '! grep -qE "codex|pre-commit|node_modules" <<<"$out"'
+rm -rf "$T/ct/1051/root/proj"
+out="$(run MOCK_GITSCAN=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "  ...so a sandbox holding only caches is parked without asking" '[ $rc -eq 0 ] && ! grep -q "work guard" <<<"$out"'
 
 echo "== rescue retention: only archives the rescue made are pruned"
 fresh

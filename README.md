@@ -66,7 +66,8 @@ For day-to-day commands on one page, see [cheatsheet.md](cheatsheet.md).
   task fails closed.
 - **Work-guarded** — no teardown silently incinerates unextracted work:
   a running sandbox is scanned for git repos with uncommitted changes,
-  meaningful new files, or unpushed commits. Findings abort the teardown
+  meaningful new files, or unpushed commits (tool caches under
+  `node_modules`, `.cache` or `.tmp` are skipped). Findings abort the teardown
   (interactive default-No; fail-closed when unattended) unless
   `FORCE=1`, and an approved teardown is rescue-archived with `vzdump`
   first.
@@ -601,7 +602,9 @@ login one time, then never again):
 `init` creates `~\.ssh\ai-sandbox-pve` (set a passphrase if you like),
 installs `ai-sandbox-remote.sh` on the host, adds the key to root's
 `authorized_keys` with the forced command, and saves the host in
-`%USERPROFILE%\.ai-sandbox\desktop.env`.
+`%USERPROFILE%\.ai-sandbox\desktop.env`. When the host runs
+`ai-sandbox.sh` from a git clone, `init` makes `/root/ai-sandbox-remote.sh`
+a link to the clone's own copy, so `git pull` there updates both.
 
 The desktop must run the same `ai-sandbox.sh` you run on the host, so
 `init` makes `/root/ai-sandbox.sh` that copy. It keeps an existing
@@ -1183,13 +1186,20 @@ PVE hookscript.)
   connects from the desktop — the sandbox was rebuilt (from the GUI, or on
   the host) since the desktop pinned its host key. Run
   `.\ai-sandbox.ps1 connect <agent>` (or `ssh <agent>`, or
-  `vscode-connect`) to pin the new key. If that says `'sshinfo' is not
-  allowed`, the host's copy is older than the desktop scripts: update the
-  host first.
+  `vscode-connect`) to pin the new key.
+- `'sshinfo' is not allowed over this key` from the desktop — the host's
+  dispatcher is older than the desktop scripts. Run `git pull` in the
+  host's clone. If the message stays, `/root/ai-sandbox-remote.sh` is a
+  copy of its own (an older `init` installed one) that `git pull` never
+  updates: link it to the clone's,
+  `ln -sfn /root/AI-sandbox/ai-sandbox-remote.sh /root/ai-sandbox-remote.sh`,
+  or run `init` again.
 - `export`'s scp line points at an unreachable address — rerun with
   `HOST_IP=<reachable-address> /root/ai-sandbox.sh export <agent>`.
 - `up`, `down`, `purge`, or a GUI Stop/Restart aborts with the **work
-  guard** — the running sandbox holds unpushed git work. Push or extract
+  guard** — the running sandbox holds unpushed git work. Tool caches never
+  count: repos under `node_modules`, `.cache` or `.tmp` (such as the Codex
+  extension's `~/.codex/.tmp/plugins`) are skipped. Push or extract
   it and re-run; `FORCE=1` proceeds without prompting (a rescue archive
   is still taken first). Archives go to the first usable entry of
   `RESCUE_STORAGE`; if the archive fails, nothing is destroyed. Recover
@@ -1286,7 +1296,10 @@ Work is tracked as PTFs (fixes delivered as PRs):
    installing (`AUTO_UPDATE=check`) and a GUI Start never fetches code;
    desktop connections pin each rebuild's SSH host key and fetch a sandbox
    key that changed; `EGRESS_ALLOW` entries can open a single port; rescue
-   retention prunes only the archives it made.
+   retention prunes only the archives it made. Follow-ups from first use: a
+   work-guard pass lasts for its whole operation, however long the rescue
+   backup takes; tool caches never count as work; `init` links the
+   dispatcher to your clone, so `git pull` updates it.
 
 Decisions so far: parallel instances (one CT per agent from a shared
 golden template); both API keys and subscription tokens supported where
