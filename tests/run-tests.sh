@@ -787,6 +787,33 @@ rm -f "$T/state/opencode/config.env"
 printf 'DEEPSEEK_API_KEY=sk-x$(touch %s/pwned)\n' "$T" > "$T/state/opencode/secrets.env"
 out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
 check_sh "a key with shell metacharacters is refused, never executed" '[ $rc -ne 0 ] && grep -q "has characters a key never contains" <<<"$out" && [ ! -e "$T/pwned" ]'
+# --- optional local llama-server (LOCAL_LLM_URL)
+printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/opencode/secrets.env"
+printf 'LOCAL_LLM_URL=http://192.168.3.50:8080/v1\n' > "$T/state/opencode/config.env"; chmod 600 "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "LOCAL_LLM_URL adds a local provider beside DeepSeek; DeepSeek stays the default" '[ $rc -eq 0 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1])); l=d[\"providers\"][\"local\"]
+assert set(d[\"providers\"])=={\"deepseek\",\"local\"} and d[\"model\"]==\"deepseek/deepseek-v4-pro\"
+assert l[\"package\"]==\"@opencode/ai/providers/openai-compatible\" and l[\"settings\"][\"baseURL\"]==\"http://192.168.3.50:8080/v1\" and list(l[\"models\"])==[\"local-model\"]" "$U"'
+check_sh "  ...and warns that lan-block drops the LAN address, naming the EGRESS_ALLOW fix" 'grep -q "EGRESS_POLICY=lan-block drops traffic to 192.168.3.50" <<<"$out" && grep -q "add EGRESS_ALLOW=192.168.3.50 to .*/opencode/config.env" <<<"$out"'
+printf 'LOCAL_LLM_URL=http://192.168.3.50:8080/v1\nEGRESS_ALLOW=192.168.3.0/24\n' > "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "  ...no warning once EGRESS_ALLOW covers it (CIDR)" '[ $rc -eq 0 ] && ! grep -q "drops traffic to" <<<"$out"'
+: > "$T/state/opencode/secrets.env"
+printf 'LOCAL_LLM_URL=http://192.168.3.50:8080/v1\nLOCAL_LLM_MODEL=qwen3-coder\nEGRESS_ALLOW=192.168.3.50\n' > "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "local only: an empty secrets.env and LOCAL_LLM_URL make the local model the default" '[ $rc -eq 0 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1]))
+assert set(d[\"providers\"])=={\"local\"} and d[\"model\"]==\"local/qwen3-coder\"" "$U"'
+printf 'LOCAL_LLM_URL=http://localhost:8080/v1\n' > "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "localhost is refused: inside the CT it is the sandbox itself" '[ $rc -ne 0 ] && grep -q "points at the sandbox itself" <<<"$out"'
+printf 'LOCAL_LLM_URL=http://x/v1","model":"evil\n' > "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "a URL that could break the JSON is refused" '[ $rc -ne 0 ] && grep -q "invalid LOCAL_LLM_URL" <<<"$out"'
+rm -f "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "no key and no LOCAL_LLM_URL fails clearly" '[ $rc -ne 0 ] && grep -q "no DEEPSEEK_API_KEY line" <<<"$out"'
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
 check_sh "bake includes opencode and never bakes its credential" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral,opencode$" "$T/state/golden/stamp" && grep -q "@opencode/cli" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/opencode/opencode.json" ]'

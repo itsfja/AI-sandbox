@@ -356,6 +356,23 @@ models are denied by policy, and self-update and remote pairing are off.
 OpenCode bills nothing itself: every turn is DeepSeek usage on your key.
 Install it like `codex.sh`, with `opencode` as the name.
 
+To add a local model as well (free, offline, and nothing leaves your
+network), point it at an OpenAI-compatible server such as llama-server in
+`/root/.ai-sandbox/opencode/config.env`:
+
+```bash
+LOCAL_LLM_URL=http://192.168.3.50:8080/v1   # llama-server's address, not localhost
+LOCAL_LLM_MODEL=local-model                 # the model id it serves
+EGRESS_ALLOW=192.168.3.50                   # let the sandbox reach that one address
+```
+
+The model shows up as `local/<model>` in `/models`. With no
+`DEEPSEEK_API_KEY` (an empty `secrets.env` is enough) it is the only model
+and the default. The sandbox firewall drops LAN addresses by default, so
+`EGRESS_ALLOW` is needed: it is a deliberate hole, and `up` warns when the
+address is not covered rather than opening it for you. `localhost` is
+refused, because inside the sandbox it means the sandbox itself.
+
 Claude Code on DeepSeek, shipped here as a third example until it became
 the built-in `deepseek` agent, is described under
 [Claude Code on DeepSeek](#claude-code-on-deepseek-deepseek).
