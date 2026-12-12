@@ -331,7 +331,7 @@ built-in ones.
 | `credential_paths` | print the in-CT path(s) `credentials` writes, one per line; `bake` refuses to template an image where any of them exists |
 | `credentials_hint` | *optional*: tell the user how to create `secrets.env` when it is missing |
 
-The repo ships one example, [`examples/profiles/codex.sh`](examples/profiles/codex.sh)
+The repo ships two examples. The first, [`examples/profiles/codex.sh`](examples/profiles/codex.sh)
 (OpenAI Codex CLI, CT 1054: npm install, `codex login --with-api-key`,
 and a `/etc/codex/requirements.toml` that forbids `never` approvals,
 `danger-full-access`, and MCP servers unless you turn them on). To use it:
@@ -345,7 +345,7 @@ chmod 600 /root/.ai-sandbox/codex/secrets.env
 /root/ai-sandbox.sh up codex
 ```
 
-A second example, [`examples/profiles/opencode.sh`](examples/profiles/opencode.sh)
+The second, [`examples/profiles/opencode.sh`](examples/profiles/opencode.sh)
 (CT 1056), runs [OpenCode](https://opencode.ai) (npm `@opencode/cli`) on
 DeepSeek's OpenAI-compatible API with the same `DEEPSEEK_API_KEY` as the
 built-in `deepseek` agent. DeepSeek is not a built-in OpenCode provider, so
@@ -1234,7 +1234,8 @@ Mistral-specific:
 `pvesm`, `vzdump`, `systemd-run`, and `systemctl` commands: argument
 handling, config precedence and safety, a full `up`, the ownership guard,
 the GUI hook path (including GUI Stop's deferred park), `down`, `export`,
-and two agents running in parallel. It needs root, bash, python3, and
+the work guard and rescue retention, egress rules, the self-check,
+`sshinfo`, and two agents running in parallel. It needs root, bash, python3, and
 `ssh-keygen`, and refuses to run on a real Proxmox host:
 
 ```bash
@@ -1254,7 +1255,7 @@ on your PVE host before relying on a change.
 
 Work is tracked as PTFs (fixes delivered as PRs):
 
-1. **PTF 1 — profiles and instances** *(this release)*: the Mistral
+1. **PTF 1 — profiles and instances** *(done)*: the Mistral
    sandbox refactored into an agent profile; per-agent instances that
    can run in parallel; host state and config files under
    `/root/.ai-sandbox`.
@@ -1272,10 +1273,20 @@ Work is tracked as PTFs (fixes delivered as PRs):
    `/root/.ai-sandbox/profiles/<agent>.sh`, checked before it is
    sourced; Codex CLI as a shipped example (Claude Code on DeepSeek
    started as one and is built in now).
-6. **PTF 6 — desktop control** *(this release)*: `ai-sandbox.ps1` drives
+6. **PTF 6 — desktop control** *(done)*: `ai-sandbox.ps1` drives
    `up`/`down`/`status`, secrets and drop-in profiles from a Windows desktop
    through `ai-sandbox-remote.sh`, a restricted-key dispatcher on the host
    (see [Driving it from your desktop](#driving-it-from-your-desktop-restricted-key)).
+7. **DeepSeek, OpenCode and a cheat sheet** *(done)*: Claude Code on
+   DeepSeek as the built-in `deepseek` agent; OpenCode on DeepSeek as a
+   drop-in example, optionally with a local llama-server model; a one-page
+   [cheat sheet](cheatsheet.md).
+8. **Review fixes** *(this release)*: every teardown checks the sandbox it
+   is about to destroy for unsaved work; the self-check reports instead of
+   installing (`AUTO_UPDATE=check`) and a GUI Start never fetches code;
+   desktop connections pin each rebuild's SSH host key and fetch a sandbox
+   key that changed; `EGRESS_ALLOW` entries can open a single port; rescue
+   retention prunes only the archives it made.
 
 Decisions so far: parallel instances (one CT per agent from a shared
 golden template); both API keys and subscription tokens supported where
@@ -1300,6 +1311,12 @@ the provider allows; weekly bake, no CLI update at spawn by default.
   models, LUKS-encrypt the PVE host.
 - Destructive operations are ownership-guarded and fail closed in GUI
   hooks.
+- The script never replaces itself unless you ask: by default the
+  self-check only reports that `main` has changed (`AUTO_UPDATE=check`),
+  and a GUI Start never fetches code.
+- Desktop connections through the scripts' `ai-sandbox-<agent>` entries pin
+  each rebuild's SSH host key, read by the host from inside the container,
+  so another device on your LAN cannot pose as a sandbox to them.
 - The isolation boundary includes **tool and connector access**, not
   just the container: every build disables the agent's connectors, MCP
   servers, and auto-approve by default and attaches a host-enforced
