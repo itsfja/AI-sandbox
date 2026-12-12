@@ -18,7 +18,8 @@
 # deepseek/deepseek-v4-pro and deepseek/deepseek-flash. Pick the default in
 # /root/.ai-sandbox/opencode/config.env:
 #   OPENCODE_MODEL=deepseek/deepseek-flash
-# and switch inside a session with /models.
+# and switch inside a session with /models. A local llama-server can be
+# added as a free, offline model: see LOCAL_LLM_URL below.
 #
 # A drop-in is sourced as root on every run, so ai-sandbox.sh refuses it
 # unless it is root-owned and not group/other-writable, and it may only
@@ -51,23 +52,30 @@ profile_opencode_verify() { echo "opencode --version"; }
 
 # secrets.env: DEEPSEEK_API_KEY=sk-..., parsed (never executed). Written as
 # the user config ~/.config/opencode/opencode.json (mode 600): a custom
-# OpenAI-compatible "deepseek" provider holding the key, and the default
-# model. DeepSeek is not a built-in OpenCode provider, so it is declared
-# here. The key goes in the file, not the environment: OpenCode's shared
-# background service does not inherit a shell's variables.
+# OpenAI-compatible "deepseek" provider holding the key, an optional "local"
+# provider (LOCAL_LLM_URL, below), and the default model. DeepSeek is not a
+# built-in OpenCode provider, so it is declared here. The key goes in the
+# file, not the environment: OpenCode's shared background service does not
+# inherit a shell's variables.
+#
+# Local model (optional), in /root/.ai-sandbox/opencode/config.env:
+#   LOCAL_LLM_URL=http://192.168.3.50:8080/v1   # llama-server's OpenAI-compatible API
+#   LOCAL_LLM_MODEL=local-model                 # the model id it serves (default local-model)
+# adds the provider "local" (local/<model> in /models). With no
+# DEEPSEEK_API_KEY in secrets.env (an empty file is enough), the local model
+# is the only one and the default. The sandbox firewall drops LAN addresses
+# (EGRESS_POLICY=lan-block) or everything not allowed (strict), so the
+# llama-server address must be in EGRESS_ALLOW: a deliberate, narrow hole,
+# which this profile names but never opens itself.
 profile_opencode_credentials() {
-  local key model tmp
+  local key model tmp url lmodel host providers=() i
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
-  [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
-  model="${OPENCODE_MODEL:-deepseek/deepseek-v4-pro}"
-  # provider/model only, so a config value can never break out of the JSON string
-  [[ "$model" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.:/-]+$ ]] || die "invalid OPENCODE_MODEL '$model' (expected provider/model)"
-  tmp="$(mktemp)"
-  cat > "$tmp" <<EOF
-{
-  "\$schema": "https://opencode.ai/config.json",
-  "providers": {
+  url="${LOCAL_LLM_URL:-}"
+  lmodel="${LOCAL_LLM_MODEL:-local-model}"
+  [ -n "$key" ] || [ -n "$url" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE (and no LOCAL_LLM_URL in config.env)"
+  if [ -n "$key" ]; then
+    [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+    providers+=("$(cat <<EOF
     "deepseek": {
       "name": "DeepSeek",
       "package": "@opencode/ai/providers/openai-compatible",
@@ -80,13 +88,84 @@ profile_opencode_credentials() {
         "deepseek-flash": { "name": "DeepSeek Flash" }
       }
     }
-  },
-  "model": "$model"
-}
 EOF
+)")
+  fi
+  if [ -n "$url" ]; then
+    # plain http(s)://host[:port][/path], so it can never break out of the JSON string
+    [[ "$url" =~ ^https?://([A-Za-z0-9.-]+)(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] \
+      || die "invalid LOCAL_LLM_URL '$url' (expected http://<address>:<port>/v1)"
+    host="${BASH_REMATCH[1]}"
+    [[ "$lmodel" =~ ^[A-Za-z0-9_.:-]+$ ]] || die "invalid LOCAL_LLM_MODEL '$lmodel'"
+    case "$host" in
+      localhost|127.*|0.0.0.0)
+        die "LOCAL_LLM_URL points at the sandbox itself ($host); use the address of the machine that runs llama-server" ;;
+    esac
+    profile_opencode_egress_note "$host"
+    providers+=("$(cat <<EOF
+    "local": {
+      "name": "Local llama-server",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "$url",
+        "apiKey": "sk-no-key-required"
+      },
+      "models": {
+        "$lmodel": { "name": "Local model ($lmodel)" }
+      }
+    }
+EOF
+)")
+  fi
+  if [ -n "$key" ]; then model="${OPENCODE_MODEL:-deepseek/deepseek-v4-pro}"; else model="${OPENCODE_MODEL:-local/$lmodel}"; fi
+  # provider/model only, so a config value can never break out of the JSON string
+  [[ "$model" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.:/-]+$ ]] || die "invalid OPENCODE_MODEL '$model' (expected provider/model)"
+  tmp="$(mktemp)"
+  {
+    echo "{"
+    echo '  "$schema": "https://opencode.ai/config.json",'
+    echo '  "providers": {'
+    for i in "${!providers[@]}"; do
+      printf '%s%s\n' "${providers[$i]}" "$([ "$i" -lt $((${#providers[@]} - 1)) ] && echo ,)"
+    done
+    echo '  },'
+    printf '  "model": "%s"\n' "$model"
+    echo "}"
+  } > "$tmp"
   ct_push_file "$tmp" /root/.config/opencode/opencode.json 600 || { rm -f "$tmp"; return 1; }
   rm -f "$tmp"
-  echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.config/opencode/opencode.json; default $model)"
+  echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.config/opencode/opencode.json; default $model${url:+; local model via $url})"
+}
+
+# Warn when the sandbox firewall will drop traffic to LOCAL_LLM_URL's host:
+# EGRESS_POLICY=strict drops everything not in EGRESS_ALLOW, lan-block drops
+# private, loopback, link-local and CGNAT IPv4 (and names that resolve to
+# them, which the host cannot check here).
+profile_opencode_egress_note() {   # $1 = host from LOCAL_LLM_URL
+  local h="$1" o1 o2 o3 o4 a e net bits n1 n2 n3 n4 b mask private=0
+  [ "${EGRESS_POLICY:-lan-block}" != off ] || return 0
+  if [[ ! "$h" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    echo "note: LOCAL_LLM_URL uses a name ($h); if it resolves to a LAN address, the sandbox firewall drops it unless EGRESS_ALLOW lists that address" >&2
+    return 0
+  fi
+  o1="${BASH_REMATCH[1]}"; o2="${BASH_REMATCH[2]}"; o3="${BASH_REMATCH[3]}"; o4="${BASH_REMATCH[4]}"
+  a=$(( (o1 << 24) | (o2 << 16) | (o3 << 8) | o4 ))
+  if [ "$o1" -eq 10 ] || { [ "$o1" -eq 172 ] && [ "$o2" -ge 16 ] && [ "$o2" -le 31 ]; } \
+     || { [ "$o1" -eq 192 ] && [ "$o2" -eq 168 ]; } || { [ "$o1" -eq 169 ] && [ "$o2" -eq 254 ]; } \
+     || { [ "$o1" -eq 100 ] && [ "$o2" -ge 64 ] && [ "$o2" -le 127 ]; }; then
+    private=1
+  fi
+  [ "$EGRESS_POLICY" = strict ] || [ "$private" -eq 1 ] || return 0
+  while IFS= read -r e; do
+    [[ "$e" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$ ]] || continue
+    n1="${BASH_REMATCH[1]}"; n2="${BASH_REMATCH[2]}"; n3="${BASH_REMATCH[3]}"; n4="${BASH_REMATCH[4]}"
+    bits="${BASH_REMATCH[6]:-32}"
+    b=$(( (n1 << 24) | (n2 << 16) | (n3 << 8) | n4 ))
+    mask=$(( bits == 0 ? 0 : (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF ))
+    [ $(( a & mask )) -eq $(( b & mask )) ] && return 0
+  done < <(csv_entries "${EGRESS_ALLOW:-}")
+  echo "warning: EGRESS_POLICY=$EGRESS_POLICY drops traffic to $h, so OpenCode cannot reach LOCAL_LLM_URL." >&2
+  echo "  to allow just that address, add EGRESS_ALLOW=$h to ${STATE_DIR}/${AGENT}/config.env, then run: up $AGENT" >&2
 }
 
 profile_opencode_credential_paths() { echo /root/.config/opencode/opencode.json; }
