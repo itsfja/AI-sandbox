@@ -260,7 +260,7 @@ apply_defaults() {
   AGENT_AUTO_APPROVE="${AGENT_AUTO_APPROVE:-off}" # auto-approve / YOLO / bypass modes
   FIREWALL="${FIREWALL:-on}"           # on = attach PVE firewall=1 and write per-CT rules
   EGRESS_POLICY="${EGRESS_POLICY:-lan-block}"     # lan-block | strict | off
-  EGRESS_ALLOW="${EGRESS_ALLOW:-}"     # optional comma-separated IPs/CIDRs allowed outbound
+  EGRESS_ALLOW="${EGRESS_ALLOW:-}"     # optional comma-separated IP[/CIDR][:PORT[/udp]] allowed outbound
   EGRESS_DENY="${EGRESS_DENY:-}"       # extra CIDRs lan-block drops: your site's PUBLIC IPv6 range(s)
   MODE="${MODE:-auto}"                 # auto | clone | rebuild - how sessions are built (see spawn_mode)
   TOPUP="${TOPUP:-off}"                # on = re-run the agent's CLI installer on a clone at spawn
@@ -1180,6 +1180,30 @@ validate_cidr_or_ip() {   # $1 = token; strict IPv4/IPv6 or CIDR validation (blo
   return 1
 }
 
+# An EGRESS_ALLOW entry: an address or CIDR (every port), or one narrowed
+# to a single port: IPv4 ADDR[/PREFIX]:PORT[/tcp|/udp], IPv6 in brackets,
+# [ADDR[/PREFIX]]:PORT[/tcp|/udp]. An unbracketed IPv6 entry is always an
+# address. Prints "ADDR PORT PROTO" (PORT and PROTO empty for every port);
+# fails on anything else, so nothing but a validated token reaches a .fw.
+parse_allow_entry() {   # $1 = entry
+  local e="$1" addr port="" proto=""
+  if [[ "$e" =~ ^\[([0-9A-Fa-f:/]+)\]:([0-9]{1,5})(/(tcp|udp))?$ ]]; then
+    addr="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"; proto="${BASH_REMATCH[4]:-tcp}"
+    [[ "$addr" == *:* ]] || return 1   # brackets hold an IPv6 address
+  elif [[ "$e" =~ ^([0-9./]+):([0-9]{1,5})(/(tcp|udp))?$ ]]; then
+    addr="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"; proto="${BASH_REMATCH[4]:-tcp}"
+    [[ "$addr" == *.* ]] || return 1
+  else
+    addr="$e"
+  fi
+  validate_cidr_or_ip "$addr" || return 1
+  if [ -n "$port" ]; then
+    port="$((10#$port))"
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+  fi
+  printf '%s %s %s\n' "$addr" "$port" "$proto"
+}
+
 validate_hardening_config() {
   validate_on_off AGENT_HARDEN "$AGENT_HARDEN"
   validate_on_off AGENT_CONNECTORS "$AGENT_CONNECTORS"
@@ -1199,7 +1223,12 @@ validate_hardening_config() {
       IFS="$saved_ifs"
       entry="$(printf '%s' "$entry" | tr -d ' \t')"
       [ -n "$entry" ] || continue
-      validate_cidr_or_ip "$entry" || die "invalid IP/CIDR '$entry' in $var"
+      if [ "$var" = EGRESS_ALLOW ]; then
+        parse_allow_entry "$entry" >/dev/null \
+          || die "invalid entry '$entry' in EGRESS_ALLOW (expected IP or IP/CIDR, optionally with :PORT or :PORT/udp; IPv6 with a port in brackets, e.g. [2001:db8::5]:8080)"
+      else
+        validate_cidr_or_ip "$entry" || die "invalid IP/CIDR '$entry' in $var"
+      fi
     done
     IFS="$saved_ifs"
   done
@@ -1276,17 +1305,15 @@ OUT ACCEPT -p udp -sport 68 -dport 67 -log nolog # DHCP client
 OUT ACCEPT -p udp -dport 53 -log nolog # DNS (UDP)
 OUT ACCEPT -p tcp -dport 53 -log nolog # DNS (TCP)
 EOF
-  if [ -n "$EGRESS_ALLOW" ]; then
-    local saved_ifs="$IFS" entry
-    IFS=','
-    for entry in $EGRESS_ALLOW; do
-      IFS="$saved_ifs"
-      entry="$(printf '%s' "$entry" | tr -d ' \t')"
-      [ -n "$entry" ] || continue
-      printf 'OUT ACCEPT -dest %s -log nolog # EGRESS_ALLOW\n' "$entry"
-    done
-    IFS="$saved_ifs"
-  fi
+  local allow a p pr
+  while IFS= read -r allow; do
+    read -r a p pr < <(parse_allow_entry "$allow") || continue   # validated already; never pass anything else
+    if [ -n "$p" ]; then
+      printf 'OUT ACCEPT -dest %s -p %s -dport %s -log nolog # EGRESS_ALLOW\n' "$a" "$pr" "$p"
+    else
+      printf 'OUT ACCEPT -dest %s -log nolog # EGRESS_ALLOW (every port)\n' "$a"
+    fi
+  done < <(csv_entries "$EGRESS_ALLOW")
   if [ "$EGRESS_POLICY" = "lan-block" ]; then
     # Your LAN is not only RFC1918: with native IPv6, every device also has
     # a PUBLIC address in the ISP-delegated prefix, which no private-range

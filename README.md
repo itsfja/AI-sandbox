@@ -366,15 +366,17 @@ network), point it at an OpenAI-compatible server such as llama-server in
 ```bash
 LOCAL_LLM_URL=http://192.168.3.50:8080/v1   # llama-server's address, not localhost
 LOCAL_LLM_MODEL=local-model                 # the model id it serves
-EGRESS_ALLOW=192.168.3.50                   # let the sandbox reach that one address
+EGRESS_ALLOW=192.168.3.50:8080              # let the sandbox reach that one port
 ```
 
 The model shows up as `local/<model>` in `/models`. With no
 `DEEPSEEK_API_KEY` (an empty `secrets.env` is enough) it is the only model
 and the default. The sandbox firewall drops LAN addresses by default, so
-`EGRESS_ALLOW` is needed: it is a deliberate hole, and `up` warns when the
-address is not covered rather than opening it for you. `localhost` is
-refused, because inside the sandbox it means the sandbox itself.
+`EGRESS_ALLOW` is needed: a deliberate hole, here for llama-server's port
+alone (an address without a port would open every port on that machine).
+`up` warns when the address and port are not covered, and names the entry
+to add, rather than opening it for you. `localhost` is refused, because
+inside the sandbox it means the sandbox itself.
 
 Claude Code on DeepSeek, shipped here as a third example until it became
 the built-in `deepseek` agent, is described under
@@ -493,7 +495,7 @@ Settings (all optional):
 | `AGENT_AUTO_APPROVE` | `off` | allow auto-approve / YOLO / bypass modes |
 | `FIREWALL` | `on` | attach `firewall=1` and manage `/etc/pve/firewall/<CTID>.fw` |
 | `EGRESS_POLICY` | `lan-block` | `lan-block` / `strict` / `off` |
-| `EGRESS_ALLOW` | — | comma-separated IPs/CIDRs allowed outbound |
+| `EGRESS_ALLOW` | — | comma-separated outbound holes: `IP` or `IP/CIDR` opens every port on it; `IP:PORT`, `IP/CIDR:PORT` or `[IPv6]:PORT` opens one TCP port (`:PORT/udp` for UDP) |
 | `EGRESS_DENY` | — | extra CIDRs `lan-block` drops — set it to your site's public IPv6 prefix (e.g. your /48) |
 | `FW_DIR` | `/etc/pve/firewall` | Proxmox firewall config directory |
 | `STATE_DIR` | `/root/.ai-sandbox` | host state root (environment only) |
@@ -981,12 +983,18 @@ echo 'EGRESS_DENY=2a10:d585:7f66::/48' >> /root/.ai-sandbox/config.env   # your 
 is empty, and suggest the /48 from the sandbox's own address.
 `EGRESS_ALLOW` still punches holes before it.
 
-```bash
-# Allow one internal LAN Git server while keeping the rest of the LAN blocked
-EGRESS_ALLOW=192.168.3.50/32 /root/ai-sandbox.sh up mistral
+An `EGRESS_ALLOW` entry is an address or CIDR, which opens **every** port
+on it, or the same with a port, which opens just that one:
+`192.168.3.50:443` (TCP), `192.168.3.0/24:53/udp`, `[2001:db8::5]:443`.
+An IPv6 entry with a port needs the brackets; without them it is an
+address. Prefer the one-port form for anything on your LAN.
 
-# Strict egress: drop all outbound except an explicit proxy or IP allowlist
-EGRESS_POLICY=strict EGRESS_ALLOW=192.168.3.10/32 /root/ai-sandbox.sh up mistral
+```bash
+# Allow one internal LAN Git server's HTTPS port while keeping the rest of the LAN blocked
+EGRESS_ALLOW=192.168.3.50:443 /root/ai-sandbox.sh up mistral
+
+# Strict egress: drop all outbound except an explicit proxy
+EGRESS_POLICY=strict EGRESS_ALLOW=192.168.3.10:3128 /root/ai-sandbox.sh up mistral
 ```
 
 **Datacenter firewall prerequisite:** Proxmox ignores per-CT `.fw` rules
@@ -1195,8 +1203,9 @@ PVE hookscript.)
   [layer 2](#2-host-enforced-proxmox-lxc-firewall-outside-container-control))
   and rebuild (`down`, or `up`).
 - The container cannot reach a LAN Git server, proxy, or registry —
-  expected under `lan-block`. Punch a surgical hole with
-  `EGRESS_ALLOW=<ip>/32`.
+  expected under `lan-block`. Punch a surgical hole for just the port it
+  needs with `EGRESS_ALLOW=<ip>:<port>` (an address alone opens every port
+  on it).
 - `refusing to overwrite unmanaged firewall ruleset` — a `.fw` file
   without this script's marker sits at that CTID; inspect it, pick
   another `CTID`, or set `FIREWALL=off`.

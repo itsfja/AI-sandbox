@@ -388,6 +388,23 @@ check_sh "invalid EGRESS_DENY entry rejected (no .fw injection)" '[ $rc -ne 0 ] 
 out="$(run MOCK_IPV6="$V6" EGRESS_POLICY=strict FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"
 check "strict policy (drops everything) -> no IPv6 warning" bash -c "! grep -q 'public IPv6' <<<\"\$1\"" _ "$out"
 
+echo "== EGRESS_ALLOW: an entry can open one port instead of every port"
+fresh
+out="$(run EGRESS_ALLOW='192.168.3.50:8080, 10.0.0.0/8:53/udp,[2001:db8::5]:443,[2001:db8:1::/64]:5353/udp,192.168.3.60' FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check "entries with ports are accepted" [ $rc -eq 0 ]
+check "  IPv4:PORT opens that TCP port only" grep -qx 'OUT ACCEPT -dest 192.168.3.50 -p tcp -dport 8080 -log nolog # EGRESS_ALLOW' "$T/fw/1051.fw"
+check "  CIDR:PORT/udp opens that UDP port only" grep -qx 'OUT ACCEPT -dest 10.0.0.0/8 -p udp -dport 53 -log nolog # EGRESS_ALLOW' "$T/fw/1051.fw"
+check "  [IPv6]:PORT opens that TCP port only" grep -qx 'OUT ACCEPT -dest 2001:db8::5 -p tcp -dport 443 -log nolog # EGRESS_ALLOW' "$T/fw/1051.fw"
+check "  [IPv6/prefix]:PORT/udp opens that UDP port only" grep -qx 'OUT ACCEPT -dest 2001:db8:1::/64 -p udp -dport 5353 -log nolog # EGRESS_ALLOW' "$T/fw/1051.fw"
+check "  an address alone still opens every port, and says so" grep -qx 'OUT ACCEPT -dest 192.168.3.60 -log nolog # EGRESS_ALLOW (every port)' "$T/fw/1051.fw"
+check "  ...all before the LAN drops" bash -c "[ \$(grep -n 'EGRESS_ALLOW' '$T/fw/1051.fw' | tail -n 1 | cut -d: -f1) -lt \$(grep -n '10.0.0.0/8 -log nolog # block' '$T/fw/1051.fw' | cut -d: -f1) ]"
+out="$(run EGRESS_ALLOW=2001:db8::5:443 FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check "an unbracketed IPv6 entry is an address, never ADDRESS:PORT" grep -qx 'OUT ACCEPT -dest 2001:db8::5:443 -log nolog # EGRESS_ALLOW (every port)' "$T/fw/1051.fw"
+for bad in '192.168.3.50:0' '192.168.3.50:65536' '192.168.3.50:80/icmp' '192.168.3.50:80;DROP' '[192.168.3.50]:80' '192.168.3.50:' '2001:db8::5]:443' '[2001:db8::5]:443/tcp -i eth0'; do
+  out="$(run EGRESS_ALLOW="$bad" "$S" up mistral 2>&1)"; rc=$?
+  check_sh "invalid EGRESS_ALLOW entry '$bad' refused (no .fw injection)" '[ $rc -ne 0 ] && grep -q "invalid entry .* in EGRESS_ALLOW" <<<"$out"'
+done
+
 echo "== provisioned marker: failed provisioning is visible (#15)"
 fresh
 out="$(run "$S" up mistral 2>&1)"
@@ -855,10 +872,19 @@ check_sh "LOCAL_LLM_URL adds a local provider beside DeepSeek; DeepSeek stays th
 import json,sys; d=json.load(open(sys.argv[1])); l=d[\"providers\"][\"local\"]
 assert set(d[\"providers\"])=={\"deepseek\",\"local\"} and d[\"model\"]==\"deepseek/deepseek-v4-pro\"
 assert l[\"package\"]==\"@opencode/ai/providers/openai-compatible\" and l[\"settings\"][\"baseURL\"]==\"http://192.168.3.50:8080/v1\" and list(l[\"models\"])==[\"local-model\"]" "$U"'
-check_sh "  ...and warns that lan-block drops the LAN address, naming the EGRESS_ALLOW fix" 'grep -q "EGRESS_POLICY=lan-block drops traffic to 192.168.3.50" <<<"$out" && grep -q "add EGRESS_ALLOW=192.168.3.50 to .*/opencode/config.env" <<<"$out"'
+check_sh "  ...and warns that lan-block drops the LAN address, naming a one-port EGRESS_ALLOW fix" 'grep -q "EGRESS_POLICY=lan-block drops traffic to 192.168.3.50 port 8080" <<<"$out" && grep -q "add EGRESS_ALLOW=192.168.3.50:8080 to .*/opencode/config.env" <<<"$out"'
 printf 'LOCAL_LLM_URL=http://192.168.3.50:8080/v1\nEGRESS_ALLOW=192.168.3.0/24\n' > "$T/state/opencode/config.env"
 out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
 check_sh "  ...no warning once EGRESS_ALLOW covers it (CIDR)" '[ $rc -eq 0 ] && ! grep -q "drops traffic to" <<<"$out"'
+printf 'LOCAL_LLM_URL=http://192.168.3.50:8080/v1\nEGRESS_ALLOW=192.168.3.50:8080\n' > "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "  ...no warning when EGRESS_ALLOW opens just that port" '[ $rc -eq 0 ] && ! grep -q "drops traffic to" <<<"$out"'
+printf 'LOCAL_LLM_URL=http://192.168.3.50:8080/v1\nEGRESS_ALLOW=192.168.3.50:9090,192.168.3.50:8080/udp\n' > "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "  ...but still warns when the entries open another port, or UDP only" '[ $rc -eq 0 ] && grep -q "drops traffic to 192.168.3.50 port 8080" <<<"$out"'
+printf 'LOCAL_LLM_URL=http://192.168.3.50/v1\n' > "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "  ...a URL without a port means port 80" 'grep -q "add EGRESS_ALLOW=192.168.3.50:80 to" <<<"$out"'
 : > "$T/state/opencode/secrets.env"
 printf 'LOCAL_LLM_URL=http://192.168.3.50:8080/v1\nLOCAL_LLM_MODEL=qwen3-coder\nEGRESS_ALLOW=192.168.3.50\n' > "$T/state/opencode/config.env"
 out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
