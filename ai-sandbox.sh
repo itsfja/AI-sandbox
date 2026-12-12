@@ -171,8 +171,11 @@ load_dropin_profiles() {
     source "$f"
     dump_after="$(declare -f "${fns[@]}")"
     if [ "$dump_after" != "$dump_before" ]; then
+      # Each function's old text runs from its header to the next header:
+      # a heredoc inside a body (deepseek's JSON) can hold a bare "}" line,
+      # so the first "}" is not where a function ends.
       for fn in "${fns[@]}"; do
-        [ "$(declare -f "$fn")" = "$(sed -n "/^$fn () $/,/^}$/p" <<<"$dump_before")" ] || bad="$bad $fn"
+        [ "$(declare -f "$fn")" = "$(awk -v h="$fn () " '/^[^ ]+ \(\) $/ { p = ($0 == h) } p' <<<"$dump_before")" ] || bad="$bad $fn"
       done
       die "refusing drop-in profile $f: it redefines existing function(s):${bad:- (unknown)}"
     fi
