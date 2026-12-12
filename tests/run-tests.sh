@@ -348,6 +348,26 @@ cp "$S.bak" "$S"
 out="$(run AUTO_UPDATE=yes FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
 check_sh "an unknown AUTO_UPDATE value warns and checks nothing" '[ $rc -eq 0 ] && grep -q "AUTO_UPDATE=.yes. is not check, on or off" <<<"$out" && ! grep -q "self-check:" <<<"$out"'
 
+echo "== sshinfo: IP, host key and sandbox public key for the desktop scripts"
+fresh
+HK='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockHostKeyForTestsOnly000000000000000'
+out="$(run "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "sshinfo refuses when the sandbox is not running" '[ $rc -ne 0 ] && grep -q "mistral sandbox not running" <<<"$out"'
+run "$S" up mistral >/dev/null 2>&1
+out="$(run "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "sshinfo refuses without a readable ed25519 host key" '[ $rc -ne 0 ] && grep -q "could not read the mistral sandbox.s SSH host key" <<<"$out"'
+mkdir -p "$T/ct/1051/etc/ssh"
+echo "$HK root@ai-sandbox-mistral" > "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub"
+out="$(run "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "sshinfo prints the IP, the host key read from the CT (no comment) and the sandbox public key" '[ $rc -eq 0 ] && grep -qx "ip=192.168.3.77" <<<"$out" && grep -qx "hostkey=$HK" <<<"$out" && grep -qx "userkey=$(cut -d" " -f1,2 "$T/state/ssh/ai-sandbox.pub")" <<<"$out"'
+echo "ssh-ed25519 AAAA;touch /tmp/x root@x" > "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub"
+out="$(run "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "sshinfo refuses a malformed host key" '[ $rc -ne 0 ] && ! grep -q "^hostkey=" <<<"$out"'
+echo "$HK" > "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub"
+ssh-keygen -q -t ed25519 -N "" -C mine -f "$T/mykey" >/dev/null
+out="$(run SSH_PUBKEY="$T/mykey.pub" "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "with SSH_PUBKEY (no managed key) sshinfo leaves userkey out" '[ $rc -eq 0 ] && grep -qx "hostkey=$HK" <<<"$out" && ! grep -q "^userkey=" <<<"$out"'
+
 echo "== IPv6: EGRESS_DENY and the public-IPv6 warning"
 fresh
 V6="2a10:d585:7f66:2:56:1dff:fef2:f487 2a10:d585:7f66:0:56:1dff:fef2:f487"

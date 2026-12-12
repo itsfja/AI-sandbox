@@ -49,6 +49,12 @@ out="$(R "up claude" 2>&1)"; rc=$?
 check_sh "up claude -> ai-sandbox.sh up claude" '[ $rc -eq 0 ] && grep -qx "up claude" "$T/calls"'
 R "down mistral" >/dev/null 2>&1; R "reset gemini" >/dev/null 2>&1; R "ip claude" >/dev/null 2>&1
 check_sh "down / reset / ip pass through" 'grep -qx "down mistral" "$T/calls" && grep -qx "reset gemini" "$T/calls" && grep -qx "ip claude" "$T/calls"'
+out="$(R "sshinfo claude" 2>&1)"; rc=$?
+check_sh "sshinfo claude -> ai-sandbox.sh sshinfo claude (the desktop pins the host key from it)" '[ $rc -eq 0 ] && grep -qx "sshinfo claude" "$T/calls"'
+out="$(R "sshinfo" 2>&1)"; rc=$?
+check_sh "sshinfo needs exactly one agent" '[ $rc -ne 0 ] && grep -q "usage: sshinfo <agent>" <<<"$out"'
+out="$(R "sshinfo bogus" 2>&1)"; rc=$?
+check_sh "sshinfo refuses an unknown agent" '[ $rc -ne 0 ] && grep -q "unknown agent" <<<"$out" && ! grep -q "sshinfo bogus" "$T/calls"'
 R "status" >/dev/null 2>&1; R "status claude" >/dev/null 2>&1
 check_sh "status with and without an agent" 'grep -qx "status" "$T/calls" && grep -qx "status claude" "$T/calls"'
 out="$(R "agents" 2>&1)"

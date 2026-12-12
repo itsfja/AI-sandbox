@@ -111,6 +111,7 @@ case "$cmd" in
         done ;;
       chmod) chmod "$2" "$T/ct/$id$3" ;;
       test)  [ "$2" = -e ] && [ -e "$T/ct/$id$3" ] ;;
+      cat)   cat "$T/ct/$id$2" ;;
       sh)
         case "$3" in
           *'cat > "$1"'*)   # ct_push_file: sh -c SCRIPT sh DEST MODE < src

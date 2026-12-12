@@ -22,6 +22,11 @@
 #   .\ai-sandbox.ps1 connect <agent> [folder]           VS Code into the sandbox
 #   .\ai-sandbox.ps1 ssh <agent>                        terminal into the sandbox
 #
+# connect and ssh (and up/reset, once you have connected before) pin the
+# sandbox's SSH host key, as the host reads it from inside the container,
+# in ~\.ssh\ai-sandbox-<agent>.known_hosts: ssh and VS Code then refuse
+# anything else that answers at the sandbox's address.
+#
 # Settings: %USERPROFILE%\.ai-sandbox\desktop.env (written by init), plain
 # KEY=value lines. PVE_HOST: -PveHost, then desktop.env, then $env:PVE_HOST.
 #   PVE_HOST   root@<proxmox address>
@@ -159,22 +164,75 @@ function Lock-KeyFile([string]$path) {
   icacls $path /grant:r "$($env:USERNAME):F" 2>$null | Out-Null
 }
 
-# Point Host ai-sandbox-<agent> in ~\.ssh\config at the sandbox's current IP,
-# fetching the sandbox key once. Rewrites only its own marked block (the
-# same block vscode-connect.ps1 manages), then waits for ssh to answer.
-function Update-SandboxEntry($s, [string]$agent) {
+# Blob (second field) of the public half of a private key file; '' when
+# ssh-keygen cannot read it. Runs with 'Continue': see Test-SandboxSsh.
+function Get-KeyBlob([string]$path) {
+  $ErrorActionPreference = 'Continue'
+  $pub = @(ssh-keygen -y -f $path 2>$null)
+  if ($LASTEXITCODE -ne 0 -or $pub.Count -eq 0) { return '' }
+  $f = @("$($pub[0])".Trim() -split '\s+')
+  if ($f.Count -lt 2) { return '' }
+  return $f[1]
+}
+
+# One host call (sshinfo) returns the sandbox's IP, the SSH host key the
+# host read from inside the container, and the public half of the sandbox
+# key. Returns them as a hashtable (ip, hostkey, userkey); with -Soft, a
+# failed call returns $null instead of stopping the script.
+function Get-SandboxInfo($s, [string]$agent, [switch]$Soft) {
+  $a = PveArgs $s
+  $lines = & ssh @a "sshinfo $agent"
+  if ($LASTEXITCODE -ne 0) {
+    if ($Soft) { return $null }
+    Die ("could not get the $agent sandbox's address and host key from $($s.PVE_HOST) (output above).`n" +
+      "  Not running? .\ai-sandbox.ps1 up $agent`n" +
+      "  'sshinfo' not allowed? The host's AI-sandbox is older than this script: update it there (git pull)")
+  }
+  $info = @{}
+  foreach ($line in $lines) {
+    if ("$line" -match '^(ip|hostkey|userkey)=(.*)$') { $info[$Matches[1]] = $Matches[2].Trim() }
+  }
+  if (-not $info['ip']) { Die "the $agent sandbox is not running (no IP); run '.\ai-sandbox.ps1 up $agent' first" }
+  if ($info['ip'] -notmatch '^[0-9A-Fa-f:.]+$') { Die "unexpected answer for the $agent IP: $($info['ip'])" }
+  if ($info['hostkey'] -cnotmatch '^ssh-ed25519 [A-Za-z0-9+/]+=*$') { Die "the host returned no valid SSH host key for the $agent sandbox" }
+  return $info
+}
+
+# $true when ~\.ssh\config has a managed block for this agent (either script's).
+function Test-SandboxEntry([string]$agent) {
+  if (-not (Test-Path $SshConfig)) { return $false }
+  return ([IO.File]::ReadAllText($SshConfig) -match ('# BEGIN ' + [regex]::Escape("ai-sandbox-$agent") + ' \(managed by'))
+}
+
+# Point Host ai-sandbox-<agent> in ~\.ssh\config at the sandbox's current
+# IP, pinned to the host key the Proxmox host read from the container (in
+# a known_hosts file for this alias alone), so ssh and VS Code refuse
+# anything else that answers at that address. Every rebuild mints a new
+# host key, so this runs on every connect and ssh, and after up/reset.
+# Fetches the sandbox key when it is missing or no longer matches the
+# host's. Rewrites only its own marked block (the same block
+# vscode-connect.ps1 manages). Returns the alias; with -Soft, $null when
+# the host call fails, leaving the entry as it was.
+function Update-SandboxEntry($s, [string]$agent, [switch]$Soft) {
   $alias = "ai-sandbox-$agent"
-  $ip = Get-PveOutput $s "ip $agent" | Select-Object -First 1
-  if (-not $ip) { Die "the $agent sandbox is not running (no IP); run '.\ai-sandbox.ps1 up $agent' first" }
-  if ($ip -notmatch '^[0-9A-Fa-f:.]+$') { Die "unexpected answer for the $agent IP: $ip" }
+  $info = Get-SandboxInfo $s $agent -Soft:$Soft
+  if ($null -eq $info) { return $null }
+  $ip = $info['ip']
   New-Item -ItemType Directory -Force -Path $SshDir | Out-Null
-  if (-not (Test-Path $SandboxKey)) {
+  $fetch = -not (Test-Path $SandboxKey)
+  if (-not $fetch -and $info['userkey'] -and ((Get-KeyBlob $SandboxKey) -cne ($info['userkey'] -split ' ')[1])) {
+    Note "the sandbox key at $SandboxKey does not match the host's any more; fetching the current one"
+    $fetch = $true
+  }
+  if ($fetch) {
     $key = (Get-PveOutput $s "key $agent") -join "`n"
     if ($key -notmatch 'PRIVATE KEY') { Die "the host did not return a private key" }
     [IO.File]::WriteAllText($SandboxKey, $key + "`n")
     Lock-KeyFile $SandboxKey
-    Note "sandbox key saved once at $SandboxKey (permanent; rebuilds reuse it)"
+    Note "sandbox key saved at $SandboxKey (rebuilds reuse it)"
   }
+  $knownHosts = Join-Path $SshDir "$alias.known_hosts"
+  [IO.File]::WriteAllText($knownHosts, "$alias $($info['hostkey'])`n", (New-Object Text.UTF8Encoding $false))
   $begin = "# BEGIN $alias (managed by ai-sandbox.ps1; do not edit between markers)"
   $end = "# END $alias"
   $block = @"
@@ -184,9 +242,11 @@ Host $alias
     User root
     IdentityFile ~/.ssh/ai-sandbox
     IdentitiesOnly yes
-    # disposable sandbox: every rebuild mints a FRESH host key; scoped to this alias only
-    StrictHostKeyChecking no
-    UserKnownHostsFile /dev/null
+    # host key pinned: the one the Proxmox host read from the container on the
+    # last connect, ssh or up; a rebuild's new key is pinned the same way
+    HostKeyAlias $alias
+    UserKnownHostsFile ~/.ssh/$alias.known_hosts
+    StrictHostKeyChecking yes
 $end
 "@
   $conf = ''
@@ -199,9 +259,13 @@ $end
   if ([string]::IsNullOrWhiteSpace($conf)) { $conf = $block } else { $conf = $conf.TrimEnd("`r", "`n") + "`r`n" + $block }
   # UTF-8 without a BOM, so entries outside the managed block keep every character
   [IO.File]::WriteAllText($SshConfig, $conf, (New-Object Text.UTF8Encoding $false))
-  Note "ssh config: Host $alias -> $ip"
+  Note "ssh config: Host $alias -> $ip (host key pinned)"
+  return $alias
+}
+
+function Wait-SandboxSsh([string]$alias, [string]$agent) {
   foreach ($i in 1..15) {
-    if (Test-SandboxSsh $alias) { return $alias }
+    if (Test-SandboxSsh $alias) { return }
     Start-Sleep -Seconds 2
   }
   Die "ssh $alias does not answer; check '.\ai-sandbox.ps1 status $agent'"
@@ -222,6 +286,7 @@ function Open-Code($s, [string]$agent, [string]$folder) {
     Die "'code' CLI not found; in VS Code: Command Palette > 'Shell Command: Install code command in PATH'"
   }
   $alias = Update-SandboxEntry $s $agent
+  Wait-SandboxSsh $alias $agent
   if (-not $folder.StartsWith('/')) { $folder = '/' + $folder }
   Note "opening VS Code in ssh-remote+$alias$folder ..."
   code --folder-uri "vscode-remote://ssh-remote+$alias$folder"
@@ -311,7 +376,16 @@ switch ($Command) {
     $a = PveArgs $s -Tty
     & ssh @a "$Command $Target"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    if ($Code -and $Command -ne 'down') { Open-Code $s $Target $Folder }
+    if ($Command -ne 'down') {
+      if ($Code) { Open-Code $s $Target $Folder }
+      elseif (Test-SandboxEntry $Target) {
+        # the rebuild minted a new host key: pin it now, so an open VS Code
+        # window or a plain 'ssh ai-sandbox-<agent>' reconnects
+        if ($null -eq (Update-SandboxEntry $s $Target -Soft)) {
+          Note "could not pin the rebuilt sandbox's new SSH host key; run '.\ai-sandbox.ps1 connect $Target' before reopening VS Code"
+        }
+      }
+    }
   }
   'secret' {
     Assert-Ready $s; Assert-Agent $Target
@@ -366,6 +440,7 @@ switch ($Command) {
   'ssh' {
     Assert-Ready $s; Assert-Agent $Target
     $alias = Update-SandboxEntry $s $Target
+    Wait-SandboxSsh $alias $Target
     ssh $alias
     exit $LASTEXITCODE
   }

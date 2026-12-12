@@ -19,6 +19,8 @@
 #   agents                    list agent profiles
 #   status [agent]            one agent, or every ai-sandbox CT
 #   ip     <agent>            current sandbox IP
+#   sshinfo <agent>           IP, SSH host key (read from the container, for
+#                             the desktop to pin) and sandbox public key
 #   up|down|reset <agent>     the ai-sandbox.sh lifecycle (work guard intact)
 #   key [agent]               print the sandbox SSH private key (the one that
 #                             opens every sandbox, and nothing else)
@@ -66,7 +68,7 @@ valid_agent() { [[ "${1:-}" =~ ^[a-z][a-z0-9]{0,15}$ ]] && [ "$1" != golden ]; }
 usage_remote() {
   cat <<'EOF'
 ai-sandbox-remote verbs:
-  agents | status [agent] | ip <agent> | up <agent> | down <agent> | reset <agent>
+  agents | status [agent] | ip <agent> | sshinfo <agent> | up <agent> | down <agent> | reset <agent>
   key [agent] | secret <agent> <NAME> (value on stdin) | profile <agent> (base64 on stdin) | help
 EOF
 }
@@ -240,7 +242,7 @@ run_remote() {
       [ "$n" -le 2 ] || die "usage: status [agent]"
       if [ "$n" -eq 2 ]; then need_agent "${w[1]}"; exec "$SCRIPT" status "${w[1]}"; fi
       exec "$SCRIPT" status ;;
-    ip | up | down | reset)
+    ip | sshinfo | up | down | reset)
       [ "$n" -eq 2 ] || die "usage: $verb <agent>"
       need_agent "${w[1]}"
       exec "$SCRIPT" "$verb" "${w[1]}" ;;

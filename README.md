@@ -641,11 +641,23 @@ is installed the same way first, with
 | `up` / `down` / `reset <agent>` | the same, over an interactive session, so the work guard can still ask before it destroys unpushed work |
 | `secret <agent> [-Name VAR] [-FromClipboard]` | sets `VAR` (default: the agent's key name, see [Agents](#agents)) in the agent's secrets file (`<agent>/secrets.env`, or `SECRETS_FILE` from its `config.env`), mode 600. For `claude`, a subscription token (`sk-ant-oat…`) is stored as `CLAUDE_CODE_OAUTH_TOKEN` and anything else as `ANTHROPIC_API_KEY`; setting either removes the other, since Claude Code would otherwise keep using the API key. The value is pasted at a hidden prompt (in the classic PowerShell window, paste with a right-click: Ctrl+V may not reach a hidden prompt) or, with `-FromClipboard`, read from the clipboard. It is sent on stdin, so it never appears on a command line, in history or in the host's log. Never paste a key at the normal `PS>` prompt: it lands in your PowerShell history |
 | `profile <file.sh>` | installs a drop-in profile, checked by `ai-sandbox.sh` and rolled back if refused |
-| `connect <agent> [folder]`, `ssh <agent>` | asks the host for the sandbox IP (and, once, the sandbox key), updates the `ai-sandbox-<agent>` block in `~\.ssh\config` (the same block `vscode-connect.ps1` manages), then opens VS Code or ssh |
+| `connect <agent> [folder]`, `ssh <agent>` | asks the host for the sandbox's IP and SSH host key (`sshinfo`; the host reads the key from inside the container), pins that key in `~\.ssh\ai-sandbox-<agent>.known_hosts`, fetches the sandbox key when it is missing or no longer matches the host's, updates the `ai-sandbox-<agent>` block in `~\.ssh\config` (the same block `vscode-connect.ps1` manages), then opens VS Code or ssh |
+
+**Each rebuild's SSH host key is pinned.** Every rebuild mints new host
+keys. `connect` and `ssh` ask the host for the new one, which it reads from
+inside the container, and pin it, so ssh and VS Code refuse anything else
+that answers at the sandbox's address. `up` and `reset` do the same once you
+have connected to that agent before, so an open VS Code window reconnects.
+After a rebuild started elsewhere (the Proxmox GUI, or `up` on the host),
+run `connect <agent>` once before reopening VS Code from its recent list:
+until then it fails with `Host key verification failed`, which is the pin
+doing its job. The desktop scripts need the host's `sshinfo` command, so
+update the host before the desktop.
 
 What the desktop key can and cannot do:
 
-- It can run only the verbs above, on agents `ai-sandbox.sh` knows.
+- It can run only the verbs above, plus the read-only `ip` and `sshinfo`
+  that `connect` and `ssh` use, on agents `ai-sandbox.sh` knows.
   Everything else (`purge`, `shell`, `bake`, `update`, a plain shell, port
   forwarding) is refused. The client's words are split, never evaluated by a
   shell, and every call is logged to syslog (tag `ai-sandbox-remote`)
@@ -731,9 +743,12 @@ Notes:
   Only the IP in `ssh-config` can go stale — re-run `export`, or use the
   DHCP reservation above.
 - **Rebuilds mint fresh SSH host keys**, so the bundled `ssh-config`
-  pins `StrictHostKeyChecking no` for the sandbox Host only. With a
-  hand-rolled config, expect `REMOTE HOST IDENTIFICATION HAS CHANGED`
-  after each rebuild; clear it with `ssh-keygen -R <ip>`.
+  sets `StrictHostKeyChecking no` for the sandbox Host only: it accepts
+  whatever answers at the sandbox's IP. The desktop scripts
+  (`ai-sandbox.ps1`, `vscode-connect.*`) pin each rebuild's real host key
+  instead, so prefer them where you can. With a hand-rolled config, expect
+  `REMOTE HOST IDENTIFICATION HAS CHANGED` after each rebuild; clear it with
+  `ssh-keygen -R <ip>`.
 - `export` needs a running sandbox (it embeds the current IP) and the
   managed keypair; with an `SSH_PUBKEY` override, export your own key.
 - Honest cost: the private key then also exists in the export dir and on
@@ -794,13 +809,17 @@ in PowerShell (then open a new window), or `export PVE_HOST=...` in
 
 What a run does:
 
-- Fast path: tries `ssh ai-sandbox-<agent>` as-is; if it works (say, a
-  DHCP reservation pins the IP), the Proxmox host is never contacted.
-- Stale path: asks `$PVE_HOST` for the current IP (`ai-sandbox.sh ip
-  <agent>`), rewrites **only** its own marked
-  `# BEGIN/END ai-sandbox-<agent>` block in your ssh config (other hosts
-  and other agents' blocks are untouched), fetches the permanent private
-  key once if missing, waits for ssh, then opens
+- Fast path: when its block already pins a host key, tries
+  `ssh ai-sandbox-<agent>` as-is; if that works (the same sandbox, at the
+  same IP), the Proxmox host is never contacted. A rebuild changes the
+  host key, so after one this fails and the stale path runs.
+- Stale path: asks `$PVE_HOST` for the sandbox's IP and SSH host key
+  (`ai-sandbox.sh sshinfo <agent>`; the host reads the key from inside the
+  container), pins the key in `~/.ssh/ai-sandbox-<agent>.known_hosts`,
+  rewrites **only** its own marked `# BEGIN/END ai-sandbox-<agent>` block
+  in your ssh config (other hosts and other agents' blocks are untouched),
+  fetches the private key when it is missing or no longer matches the
+  host's, waits for ssh, then opens
   `code --folder-uri vscode-remote://ssh-remote+ai-sandbox-<agent>/root`.
 
 Overrides: `AGENT` (instead of the first argument), `PVE_SCRIPT`,
@@ -1011,6 +1030,7 @@ References: [Vibe Work Connectors](https://docs.mistral.ai/vibe/work/connectors)
 | `reset <agent>` | `down` then `up` — fresh rebuild mid-work |
 | `status [agent]` | one agent's CTID, state, provisioned or not, IP and firewall; every ai-sandbox CT when no agent is given |
 | `ip <agent>` | the current IP (empty if not running) |
+| `sshinfo <agent>` | the IP, the SSH host key read from inside the CT, and the sandbox's public key, for desktop scripts that pin the host key |
 | `ssh <agent> [command]` | ssh in with the managed key (or run one command) |
 | `shell <agent>` | root shell inside the CT (`pct enter`) |
 | `export <agent>` | desktop bundle (keypair copy + ssh-config + per-OS instructions) |
@@ -1151,6 +1171,13 @@ PVE hookscript.)
   (fresh host keys). `up` and GUI Start purge the host-side entry
   automatically; on a desktop with a hand-rolled config,
   `ssh-keygen -R <ip>`.
+- `Host key verification failed` when VS Code or `ssh ai-sandbox-<agent>`
+  connects from the desktop — the sandbox was rebuilt (from the GUI, or on
+  the host) since the desktop pinned its host key. Run
+  `.\ai-sandbox.ps1 connect <agent>` (or `ssh <agent>`, or
+  `vscode-connect`) to pin the new key. If that says `'sshinfo' is not
+  allowed`, the host's copy is older than the desktop scripts: update the
+  host first.
 - `export`'s scp line points at an unreachable address — rerun with
   `HOST_IP=<reachable-address> /root/ai-sandbox.sh export <agent>`.
 - `up`, `down`, `purge`, or a GUI Stop/Restart aborts with the **work

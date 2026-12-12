@@ -15,6 +15,8 @@
 #   ssh     <agent> [cmd]  ssh in with the managed key (or run cmd)
 #   shell   <agent>  root shell inside the CT (pct enter)
 #   ip      <agent>  current IP (empty if not running)
+#   sshinfo <agent>  IP, SSH host key and sandbox public key, for desktop
+#                    scripts that pin the host key (KEY=value lines)
 #   export  <agent>  desktop bundle: keypair + ssh-config (after 'up')
 #   agents           list the agent profiles this script knows
 #   bake             build a golden template (every agent CLI) in a free slot;
@@ -2514,6 +2516,27 @@ cmd_shell() {
   pct enter "$CTID"
 }
 
+# What a desktop needs to reach the sandbox safely, in one call, as
+# KEY=value lines: its IP; its SSH host key, read straight from the
+# container (every rebuild mints a new one), so the desktop can pin it
+# instead of trusting whatever answers at that IP; and the public half of
+# the managed sandbox key, so the desktop can tell its saved copy is stale.
+# userkey is left out with an SSH_PUBKEY override (no managed key).
+cmd_sshinfo() {
+  ct_running || die "$AGENT sandbox not running; run '$0 up $AGENT' first"
+  local ip hostkey re='^ssh-ed25519 [A-Za-z0-9+/]+=*( .*)?$'
+  ip="$(sandbox_ip)"
+  [ -n "$ip" ] || die "no IP for the $AGENT sandbox (check ${BRIDGE}/DHCP)"
+  hostkey="$(ct_run cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | head -n 1)" || true
+  [[ "$hostkey" =~ $re ]] \
+    || die "could not read the $AGENT sandbox's SSH host key (/etc/ssh/ssh_host_ed25519_key.pub in CT $CTID); rebuild it: $0 up $AGENT"
+  printf 'ip=%s\n' "$ip"
+  printf 'hostkey=%s\n' "$(cut -d' ' -f1,2 <<<"$hostkey")"
+  if [ -z "$SSH_PUBKEY" ] && [ -f "${SSH_KEY_FILE}.pub" ]; then
+    printf 'userkey=%s\n' "$(head -n 1 "${SSH_KEY_FILE}.pub" | cut -d' ' -f1,2)"
+  fi
+}
+
 # Manual self-update: install main's copy explicitly. Works regardless of
 # AUTO_UPDATE; never re-execs. cmp against the current file first so a
 # no-op is quiet.
@@ -2541,7 +2564,7 @@ load_dropin_profiles
 cmd="${1:-}"
 [ $# -gt 0 ] && shift
 case "$cmd" in
-  up|down|purge|reset|shell|ip|export) select_agent "${1:-}" ;;
+  up|down|purge|reset|shell|ip|sshinfo|export) select_agent "${1:-}" ;;
   ssh)    # ssh <agent> [command...]; the agent may come from AGENT= instead
     if [ $# -gt 0 ] && profile_exists "$1"; then select_agent "$1"; shift
     else select_agent ""; fi ;;
@@ -2560,6 +2583,7 @@ case "$cmd" in
   reset)  cmd_down; cmd_up ;;
   status) if [ -n "${AGENT:-}" ]; then cmd_status; else cmd_status_all; fi ;;
   ip)     sandbox_ip ;;
+  sshinfo) cmd_sshinfo ;;
   shell)  cmd_shell ;;
   ssh)    cmd_ssh "$@" ;;
   export) cmd_export ;;
