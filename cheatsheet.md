@@ -37,6 +37,7 @@ cd $HOME\AI-sandbox
 | `gemini` | Gemini CLI | 1053 | `GEMINI_API_KEY` |
 | `codex` | OpenAI Codex CLI (drop-in) | 1054 | `OPENAI_API_KEY` |
 | `deepseek` | Claude Code on DeepSeek | 1055 | `DEEPSEEK_API_KEY` |
+| `opencode` | OpenCode on DeepSeek (drop-in) | 1056 | `DEEPSEEK_API_KEY` |
 
 Keys live on the Proxmox host in `/root/.ai-sandbox/<agent>/secrets.env`, so
 a rebuilt desktop does not need them again.
@@ -105,7 +106,7 @@ There's no Restart: use Stop, then Start.
 | --- | --- |
 | host `/root/AI-sandbox` | the git clone everything runs from |
 | host `/root/.ai-sandbox/<agent>/` | `secrets.env` (key), `config.env` (settings) |
-| host `/root/.ai-sandbox/profiles/` | drop-in agents (`codex.sh`) |
+| host `/root/.ai-sandbox/profiles/` | drop-in agents (`codex.sh`, `opencode.sh`) |
 | desktop `%USERPROFILE%\.ai-sandbox\desktop.env` | Proxmox address, written by `init` |
 | desktop `~\.ssh\ai-sandbox-pve` | desktop key (opens only the sandbox commands) |
 | desktop `~\.ssh\ai-sandbox` | sandbox key (fetched on first `connect`) |
