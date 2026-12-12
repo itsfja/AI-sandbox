@@ -69,7 +69,7 @@ fresh
 out="$(run "$S" agents)"; check "agents lists mistral with CT 1051" grep -q 'mistral *CT 1051 *Mistral Vibe CLI' <<<"$out"
 out="$(run "$S" up 2>&1)"; rc=$?
 check "up without agent fails" [ $rc -ne 0 ]
-check "  ...and names known agents" grep -q 'known agents: claude gemini mistral' <<<"$out"
+check "  ...and names known agents" grep -q 'known agents: claude deepseek gemini mistral' <<<"$out"
 out="$(run "$S" up bogus 2>&1)"; check "unknown agent rejected" grep -q "unknown agent 'bogus'" <<<"$out"
 out="$(run "$S" up 'Mistral;rm' 2>&1)"; check "invalid agent name rejected" grep -q "unknown agent" <<<"$out"
 out="$(run AGENT=mistral "$S" status 2>&1)"; check "AGENT env works for status" grep -q '^mistral: no sandbox (CT 1051 absent)' <<<"$out"
