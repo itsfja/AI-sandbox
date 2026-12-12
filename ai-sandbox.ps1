@@ -186,7 +186,9 @@ function Get-SandboxInfo($s, [string]$agent, [switch]$Soft) {
     if ($Soft) { return $null }
     Die ("could not get the $agent sandbox's address and host key from $($s.PVE_HOST) (output above).`n" +
       "  Not running? .\ai-sandbox.ps1 up $agent`n" +
-      "  'sshinfo' not allowed? The host's AI-sandbox is older than this script: update it there (git pull)")
+      "  'sshinfo' not allowed? The host's dispatcher is older than this script. On the host, git pull in`n" +
+      "  your AI-sandbox clone; if $($s.PVE_DIR)/ai-sandbox-remote.sh is a copy rather than a link to the`n" +
+      "  clone's, link it: ln -sfn <clone>/ai-sandbox-remote.sh $($s.PVE_DIR)/ai-sandbox-remote.sh")
   }
   $info = @{}
   foreach ($line in $lines) {
@@ -322,10 +324,12 @@ switch ($Command) {
     $pub = (Get-Content "$($s.PVE_KEY).pub" | Select-Object -First 1)
     if ($pub -notmatch '^[a-z0-9@.-]+ [A-Za-z0-9+/]+=* ?[A-Za-z0-9@._-]*$') { Die "unexpected public key format in $($s.PVE_KEY).pub" }
     # One login does it all: a script on stdin carries both files (base64)
-    # and the public key. It installs the dispatcher, points it at the
-    # ai-sandbox.sh the host already runs (-PveScript, an existing copy, the
-    # GUI hooks' script or a git clone; a fresh copy only when there is
-    # none), and pins the key to the dispatcher.
+    # and the public key. It installs the dispatcher and pins the key to it
+    # (the forced command names $d/ai-sandbox-remote.sh), then points it at
+    # the ai-sandbox.sh the host already runs (-PveScript, an existing copy,
+    # the GUI hooks' script or a git clone; a fresh copy only when there is
+    # none). With a git clone, the dispatcher then becomes a link to the
+    # clone's own, so git pull there updates both.
     $d = $s.PVE_DIR
     $nl = "`n"
     $setup = @(
@@ -335,8 +339,8 @@ switch ($Command) {
       'base64 -d > "$t/remote" <<''B64''', (ConvertTo-LfBase64 $remote), 'B64',
       'base64 -d > "$t/main" <<''B64''', (ConvertTo-LfBase64 $main), 'B64',
       'install -m 755 "$t/remote" "$d/ai-sandbox-remote.sh"',
-      "`"`$d/ai-sandbox-remote.sh`" install-script `"`$t/main`" '$PveScript'",
       "printf '%s\n' '$pub' | `"`$d/ai-sandbox-remote.sh`" install-key",
+      "`"`$d/ai-sandbox-remote.sh`" install-script `"`$t/main`" '$PveScript'",
       '# end'
     ) -join $nl
     Note "setting up $($s.PVE_HOST) with your normal login (this once only)"

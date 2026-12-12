@@ -41,7 +41,9 @@
 #       make ai-sandbox.sh beside this script the copy you already run:
 #       link to [path] if given; else keep an existing one; else link to
 #       the script the PVE GUI hook shim runs, or to the one git clone of
-#       this repo in this directory; else install <copy>. (Run by init.)
+#       this repo in this directory; else install <copy>. When that
+#       ai-sandbox.sh is in a git clone, this script becomes a link to the
+#       clone's own copy, so git pull there updates both. (Run by init.)
 #
 # Every remote call is logged to syslog (tag ai-sandbox-remote) with the
 # client address and verb; secret values and profile bodies never are.
@@ -410,7 +412,7 @@ link_script() {   # $1 = the ai-sandbox.sh to use
   echo "linked $SCRIPT -> $real (the copy you already run; nothing replaced it)"
 }
 
-install_script() {   # $1 = copy to install when none exists; $2 = optional path to use
+pick_script() {   # $1 = copy to install when none exists; $2 = optional path to use
   local copy="${1:-}" want="${2:-}" t
   if [ -n "$want" ]; then
     [[ "$want" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "invalid path '$want'"
@@ -432,6 +434,29 @@ install_script() {   # $1 = copy to install when none exists; $2 = optional path
   [ -f "$copy" ] || die "usage: install-script <copy-of-ai-sandbox.sh> [path]"
   install -m 755 "$copy" "$SCRIPT"
   echo "installed $SCRIPT (no existing ai-sandbox.sh found; '$SCRIPT update' brings it up to date with main)"
+}
+
+# This dispatcher must come from the same checkout as the ai-sandbox.sh it
+# runs. A copy beside a git clone is never updated by git pull there, so it
+# drifts until the desktop meets a verb it refuses ("'sshinfo' is not
+# allowed over this key"). init installs the desktop's copy first, as there
+# may be no clone; once ai-sandbox.sh is settled, an installed copy beside
+# it becomes a link to the clone's own dispatcher.
+link_dispatcher() {
+  local main dir mine
+  main="$(readlink -f "$SCRIPT" 2>/dev/null)" || return 0
+  dir="$(dirname "$main")"
+  [ -e "$dir/.git" ] && [ -f "$dir/ai-sandbox-remote.sh" ] || return 0
+  mine="$(dirname "$SCRIPT")/ai-sandbox-remote.sh"
+  [ -e "$mine" ] || return 0
+  [ "$(readlink -f "$mine")" != "$(readlink -f "$dir/ai-sandbox-remote.sh")" ] || return 0
+  ln -sfn "$dir/ai-sandbox-remote.sh" "$mine"
+  echo "linked $mine -> $dir/ai-sandbox-remote.sh (git pull in $dir updates it)"
+}
+
+install_script() {   # $1 = copy to install when none exists; $2 = optional path to use
+  pick_script "$@"
+  link_dispatcher
 }
 
 # --------------------------- dispatch ---------------------------------------
