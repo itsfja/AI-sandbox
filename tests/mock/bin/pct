@@ -128,6 +128,12 @@ case "$cmd" in
         if [ "$2" = "-c" ] && [ -n "${MOCK_WORK:-}" ] && [[ "$3" == *"git rev-list"* ]]; then
           printf '%s\n' "$MOCK_WORK"; exit 0
         fi
+        # MOCK_GITSCAN=1: run the real git scan on the CT's files under $T/ct/<id>
+        if [ "$2" = "-c" ] && [ -n "${MOCK_GITSCAN:-}" ] && [[ "$3" == *"git rev-list"* ]]; then
+          r="$T/ct/$id"
+          bash -c "${3//\/root \/home/$r/root $r/home}" | sed "s|$r||"
+          exit 0
+        fi
         [ "$2" = "-c" ] && exit 0
         # MOCK_PROVISION_FAIL=1: the base provisioning dies like a broken install
         if [ -n "${MOCK_PROVISION_FAIL:-}" ] && [ "$2" = /root/provision-base.sh ]; then

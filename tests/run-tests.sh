@@ -181,6 +181,21 @@ out="$(run MOCK_WORK="$WORK" FORCE=1 RESCUE=0 "$S" down mistral 2>&1)"; rc=$?
 check_sh "FORCE=1 still proceeds past the findings" '[ $rc -eq 0 ] && grep -q "FORCE=1 - rescue-archiving, then proceeding" <<<"$out"'
 check "  ...and leaves no stamp for the next operation" [ ! -e "$STAMP" ]
 
+echo "== work guard: tool caches are never work"
+fresh
+run "$S" up mistral >/dev/null 2>&1
+mkrepo() {   # $1 = dir; a repo with one commit that no remote has
+  git -c init.defaultBranch=main init -q "$1" >/dev/null 2>&1 &&
+    git -C "$1" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m x >/dev/null 2>&1
+}
+for r in proj .codex/.tmp/plugins .cache/pre-commit/repo1 app/node_modules/dep; do mkrepo "$T/ct/1051/root/$r"; done
+out="$(run MOCK_GITSCAN=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "the real git scan reports a local-only repo of yours" '[ $rc -ne 0 ] && grep -q "/root/proj: 0 modified, 0 new, 1 unpushed" <<<"$out"'
+check_sh "  ...but no repo under .tmp (the Codex plugin cache), .cache or node_modules" '! grep -qE "codex|pre-commit|node_modules" <<<"$out"'
+rm -rf "$T/ct/1051/root/proj"
+out="$(run MOCK_GITSCAN=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "  ...so a sandbox holding only caches is parked without asking" '[ $rc -eq 0 ] && ! grep -q "work guard" <<<"$out"'
+
 echo "== rescue retention: only archives the rescue made are pruned"
 fresh
 WORK='  /root/proj: 0 modified, 0 new, 2 unpushed'

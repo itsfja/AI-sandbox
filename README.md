@@ -66,7 +66,8 @@ For day-to-day commands on one page, see [cheatsheet.md](cheatsheet.md).
   task fails closed.
 - **Work-guarded** — no teardown silently incinerates unextracted work:
   a running sandbox is scanned for git repos with uncommitted changes,
-  meaningful new files, or unpushed commits. Findings abort the teardown
+  meaningful new files, or unpushed commits (tool caches under
+  `node_modules`, `.cache` or `.tmp` are skipped). Findings abort the teardown
   (interactive default-No; fail-closed when unattended) unless
   `FORCE=1`, and an approved teardown is rescue-archived with `vzdump`
   first.
@@ -1189,7 +1190,9 @@ PVE hookscript.)
 - `export`'s scp line points at an unreachable address — rerun with
   `HOST_IP=<reachable-address> /root/ai-sandbox.sh export <agent>`.
 - `up`, `down`, `purge`, or a GUI Stop/Restart aborts with the **work
-  guard** — the running sandbox holds unpushed git work. Push or extract
+  guard** — the running sandbox holds unpushed git work. Tool caches never
+  count: repos under `node_modules`, `.cache` or `.tmp` (such as the Codex
+  extension's `~/.codex/.tmp/plugins`) are skipped. Push or extract
   it and re-run; `FORCE=1` proceeds without prompting (a rescue archive
   is still taken first). Archives go to the first usable entry of
   `RESCUE_STORAGE`; if the archive fails, nothing is destroyed. Recover

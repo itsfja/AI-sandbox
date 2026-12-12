@@ -922,11 +922,15 @@ wait_for_ip() {
 # by `up` against the OLD container never waves through a `down` of the
 # new one. destroy_sandbox also removes it once the container is gone.
 
+# Tool caches are never work, so repos under node_modules, .cache or .tmp
+# are skipped: the Codex VS Code extension, for one, keeps a local-only
+# plugin repo in ~/.codex/.tmp/plugins, which would stop every rebuild.
 sandbox_work_findings() {   # echoes findings for a running CT; empty = clean
   ct_running || return 0
   ct_run bash -c '
     command -v git >/dev/null 2>&1 || exit 0
-    find /root /home -maxdepth 4 -type d -name .git 2>/dev/null |
+    find /root /home -maxdepth 4 \( -name node_modules -o -name .cache -o -name .tmp \) -prune \
+      -o -type d -name .git -print 2>/dev/null |
     while IFS= read -r g; do
       repo="${g%/.git}"
       cd "$repo" 2>/dev/null || continue
