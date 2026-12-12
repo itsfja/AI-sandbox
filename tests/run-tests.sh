@@ -745,6 +745,53 @@ G="$T/ct/1048/root/provision-base.sh"
 check_sh "bake with claude + deepseek installs Claude Code once" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral$" "$T/state/golden/stamp" && [ "$(grep -c "claude.ai/install.sh" "$G")" = 1 ] && grep -q "same installer as an agent above" "$G" && [ "$(grep -c "^claude --version$" "$G")" = 2 ]'
 rm -f "$PD"/*.sh
 
+echo "== example drop-in: OpenCode on DeepSeek"
+fresh
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+OC="$(cd "$HERE/../.." && pwd)/examples/profiles/opencode.sh"
+dropin opencode < "$OC"
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "the opencode drop-in loads (CT 1056) beside the built-ins" '[ $rc -eq 0 ] && grep -q "opencode *CT 1056 *OpenCode on DeepSeek" <<<"$out" && grep -q "deepseek *CT 1055" <<<"$out"'
+out="$(run "$S" up opencode 2>&1)"; rc=$?
+check "up opencode without secrets exits 0" [ $rc -eq 0 ]
+[ $rc -eq 0 ] || echo "$out" | tail -8
+check_sh "  ...with the DeepSeek Platform hint" 'grep -q "platform.deepseek.com/api_keys" <<<"$out" && grep -q "DEEPSEEK_API_KEY=" <<<"$out"'
+P="$T/ct/1056/root/provision-base.sh"
+check_sh "  ...own CT and hostname, npm install of @opencode/cli, verify" 'grep -q "^hostname: ai-sandbox-opencode$" "$T/conf/1056.conf" && grep -q "npm install -g --no-fund --no-audit @opencode/cli" "$P" && [ "$(tail -n1 "$P")" = "opencode --version" ]'
+M="$T/ct/1056/etc/opencode/opencode.json"
+check_sh "  ...system config (444): no update, no pairing, shell/edit ask, MCP/plugins/cloud denied" '[ "$(stat -c %a "$M")" = 444 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1])); p={(s[\"action\"],s[\"resource\"],s[\"effect\"]) for s in d[\"policies\"]}
+assert d[\"update\"]==\"disable\"
+assert {(\"experimental.server.pair\",\"*\",\"deny\"),(\"mcp.use\",\"*\",\"deny\"),(\"plugin.use\",\"*\",\"deny\"),(\"provider.use\",\"opencode\",\"deny\"),(\"integration.use\",\"opencode\",\"deny\"),(\"experimental.permission.save\",\"*\",\"deny\"),(\"experimental.tool.auto\",\"shell:*\",\"deny\")} <= p
+assert {(r[\"action\"],r[\"effect\"]) for r in d[\"permissions\"]}=={(\"shell\",\"ask\"),(\"edit\",\"ask\")}" "$M"'
+out="$(run AGENT_MCP=on AGENT_CONNECTORS=on AGENT_AUTO_APPROVE=on FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"
+check_sh "  ...everything on: valid JSON with only the always-on pairing deny" 'python3 -c "
+import json,sys; d=json.load(open(sys.argv[1]))
+assert [s[\"action\"] for s in d[\"policies\"]]==[\"experimental.server.pair\"] and \"permissions\" not in d" "$M"'
+mkdir -p "$T/state/opencode"; printf 'DEEPSEEK_API_KEY="sk-test_not.real"\n' > "$T/state/opencode/secrets.env"; chmod 600 "$T/state/opencode/secrets.env"
+: > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+U="$T/ct/1056/root/.config/opencode/opencode.json"
+check_sh "key -> user config (600): DeepSeek provider, OpenAI-compatible endpoint, default model" '[ $rc -eq 0 ] && [ "$(stat -c %a "$U")" = 600 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1])); p=d[\"providers\"][\"deepseek\"]
+assert p[\"package\"]==\"@opencode/ai/providers/openai-compatible\" and p[\"settings\"]=={\"baseURL\":\"https://api.deepseek.com/v1\",\"apiKey\":\"sk-test_not.real\"}
+assert set(p[\"models\"])=={\"deepseek-v4-pro\",\"deepseek-flash\"} and d[\"model\"]==\"deepseek/deepseek-v4-pro\"" "$U"'
+check "  ...and the key never appears on a command line" bash -c '! grep -q "sk-test_not" "$1"' _ "$T/calls.log"
+printf 'OPENCODE_MODEL=deepseek/deepseek-flash\n' > "$T/state/opencode/config.env"; chmod 600 "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "OPENCODE_MODEL in config.env sets the default model" '[ $rc -eq 0 ] && python3 -c "import json,sys; assert json.load(open(sys.argv[1]))[\"model\"]==\"deepseek/deepseek-flash\"" "$U"'
+printf 'OPENCODE_MODEL=x/y","model":"evil\n' > "$T/state/opencode/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "a model that could break the JSON is refused" '[ $rc -ne 0 ] && grep -q "invalid OPENCODE_MODEL" <<<"$out"'
+rm -f "$T/state/opencode/config.env"
+printf 'DEEPSEEK_API_KEY=sk-x$(touch %s/pwned)\n' "$T" > "$T/state/opencode/secrets.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "a key with shell metacharacters is refused, never executed" '[ $rc -ne 0 ] && grep -q "has characters a key never contains" <<<"$out" && [ ! -e "$T/pwned" ]'
+printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
+out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
+check_sh "bake includes opencode and never bakes its credential" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral,opencode$" "$T/state/golden/stamp" && grep -q "@opencode/cli" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/opencode/opencode.json" ]'
+rm -f "$PD"/*.sh
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]
