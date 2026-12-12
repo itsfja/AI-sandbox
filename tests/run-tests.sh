@@ -144,6 +144,31 @@ check "  ...and it still exists" grep -q wordpress "$T/conf/1051.conf"
 out="$(run "$S" hook 1051 pre-start 2>&1)"; rc=$?
 check_sh "hook ignores a CT that is not ai-sandbox-*" '[ $rc -eq 0 ] && grep -q wordpress "$T/conf/1051.conf"'
 
+echo "== work guard: a pass counts only for the operation that made it"
+fresh
+WORK='  /root/proj: 0 modified, 0 new, 2 unpushed'
+STAMP=/run/lock/ai-sandbox.mistral.workguard-ok
+prestop() { env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" MOCK_WORK="$WORK" bash -c "$(hookvars) $S hook 1051 pre-stop" 2>&1; }
+run "$S" up mistral >/dev/null 2>&1   # its guard passes on the (absent) old CT
+check "up leaves no guard stamp behind" [ ! -e "$STAMP" ]
+out="$(run MOCK_WORK="$WORK" "$S" down mistral 2>&1)"; rc=$?
+check_sh "down right after up still scans the new sandbox and refuses" '[ $rc -ne 0 ] && grep -q "work guard (down): the sandbox holds work" <<<"$out" && grep -q "/root/proj: 0 modified, 0 new, 2 unpushed" <<<"$out"'
+check "  ...leaving it running, not parked" [ -e "$T/run/1051" ]
+( exit 0 ) & dead=$!; wait "$dead"
+printf '%s\n' "$dead" > "$STAMP"
+out="$(run MOCK_WORK="$WORK" "$S" down mistral 2>&1)"; rc=$?
+check_sh "a fresh stamp from an operation that has ended counts for nothing" '[ $rc -ne 0 ] && grep -q "work guard (down)" <<<"$out"'
+sleep 30 & live=$!
+printf '%s\n' "$live" > "$STAMP"
+out="$(prestop)"; rc=$?
+check "pre-stop lets the stop of the operation that passed the guard through" [ $rc -eq 0 ]
+kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
+out="$(prestop)"; rc=$?
+check_sh "  ...and refuses once that operation has ended" '[ $rc -ne 0 ] && grep -q "refusing to stop CT 1051 with unextracted work" <<<"$out"'
+out="$(run MOCK_WORK="$WORK" FORCE=1 RESCUE=0 "$S" down mistral 2>&1)"; rc=$?
+check_sh "FORCE=1 still proceeds past the findings" '[ $rc -eq 0 ] && grep -q "FORCE=1 - rescue-archiving, then proceeding" <<<"$out"'
+check "  ...and leaves no stamp for the next operation" [ ! -e "$STAMP" ]
+
 echo "== GUI hook path + down + status/export"
 fresh
 run "$S" up mistral >/dev/null 2>&1

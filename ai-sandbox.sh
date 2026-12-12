@@ -215,7 +215,7 @@ HOOK_SNIPPET_DIR="${HOOK_SNIPPET_DIR:-/var/lib/vz/snippets}"
 AUTO_UPDATE="${AUTO_UPDATE:-on}"        # on = build paths self-check against main; off = never check
 RAW_URL="${RAW_URL:-https://raw.githubusercontent.com/itsfja/AI-sandbox/main/ai-sandbox.sh}"
 SHARED_LOCK="/run/lock/ai-sandbox.shared.lock"   # template/key/hook setup across instances
-GUARD_STAMP_TTL=600                   # seconds a work-guard pass remains valid
+GUARD_STAMP_TTL=600                   # longest a work-guard pass stays valid, and only while its operation runs
 STORAGE_CFG="${STORAGE_CFG:-/etc/pve/storage.cfg}"  # storage definitions (content/path lookup)
 FW_DIR="${FW_DIR:-/etc/pve/firewall}" # Proxmox firewall config dir (contains cluster.fw & <CTID>.fw)
 PVE_LXC_DIR="${PVE_LXC_DIR:-/etc/pve/lxc}"  # this node's CT configs (read directly; see ct_conf)
@@ -899,8 +899,13 @@ wait_for_ip() {
 # new files, or commits not on any remote. Findings abort the teardown —
 # interactive default-No confirm, fail-closed when unattended — unless
 # FORCE=1. A pass is stamped in /run: the hookscript's pre-stop runs as a
-# separate PVE process WITHOUT the caller's environment, so a fresh stamp
-# is the only way it can know an interactive guard already said yes.
+# separate PVE process WITHOUT the caller's environment, so the stamp is
+# the only way it can know the guard already checked (or got a yes) for
+# the operation whose own pct stop / vzdump fired it. The stamp names that
+# operation's PID and counts only while that process is alive: once the
+# operation ends (or dies), the next teardown checks again, so a pass made
+# by `up` against the OLD container never waves through a `down` of the
+# new one. destroy_sandbox also removes it once the container is gone.
 
 sandbox_work_findings() {   # echoes findings for a running CT; empty = clean
   ct_running || return 0
@@ -1012,11 +1017,19 @@ rescue_archive() {   # vzdump the CT to rescue storage before an approved teardo
     done
 }
 
-guard_stamp_ok() {   # true when the last guard pass is fresher than the TTL
+# A pass counts only for the operation that made it: the stamp holds that
+# process's PID ($$: the script's own PID, also inside subshells), and is
+# void once the process has exited or the stamp is older than the TTL.
+guard_stamp_write() { printf '%s\n' "$$" > "$GUARD_STAMP" 2>/dev/null || true; }
+clear_guard_stamp() { rm -f "$GUARD_STAMP" 2>/dev/null || true; }
+
+guard_stamp_ok() {   # true while the operation that passed the guard is still running
   [ -f "$GUARD_STAMP" ] || return 1
-  local age
+  local age pid
   age="$(( $(date +%s) - $(stat -c %Y "$GUARD_STAMP" 2>/dev/null || echo 0) ))"
-  [ "$age" -le "$GUARD_STAMP_TTL" ]
+  [ "$age" -le "$GUARD_STAMP_TTL" ] || return 1
+  pid="$(head -n 1 "$GUARD_STAMP" 2>/dev/null)"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
 }
 
 work_guard() {   # $1 = teardown label (up|down|purge|pre-stop); fail-closed
@@ -1027,7 +1040,7 @@ work_guard() {   # $1 = teardown label (up|down|purge|pre-stop); fail-closed
   fi
   findings="$(sandbox_work_findings)"
   if [ -z "$findings" ]; then
-    touch "$GUARD_STAMP" 2>/dev/null || true
+    guard_stamp_write
     return 0
   fi
   echo "work guard ($label): the sandbox holds work that exists nowhere else:" >&2
@@ -1049,9 +1062,9 @@ work_guard() {   # $1 = teardown label (up|down|purge|pre-stop); fail-closed
   fi
   # Approval given. Stamp BEFORE vzdump: its stop-mode stop triggers the
   # pre-stop hook, which must see a fresh stamp to let the backup's stop through.
-  touch "$GUARD_STAMP" 2>/dev/null || true
+  guard_stamp_write
   if ! rescue_archive; then
-    rm -f "$GUARD_STAMP" 2>/dev/null || true
+    clear_guard_stamp
     die "work guard: rescue archive failed - nothing was destroyed. Fix backup storage (RESCUE_STORAGE), or RESCUE=0 to destroy without an archive"
   fi
   return 0
@@ -1091,6 +1104,7 @@ destroy_sandbox() {
     pct destroy "$CTID" --purge
     echo "destroyed CT $CTID"
   fi
+  clear_guard_stamp   # the pass was for the CT just destroyed; a new one gets its own check
 }
 
 # --------------------------- connector & egress hardening --------------------
@@ -2380,8 +2394,9 @@ cmd_hook() {
     pre-stop)
       # Last moment the sandbox is alive: GUI Stop/Restart cannot
       # prompt, so findings abort the stop (PVE aborts the action when a
-      # hookscript exits non-zero) unless a CLI guard pass was stamped
-      # moments ago. Read-only; never blocks a clean sandbox.
+      # hookscript exits non-zero) unless the CLI operation running this
+      # stop (up, down, purge, or its rescue vzdump) already passed the
+      # guard. Read-only; never blocks a clean sandbox.
       work_guard pre-stop || die "work guard: refusing to stop CT $CTID with unextracted work"
       ;;
     post-stop)
