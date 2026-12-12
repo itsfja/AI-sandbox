@@ -1075,12 +1075,12 @@ rescue_listed() {   # $1 = path; a vzdump archive of this CT, in a dump director
 # PID never matches. destroy_sandbox removes it once the CT is gone.
 proc_start() {   # $1 = PID; that process's start time (field 22 of /proc/<PID>/stat)
   local s
-  local -a f
+  local -a stat_fields
   s="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
   s="${s##*) }"   # field 2, the command name, may contain spaces: count from its ")"
-  read -r -a f <<<"$s"
-  [[ "${f[19]:-}" =~ ^[0-9]+$ ]] || return 1
-  printf '%s\n' "${f[19]}"
+  read -r -a stat_fields <<<"$s"
+  [[ "${stat_fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "${stat_fields[19]}"
 }
 guard_stamp_write() {
   local start
