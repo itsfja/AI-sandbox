@@ -22,6 +22,7 @@ and that several agents can run side by side.
 | anything else (example: OpenAI Codex CLI) | drop-in profile | available (see [Writing a profile](#writing-a-profile)) |
 
 See [Roadmap](#roadmap) for what is coming and the design decisions behind it.
+For day-to-day commands on one page, see [cheatsheet.md](cheatsheet.md).
 
 ## Design
 
