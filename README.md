@@ -19,7 +19,7 @@ and that several agents can run side by side.
 | Claude Code | `claude` | available |
 | Gemini CLI | `gemini` | available |
 | Claude Code on DeepSeek | `deepseek` | available |
-| anything else (example: OpenAI Codex CLI) | drop-in profile | available (see [Writing a profile](#writing-a-profile)) |
+| anything else (examples: OpenAI Codex CLI, OpenCode on DeepSeek) | drop-in profile | available (see [Writing a profile](#writing-a-profile)) |
 
 See [Roadmap](#roadmap) for what is coming and the design decisions behind it.
 For day-to-day commands on one page, see [cheatsheet.md](cheatsheet.md).
@@ -216,6 +216,7 @@ store and lock. Defaults:
 | `claude` | 1052 | `ai-sandbox-claude` | `ANTHROPIC_API_KEY=` or `CLAUDE_CODE_OAUTH_TOKEN=` → `/root/.claude/settings.json` | `/etc/claude-code/managed-settings.json` |
 | `gemini` | 1053 | `ai-sandbox-gemini` | `GEMINI_API_KEY=<key>` → `/root/.gemini/.env` | `/etc/gemini-cli/settings.json` |
 | `codex` (example drop-in) | 1054 | `ai-sandbox-codex` | `OPENAI_API_KEY=<key>` → `codex login --with-api-key` | `/etc/codex/requirements.toml` (mode 444) |
+| `opencode` (example drop-in) | 1056 | `ai-sandbox-opencode` | `DEEPSEEK_API_KEY=<key>` → `/root/.config/opencode/opencode.json` | `/etc/opencode/opencode.json` (mode 444) |
 | `deepseek` | 1055 | `ai-sandbox-deepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.claude/settings.json` | as `claude` |
 
 Override an agent's CTID with `CTID=` in its `config.env`. Instances do
@@ -341,7 +342,21 @@ chmod 600 /root/.ai-sandbox/codex/secrets.env
 /root/ai-sandbox.sh up codex
 ```
 
-Claude Code on DeepSeek, shipped here as a second example until it became
+A second example, [`examples/profiles/opencode.sh`](examples/profiles/opencode.sh)
+(CT 1056), runs [OpenCode](https://opencode.ai) (npm `@opencode/cli`) on
+DeepSeek's OpenAI-compatible API with the same `DEEPSEEK_API_KEY` as the
+built-in `deepseek` agent. DeepSeek is not a built-in OpenCode provider, so
+the profile declares it in the user config (`deepseek/deepseek-v4-pro` by
+default, `deepseek/deepseek-flash` too; set `OPENCODE_MODEL` in
+`/root/.ai-sandbox/opencode/config.env` to change the default). The policy
+goes in OpenCode's system config, `/etc/opencode/opencode.json`, which user
+and project files cannot override: shell and edits ask first and approvals
+cannot be saved, MCP servers, plugins and OpenCode's own cloud and hosted
+models are denied by policy, and self-update and remote pairing are off.
+OpenCode bills nothing itself: every turn is DeepSeek usage on your key.
+Install it like `codex.sh`, with `opencode` as the name.
+
+Claude Code on DeepSeek, shipped here as a third example until it became
 the built-in `deepseek` agent, is described under
 [Claude Code on DeepSeek](#claude-code-on-deepseek-deepseek).
 

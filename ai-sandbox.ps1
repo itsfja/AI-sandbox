@@ -54,6 +54,7 @@ $SecretNames = @{
   gemini   = 'GEMINI_API_KEY'
   codex    = 'OPENAI_API_KEY'
   deepseek = 'DEEPSEEK_API_KEY'
+  opencode = 'DEEPSEEK_API_KEY'
 }
 
 function Die([string]$msg) { Write-Host "ai-sandbox: $msg" -ForegroundColor Red; exit 1 }
