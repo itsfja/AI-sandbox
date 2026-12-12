@@ -169,6 +169,30 @@ out="$(run MOCK_WORK="$WORK" FORCE=1 RESCUE=0 "$S" down mistral 2>&1)"; rc=$?
 check_sh "FORCE=1 still proceeds past the findings" '[ $rc -eq 0 ] && grep -q "FORCE=1 - rescue-archiving, then proceeding" <<<"$out"'
 check "  ...and leaves no stamp for the next operation" [ ! -e "$STAMP" ]
 
+echo "== rescue retention: only archives the rescue made are pruned"
+fresh
+WORK='  /root/proj: 0 modified, 0 new, 2 unpushed'
+DUMP="$T/bk/dump"; LIST="$T/state/mistral/rescue-archives"
+printf 'dir: local\n\tpath /var/lib/vz\n\tcontent vztmpl,iso\n\ndir: backup1\n\tpath %s/bk\n\tcontent backup\n' "$T" > "$T/storage.cfg"
+mkdir -p "$DUMP"
+mine="$DUMP/vzdump-lxc-1051-2026_01_01-00_00_00.tar.zst"   # your own, older backup of the same CT
+echo mine > "$mine"; touch -d '2026-01-01 00:00' "$mine"
+RB() { run STORAGE_CFG="$T/storage.cfg" MOCK_DUMPDIR="$DUMP" MOCK_WORK="$WORK" FORCE=1 "$@"; }
+run "$S" up mistral >/dev/null 2>&1
+for _ in 1 2 3; do out="$(RB RESCUE_KEEP=2 "$S" up mistral 2>&1)"; done
+check_sh "three forced rebuilds archive three times and keep the newest two" '[ "$(ls "$DUMP"/vzdump-lxc-1051-2026_12_12-*.tar.zst | wc -l)" -eq 2 ] && [ ! -e "$DUMP/vzdump-lxc-1051-2026_12_12-10_00_01.tar.zst" ] && [ ! -e "$DUMP/vzdump-lxc-1051-2026_12_12-10_00_01.log" ]'
+check_sh "  ...saying which one went" 'grep -q "rescue: pruned old rescue archive vzdump-lxc-1051-2026_12_12-10_00_01.tar.zst" <<<"$out"'
+check "  ...and never touching your own, older backup of the CT" [ -f "$mine" ]
+check "  ...the list holds the two kept archives" [ "$(wc -l < "$LIST")" -eq 2 ]
+touch "$DUMP/vzdump-lxc-1051-2026_12_12-10_00_02.tar.zst.protected"
+echo "$T/precious" >> "$LIST"; echo keep > "$T/precious"
+out="$(RB RESCUE_KEEP=2 "$S" up mistral 2>&1)"
+check "an archive you protected in the GUI is kept" [ -f "$DUMP/vzdump-lxc-1051-2026_12_12-10_00_02.tar.zst" ]
+check "  ...and a list line that is no archive of this CT deletes nothing" [ -f "$T/precious" ]
+check_sh "  ...both leave the list" '! grep -qE "10_00_02|precious" "$LIST"'
+out="$(RB RESCUE_KEEP=0 "$S" up mistral 2>&1)"
+check_sh "RESCUE_KEEP=0 still keeps the archive just made" '[ -f "$DUMP/vzdump-lxc-1051-2026_12_12-10_00_05.tar.zst" ] && [ ! -e "$DUMP/vzdump-lxc-1051-2026_12_12-10_00_04.tar.zst" ]'
+
 echo "== GUI hook path + down + status/export"
 fresh
 run "$S" up mistral >/dev/null 2>&1

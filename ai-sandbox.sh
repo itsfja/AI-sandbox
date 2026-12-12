@@ -253,7 +253,7 @@ apply_defaults() {
   FORCE="${FORCE:-0}"                  # 1 = skip the work-loss guard prompt (still rescue-archives)
   RESCUE="${RESCUE:-1}"                # 1 = vzdump before an approved guarded teardown
   RESCUE_STORAGE="${RESCUE_STORAGE:-auto}"   # ordered storage IDs; "auto" = first with backup content
-  RESCUE_KEEP="${RESCUE_KEEP:-2}"      # rescue archives of this CT to keep
+  RESCUE_KEEP="${RESCUE_KEEP:-2}"      # rescue archives (made by this script) of this CT to keep; min 1
   AGENT_HARDEN="${AGENT_HARDEN:-on}"   # on = inject the profile's default-deny config
   AGENT_CONNECTORS="${AGENT_CONNECTORS:-off}"     # account/app connectors
   AGENT_MCP="${AGENT_MCP:-off}"                   # MCP servers
@@ -1011,7 +1011,7 @@ rescue_archive() {   # vzdump the CT to rescue storage before an approved teardo
     return 0
   }
   ct_exists || return 0
-  local storage out archive path dumpdir old
+  local storage out archive
   storage="$(rescue_storage)" || return 1
   echo "rescue: archiving CT $CTID to '$storage' before teardown ..."
   if ! out="$(vzdump "$CTID" --mode stop --storage "$storage" --compress zstd 2>&1)"; then
@@ -1021,16 +1021,47 @@ rescue_archive() {   # vzdump the CT to rescue storage before an approved teardo
   fi
   archive="$(printf '%s\n' "$out" | sed -n "s/.*creating vzdump archive '\([^']*\)'.*/\1/p" | head -n 1)"
   echo "rescue: archive created${archive:+: $archive}"
-  # retention: keep only the newest RESCUE_KEEP archives of this CT
-  path="$(storage_cfg_value "$storage" path)"
-  [ -n "$path" ] || return 0   # e.g. PBS storage manages its own retention
-  dumpdir="$path/dump"
-  ls -1t "$dumpdir"/vzdump-lxc-"$CTID"-*.tar.* 2>/dev/null |
-    tail -n +"$((RESCUE_KEEP + 1))" |
-    while read -r old; do
-      rm -f "$old" "${old%.tar.*}.log"
-      echo "rescue: pruned old archive $(basename "$old")"
-    done
+  # retention: only archives this rescue made count, never another backup
+  # of the CT (yours share the vzdump-lxc-<CTID>-* names). PBS storage
+  # (no archive file) manages its own retention.
+  [ -n "$archive" ] && [ -f "$archive" ] || return 0
+  rescue_prune "$archive"
+}
+
+# Rescue archives are listed, oldest first, in $INSTANCE_DIR/rescue-archives;
+# keep the newest RESCUE_KEEP (at least the one just made) and delete older
+# ones with their .log and .notes. A listed archive that is gone or that you
+# protected in the GUI (.protected) leaves the list and is never deleted;
+# a line that is not a vzdump archive of this CT is dropped unread.
+RESCUE_LIST_NAME="rescue-archives"
+rescue_prune() {   # $1 = the archive just made
+  local list="${INSTANCE_DIR}/${RESCUE_LIST_NAME}" keep="$RESCUE_KEEP" f drop
+  local -a live=() kept=()
+  [[ "$keep" =~ ^[0-9]+$ ]] && [ "$keep" -ge 1 ] || keep=1
+  rescue_listed "$1" || return 0
+  mkdir -p "$INSTANCE_DIR"
+  printf '%s\n' "$1" >> "$list"
+  while IFS= read -r f; do
+    rescue_listed "$f" && [ -f "$f" ] && [ ! -e "$f.protected" ] || continue
+    live+=("$f")
+  done < <(awk 'NF && !seen[$0]++' "$list")
+  drop=$(( ${#live[@]} - keep ))
+  for f in "${live[@]}"; do
+    if [ "$drop" -gt 0 ]; then
+      rm -f "$f" "${f%.tar.*}.log" "$f.notes"
+      echo "rescue: pruned old rescue archive $(basename "$f")"
+      drop=$((drop - 1))
+    else
+      kept+=("$f")
+    fi
+  done
+  printf '%s\n' "${kept[@]}" > "$list.tmp" && mv -f "$list.tmp" "$list"
+}
+rescue_listed() {   # $1 = path; a vzdump archive of this CT, in a dump directory
+  case "$1" in
+    */dump/vzdump-lxc-"$CTID"-*.tar.*) [[ "$1" != *..* ]] && [[ "$1" != *$'\n'* ]] ;;
+    *) return 1 ;;
+  esac
 }
 
 # A pass counts only for the operation that made it: the stamp holds that

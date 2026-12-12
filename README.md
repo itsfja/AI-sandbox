@@ -488,7 +488,7 @@ Settings (all optional):
 | `FORCE` | `0` | `1` = proceed through the work guard without prompting (still rescue-archives) |
 | `RESCUE` | `1` | take the pre-teardown rescue archive |
 | `RESCUE_STORAGE` | `auto` | ordered list of backup storages; `auto` = first with backup content |
-| `RESCUE_KEEP` | `2` | rescue archives of the CT to keep |
+| `RESCUE_KEEP` | `2` | rescue archives of the CT to keep (at least 1); only archives the work guard made count, so your own backups of the CT are never pruned |
 | `AGENT_HARDEN` | `on` | inject the agent's default-deny policy config |
 | `AGENT_CONNECTORS` | `off` | allow account/app connectors |
 | `AGENT_MCP` | `off` | allow MCP servers |
@@ -1193,7 +1193,11 @@ PVE hookscript.)
   it and re-run; `FORCE=1` proceeds without prompting (a rescue archive
   is still taken first). Archives go to the first usable entry of
   `RESCUE_STORAGE`; if the archive fails, nothing is destroyed. Recover
-  one with `pct restore <CTID> <archive>`.
+  one with `pct restore <CTID> <archive>`. The newest `RESCUE_KEEP` rescue
+  archives are kept; only archives the work guard made count, so your own
+  backups of the CT, and any rescue archive you protect in the GUI, are
+  never pruned. Rescue archives made by an older copy of the script are not
+  on its list: delete those yourself when you no longer need them.
 - `warning: Proxmox Datacenter firewall is disabled` — per-CT egress
   rules are written but not enforced; see the
   [prerequisite](#2-host-enforced-proxmox-lxc-firewall-outside-container-control).
