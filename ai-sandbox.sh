@@ -2,7 +2,8 @@
 # ============================================================================
 # ai-sandbox.sh — single-use, rebuild-on-demand LXC sandboxes for AI coding
 #                 agents on Proxmox VE (Mistral Vibe, Claude Code, Gemini CLI,
-#                 and any other agent as a drop-in profile)
+#                 Claude Code on DeepSeek, and any other agent as a drop-in
+#                 profile)
 #
 # Usage:  ai-sandbox.sh <command> [agent]        (or AGENT=<agent> in env)
 #
@@ -136,6 +137,11 @@ list_profiles() {
 # paths is refused, and with it the whole run (fail closed).
 DROPIN_GUARDED_VARS=(STATE_DIR PROFILES_DIR FW_DIR PVE_LXC_DIR SYSTEMD_UNIT_DIR SANDBOX_TAG HOOK_VOL_ID HOOK_SNIPPET_DIR PATH)
 PROFILE_PARTS=(meta install verify credentials policy credential_paths)
+# Agents that shipped as example drop-ins and are now built in. A leftover
+# copy in $PROFILES_DIR is skipped with a warning (never sourced) instead of
+# stopping every run, so updating the script does not break a host that
+# installed the example.
+PROMOTED_DROPINS=" deepseek "
 
 load_dropin_profiles() {
   local dir="$PROFILES_DIR" f name fns dump_before dump_after vars_before fn part bad=""
@@ -147,6 +153,10 @@ load_dropin_profiles() {
     [ -e "$f" ] || continue
     name="${f##*/}"
     name="${name%.sh}"
+    if [[ "$PROMOTED_DROPINS" == *" $name "* ]]; then
+      echo "warning: ignoring drop-in profile $f: '$name' is built in now; remove the file (rm $f)" >&2
+      continue
+    fi
     [ ! -L "$f" ] || die "refusing drop-in profile $f: a symlink"
     [ -f "$f" ] || die "refusing drop-in profile $f: not a regular file"
     require_root_safe "$f"
@@ -492,6 +502,93 @@ profile_gemini_policy() {
   ct_push_file "$tmp" /etc/gemini-cli/settings.json 444 || { rm -f "$tmp"; return 1; }
   rm -f "$tmp"
   echo "hardening: injected /etc/gemini-cli/settings.json"
+}
+
+# ---- deepseek: Claude Code on DeepSeek ----------------------------------------
+# The same Claude Code CLI, policy and VS Code extension as `claude`, in its
+# own CT, pointed at DeepSeek's Anthropic-compatible API
+# (https://api.deepseek.com/anthropic) with a DeepSeek Platform key; no
+# Anthropic account or key is involved. Shipped as the example drop-in
+# examples/profiles/deepseek.sh until it became built in.
+#
+# Models: DeepSeek accepts deepseek-v4-pro and deepseek-flash (and maps
+# claude-opus* to the first, other claude* names to the second). By default
+# the main model and Claude Code's Opus and Sonnet slots use deepseek-v4-pro,
+# the Haiku slot and subagents deepseek-flash. Override them in
+# $STATE_DIR/deepseek/config.env:
+#   DEEPSEEK_MODEL=deepseek-flash[1m]     # [1m] = Claude Code's 1M-context mode
+#   DEEPSEEK_SMALL_MODEL=deepseek-flash
+#   DEEPSEEK_CONTEXT_TOKENS / DEEPSEEK_MAX_OUTPUT_TOKENS (plain token counts)
+#
+# Limits are DeepSeek's, not the sandbox's: prompt caching is ignored (long
+# sessions cost more than the token count suggests), MCP fields are ignored
+# (MCP is off here anyway), image support depends on the model, and web
+# search runs through DeepSeek's own tool, billed as extra tokens. Settings
+# follow DeepSeek's docs ("Integrate with Claude Code").
+profile_deepseek_meta() {
+  PROFILE_CTID=1055
+  PROFILE_LABEL="Claude Code on DeepSeek"
+  PROFILE_VSCODE_EXT="anthropic.claude-code"
+}
+
+# Install, verify, policy and the credential path are the built-in claude
+# profile's: the native installer, `claude --version`, the managed-settings
+# default-deny, and /root/.claude/settings.json. A bake that includes both
+# installs Claude Code once.
+profile_deepseek_install()          { profile_claude_install; }
+profile_deepseek_verify()           { profile_claude_verify; }
+profile_deepseek_policy()           { profile_claude_policy; }
+profile_deepseek_credential_paths() { profile_claude_credential_paths; }
+
+# secrets.env holds DEEPSEEK_API_KEY=sk-... Parsed, never executed; written
+# with the endpoint and model names as the `env` block of the user settings,
+# as the claude profile does with an Anthropic key.
+profile_deepseek_credentials() {
+  local base="https://api.deepseek.com/anthropic" key model small tmp v
+  key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
+  [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
+  [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  model="${DEEPSEEK_MODEL:-deepseek-v4-pro}"
+  small="${DEEPSEEK_SMALL_MODEL:-deepseek-flash}"
+  # Claude Code has no metadata for a non-Anthropic model ID, so it warns that
+  # it "assumes a context window of 1m" and defaults max output to 32k. Both
+  # are wrong to leave implicit: DeepSeek documents 1M context and 384K output
+  # (api-docs.deepseek.com/quick_start/pricing), and Claude Code caps an
+  # unresolved ID at 128000 output tokens whatever it is told. Declaring both
+  # silences the warning and lifts output 4x.
+  ctx="${DEEPSEEK_CONTEXT_TOKENS:-1000000}"
+  out="${DEEPSEEK_MAX_OUTPUT_TOKENS:-128000}"
+  for v in "$model" "$small"; do
+    # names only, so a config value can never break out of the JSON string
+    [[ "$v" =~ ^[A-Za-z0-9_.:/-]+(\[1m\])?$ ]] || die "invalid DeepSeek model name '$v'"
+  done
+  for v in "$ctx" "$out"; do
+    [[ "$v" =~ ^[0-9]{1,9}$ ]] || die "DEEPSEEK_CONTEXT_TOKENS / DEEPSEEK_MAX_OUTPUT_TOKENS must be plain token counts"
+  done
+  tmp="$(mktemp)"
+  cat > "$tmp" <<EOF
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "$base",
+    "ANTHROPIC_AUTH_TOKEN": "$key",
+    "ANTHROPIC_MODEL": "$model",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "$model",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "$model",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "$small",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "$small",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "$ctx",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "$out"
+  }
+}
+EOF
+  ct_push_file "$tmp" /root/.claude/settings.json 600 || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+  echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.claude/settings.json env; $model / $small via $base)"
+}
+
+profile_deepseek_credentials_hint() {
+  echo "  create a key at platform.deepseek.com/api_keys, then run:"
+  echo "    printf 'DEEPSEEK_API_KEY=<key>\\n' > $SECRETS_FILE && chmod 600 $SECRETS_FILE"
 }
 
 # One KEY=value from a secrets file, parsed like the config files (never

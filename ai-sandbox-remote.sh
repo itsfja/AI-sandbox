@@ -57,7 +57,7 @@ AUTH_KEYS="${AUTHORIZED_KEYS:-${HOME:-/root}/.ssh/authorized_keys}"
 KEY_TAG="ai-sandbox-remote"
 MAX_PROFILE_BYTES=65536
 MAX_SECRET_BYTES=4096
-BUILTIN_AGENTS=" mistral claude gemini "
+BUILTIN_AGENTS=" mistral claude gemini deepseek "
 
 die()  { echo "ai-sandbox-remote: $*" >&2; exit 1; }
 log()  { logger -t "$KEY_TAG" -- "$*" 2>/dev/null || true; }
