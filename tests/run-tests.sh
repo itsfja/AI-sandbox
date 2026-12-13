@@ -1242,6 +1242,55 @@ out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
 check_sh "bake includes copilotdeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,copilotdeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@github/copilot" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.copilot/providers.json" ]'
 rm -f "$PD"/*.sh
 
+echo "== example drop-in: Qwen Code on DeepSeek (qwencodedeepseek)"
+fresh
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+dropin qwencodedeepseek < "$(cd "$HERE/../.." && pwd)/examples/profiles/qwencodedeepseek.sh"
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "the qwencodedeepseek drop-in loads (CT 1061) beside the built-ins" '[ $rc -eq 0 ] && grep -q "qwencodedeepseek *CT 1061 *Qwen Code on DeepSeek" <<<"$out" && grep -q "deepseek *CT 1055" <<<"$out"'
+out="$(run "$S" up qwencodedeepseek 2>&1)"; rc=$?
+check_sh "up qwencodedeepseek without a key: exits 0 with the DeepSeek Platform hint" '[ $rc -eq 0 ] && grep -q "platform.deepseek.com/api_keys" <<<"$out"'
+mkdir -p "$T/state/qwencodedeepseek"; printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/qwencodedeepseek/secrets.env"; chmod 600 "$T/state/qwencodedeepseek/secrets.env"
+: > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" up qwencodedeepseek 2>&1)"; rc=$?
+check "up qwencodedeepseek with a key exits 0" [ $rc -eq 0 ]
+[ $rc -eq 0 ] || echo "$out" | tail -8
+P="$T/ct/1061/root/provision-base.sh"
+check_sh "  ...own CT and hostname, Node 22+, npm install of @qwen-code/qwen-code, verify" 'grep -q "^hostname: ai-sandbox-qwencodedeepseek$" "$T/conf/1061.conf" && grep -q -- "-lt 22 ]" "$P" && grep -q "npm install -g --no-fund --no-audit @qwen-code/qwen-code" "$P" && [ "$(tail -n1 "$P")" = "qwen --version" ]'
+# shellcheck disable=SC2034  # used inside check_sh strings
+QE="$T/ct/1061/root/.qwen/.env"
+check_sh "  ...the key in /root/.qwen/.env (600), and nowhere in settings.json" '[ "$(stat -c %a "$QE")" = 600 ] && [ "$(cat "$QE")" = "DEEPSEEK_API_KEY=sk-test_not.real" ] && ! grep -q "sk-test_not" "$T/ct/1061/root/.qwen/settings.json"'
+# shellcheck disable=SC2034  # used inside check_sh strings
+QS="$T/ct/1061/root/.qwen/settings.json"
+check_sh "  ...settings.json: DeepSeek as OpenAI-compatible providers, deepseek-v4-pro by default" 'python3 -c "
+import json,sys; d=json.load(open(sys.argv[1])); ps=d[\"modelProviders\"][\"openai\"]
+assert [p[\"id\"] for p in ps]==[\"deepseek-v4-pro\",\"deepseek-flash\"]
+assert all(p[\"baseUrl\"]==\"https://api.deepseek.com/v1\" and p[\"envKey\"]==\"DEEPSEEK_API_KEY\" for p in ps)
+assert d[\"security\"]=={\"auth\":{\"selectedType\":\"openai\"}} and d[\"model\"]=={\"name\":\"deepseek-v4-pro\"}" "$QS"'
+check_sh "  ...the key never on a command line, and DeepSeek accepts it" '! grep -q "sk-test_not" "$T/calls.log" && grep -q "^key check: DeepSeek accepts DEEPSEEK_API_KEY$" <<<"$out"'
+# shellcheck disable=SC2034  # used inside check_sh strings
+QP="$T/ct/1061/etc/qwen-code/settings.json"
+check_sh "  ...system settings (444): no usage stats, approval mode default, no MCP, sign-in locked" '[ "$(stat -c %a "$QP")" = 444 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1]))
+assert d=={\"privacy\":{\"usageStatisticsEnabled\":False},\"tools\":{\"approvalMode\":\"default\"},\"mcp\":{\"allowed\":[]},\"security\":{\"auth\":{\"enforcedType\":\"openai\"}}}" "$QP"'
+out="$(run AGENT_AUTO_APPROVE=on AGENT_MCP=on AGENT_CONNECTORS=on FORCE=1 RESCUE=0 "$S" up qwencodedeepseek 2>&1)"; rc=$?
+check_sh "  ...everything on: yolo approval mode, usage stats still off" '[ $rc -eq 0 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1]))
+assert d=={\"privacy\":{\"usageStatisticsEnabled\":False},\"tools\":{\"approvalMode\":\"yolo\"}}" "$QP"'
+printf 'QWEN_MODEL=deepseek-chat\n' > "$T/state/qwencodedeepseek/config.env"; chmod 600 "$T/state/qwencodedeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up qwencodedeepseek 2>&1)"; rc=$?
+check_sh "QWEN_MODEL picks the default and joins the model list" '[ $rc -eq 0 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1]))
+assert [p[\"id\"] for p in d[\"modelProviders\"][\"openai\"]]==[\"deepseek-v4-pro\",\"deepseek-flash\",\"deepseek-chat\"] and d[\"model\"]=={\"name\":\"deepseek-chat\"}" "$QS"'
+printf 'QWEN_MODEL=$HOME\n' > "$T/state/qwencodedeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up qwencodedeepseek 2>&1)"; rc=$?
+check_sh "  ...and one Qwen would expand (\$VAR) is refused" '[ $rc -ne 0 ] && grep -q "invalid QWEN_MODEL" <<<"$out"'
+rm -f "$T/state/qwencodedeepseek/config.env"
+printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
+out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
+check_sh "bake includes qwencodedeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral,qwencodedeepseek,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@qwen-code/qwen-code" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.qwen/.env" ]'
+rm -f "$PD"/*.sh
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

@@ -64,6 +64,7 @@ $SecretNames = @{
   codexdeepseek = 'DEEPSEEK_API_KEY'
   crushdeepseek = 'DEEPSEEK_API_KEY'
   copilotdeepseek = 'DEEPSEEK_API_KEY'
+  qwencodedeepseek = 'DEEPSEEK_API_KEY'
 }
 
 function Die([string]$msg) { Write-Host "ai-sandbox: $msg" -ForegroundColor Red; exit 1 }
