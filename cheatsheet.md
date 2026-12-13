@@ -65,6 +65,8 @@ that sandbox keeps starting on Mistral. A model picked inside a sandbox, with
   with a **right-click** (Ctrl+V may not reach a hidden prompt), or copy the
   key first and run `.\ai-sandbox.ps1 secret <agent> -FromClipboard`.
 - Never paste a key at the normal `PS>` prompt: it lands in your history.
+- If `up` warns that DeepSeek **rejected** the key, it's the wrong key: run
+  the `secret` command the warning shows, then `up` again.
 
 ## Setting up a new or rebuilt desktop
 

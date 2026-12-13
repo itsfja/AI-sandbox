@@ -263,6 +263,7 @@ apply_defaults() {
   EGRESS_DENY="${EGRESS_DENY:-}"       # extra CIDRs lan-block drops: your site's PUBLIC IPv6 range(s)
   MODE="${MODE:-auto}"                 # auto | clone | rebuild - how sessions are built (see spawn_mode)
   TOPUP="${TOPUP:-off}"                # on = re-run the agent's CLI installer on a clone at spawn
+  DEEPSEEK_KEY_CHECK="${DEEPSEEK_KEY_CHECK:-on}"  # on = ask DeepSeek at spawn whether it accepts DEEPSEEK_API_KEY
   PROVISION_HOOKS=("$(dirname "$(readlink -f "$0")")/provision.sh" "${INSTANCE_DIR}/provision.sh")
   [[ "$CTID" =~ ^[0-9]+$ ]] && [ "$CTID" -ge 100 ] || die "invalid CTID '$CTID'"
 }
@@ -305,8 +306,11 @@ profile_mistral_verify() { echo "vibe --version"; }
 # DeepSeek's models in Vibe, DEEPSEEK_API_KEY=<key>: either or both (see
 # profile_mistral_config). The CLI reads /root/.vibe/.env on startup.
 profile_mistral_credentials() {
+  local ds
   ct_push_file "$SECRETS_FILE" /root/.vibe/.env 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.vibe/.env)"
+  ds="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
+  [ -z "$ds" ] || deepseek_key_check "$ds" "DeepSeek's models in Vibe"
   # the DeepSeek models are config.toml settings, which the policy step
   # writes; with AGENT_HARDEN=off it never runs, so they are written here
   [ "$AGENT_HARDEN" = on ] || profile_mistral_config
@@ -650,11 +654,54 @@ EOF
   ct_push_file "$tmp" /root/.claude/settings.json 600 || { rm -f "$tmp"; return 1; }
   rm -f "$tmp"
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.claude/settings.json env; $model / $small via $base)"
+  deepseek_key_check "$key"
 }
 
 profile_deepseek_credentials_hint() {
   echo "  create a key at platform.deepseek.com/api_keys, then run:"
   echo "    printf 'DEEPSEEK_API_KEY=<key>\\n' > $SECRETS_FILE && chmod 600 $SECRETS_FILE"
+}
+
+# ---- DeepSeek key check -------------------------------------------------------
+# A key DeepSeek refuses would otherwise show only inside the sandbox, as an
+# error in the agent's own window once the build is done. While the
+# credentials go in, one read-only call from this host (GET /user/balance,
+# which costs nothing) asks DeepSeek: 401 means the key is refused, and
+# is_available false means the account's balance can no longer pay for
+# requests. Either becomes a warning in the build output, said again after
+# "sandbox ready". It never fails the build: an offline host or a DeepSeek
+# outage only gets a note. The key reaches curl as a header on stdin, never on
+# its command line. DEEPSEEK_KEY_CHECK=off in config.env skips the check.
+KEY_WARNINGS=()
+key_warning() {   # $1 = message: said now, and again after "sandbox ready"
+  KEY_WARNINGS+=("$1")
+  printf 'warning: %s\n' "$1"
+}
+repeat_key_warnings() {
+  local w
+  for w in "${KEY_WARNINGS[@]}"; do printf 'warning: %s\n' "$w"; done
+}
+deepseek_key_check() {   # $1 = key, $2 = what fails without it (default: this agent)
+  local key="${1%$'\r'}" what="${2:-$PROFILE_LABEL}" out code
+  local broke='"is_available"[[:space:]]*:[[:space:]]*false'
+  [ "${DEEPSEEK_KEY_CHECK:-on}" != off ] || return 0
+  out="$(printf 'Authorization: Bearer %s\n' "$key" \
+    | curl -sS --connect-timeout 5 -m 10 -H @- -w '\n%{http_code}' https://api.deepseek.com/user/balance 2>/dev/null)" || true
+  code="${out##*$'\n'}"
+  case "$code" in
+    200)
+      if [[ "${out%$'\n'*}" =~ $broke ]]; then
+        key_warning "DeepSeek accepts DEEPSEEK_API_KEY, but says its balance cannot pay for requests, so $what will not work until it is topped up at platform.deepseek.com"
+      else
+        echo "key check: DeepSeek accepts DEEPSEEK_API_KEY"
+      fi ;;
+    401|403)
+      key_warning "DeepSeek rejected DEEPSEEK_API_KEY (HTTP $code), so $what will not work until it is replaced:
+  .\\ai-sandbox.ps1 secret $AGENT -Name DEEPSEEK_API_KEY on the desktop (or edit $SECRETS_FILE here), then up again" ;;
+    ''|000) echo "note: could not check DEEPSEEK_API_KEY: no answer from api.deepseek.com; the build goes on" ;;
+    *)      echo "note: could not check DEEPSEEK_API_KEY: api.deepseek.com answered HTTP $code; the build goes on" ;;
+  esac
+  return 0
 }
 
 # ---- vibedeepseek: Mistral Vibe on DeepSeek -----------------------------------
@@ -686,6 +733,7 @@ profile_vibedeepseek_credentials() {
     || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
   ct_push_file "$SECRETS_FILE" /root/.vibe/.env 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.vibe/.env)"
+  deepseek_key_check "$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   # the models are config.toml settings, which the policy step writes; with
   # AGENT_HARDEN=off it never runs, so they are written here
   [ "$AGENT_HARDEN" = on ] || profile_mistral_config deepseek
@@ -1597,6 +1645,7 @@ create_sandbox() {
 validate_spawn_config() {
   case "$MODE" in auto|clone|rebuild) ;; *) die "invalid MODE='$MODE' (expected 'auto', 'clone' or 'rebuild')" ;; esac
   validate_on_off TOPUP "$TOPUP"
+  validate_on_off DEEPSEEK_KEY_CHECK "$DEEPSEEK_KEY_CHECK"
 }
 
 golden_usable() {   # $1 = golden CTID; rc 0 when it is a template with $AGENT baked in
@@ -2351,6 +2400,7 @@ cmd_up() {
 
   echo "sandbox ready."
   print_ssh_line "$ip"
+  repeat_key_warnings
 }
 
 cmd_down() {
@@ -2585,6 +2635,7 @@ cmd_hook() {
       warn_datacenter_firewall
       echo "$AGENT sandbox ready via GUI."
       print_ssh_line "$ip"
+      repeat_key_warnings
       ;;
     pre-stop)
       # Last moment the sandbox is alive: GUI Stop/Restart cannot

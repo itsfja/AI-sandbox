@@ -138,6 +138,11 @@ EOF
   ct_push_file "$tmp" /root/.config/opencode/opencode.json 600 || { rm -f "$tmp"; return 1; }
   rm -f "$tmp"
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.config/opencode/opencode.json; default $model${url:+; local model via $url})"
+  # say now if DeepSeek refuses the key (an ai-sandbox.sh older than its key
+  # check has no deepseek_key_check, and then this is skipped)
+  if [ -n "$key" ] && declare -F deepseek_key_check >/dev/null; then
+    deepseek_key_check "$key" "DeepSeek's models in OpenCode"
+  fi
 }
 
 # Warn when the sandbox firewall will drop traffic to LOCAL_LLM_URL's host
