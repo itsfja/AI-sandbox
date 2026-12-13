@@ -69,7 +69,7 @@ fresh
 out="$(run "$S" agents)"; check "agents lists mistral with CT 1051" grep -q 'mistral *CT 1051 *Mistral Vibe CLI' <<<"$out"
 out="$(run "$S" up 2>&1)"; rc=$?
 check "up without agent fails" [ $rc -ne 0 ]
-check "  ...and names known agents" grep -q 'known agents: claude deepseek gemini mistral' <<<"$out"
+check "  ...and names known agents" grep -q 'known agents: claude deepseek gemini mistral vibedeepseek' <<<"$out"
 out="$(run "$S" up bogus 2>&1)"; check "unknown agent rejected" grep -q "unknown agent 'bogus'" <<<"$out"
 out="$(run "$S" up 'Mistral;rm' 2>&1)"; check "invalid agent name rejected" grep -q "unknown agent" <<<"$out"
 out="$(run AGENT=mistral "$S" status 2>&1)"; check "AGENT env works for status" grep -q '^mistral: no sandbox (CT 1051 absent)' <<<"$out"
@@ -518,7 +518,7 @@ check "  ...strips SSH host keys, machine-id, authorized_keys" grep -qF 'rm -f /
 check "  ...and makes clones generate their own host keys at boot" grep -qF 'ExecStartPre=/usr/bin/ssh-keygen -A' "$T/calls.log"
 check "  ...checks every credential path" grep -q 'lxc-attach -n 1048 --clear-env -- env -i .* test -e /root/.vibe/.env$' "$T/calls.log"
 check_sh "  ...never injects a credential or policy" '! grep -q "/root/.vibe/.env\|config.toml" <(find "$T/ct/1048" -type f)'
-check "  ...stamps the image" grep -q '^baked=.* ctid=1048 agents=claude,deepseek,gemini,mistral$' "$T/ct/1048/etc/ai-sandbox-golden"
+check "  ...stamps the image" grep -q '^baked=.* ctid=1048 agents=claude,deepseek,gemini,mistral,vibedeepseek$' "$T/ct/1048/etc/ai-sandbox-golden"
 check "  ...with every agent's CLI (BAKE_AGENTS=all)" grep -q 'curl -fsSL https://claude.ai/install.sh | bash' "$T/ct/1048/root/provision-base.sh"
 check "  ...records it as current on the host" [ "$(cat "$T/state/golden/current")" = 1048 ]
 check "  ...build-time firewall removed (the template never runs)" [ ! -e "$T/fw/1048.fw" ]
@@ -781,7 +781,7 @@ out="$(run AGENT_MCP=on AGENT_AUTO_APPROVE=on FORCE=1 RESCUE=0 "$S" up codex 2>&
 check_sh "  ...everything on: a valid TOML with no requirements" 'python3 -c "import tomllib,sys; assert tomllib.load(open(sys.argv[1],\"rb\"))=={}" "$R"'
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-check_sh "bake includes the drop-in agent (BAKE_AGENTS=all)" '[ $rc -eq 0 ] && grep -q "agents=claude,codex,deepseek,gemini,mistral$" "$T/state/golden/stamp" && grep -q "@openai/codex" "$T/ct/1048/root/provision-base.sh"'
+check_sh "bake includes the drop-in agent (BAKE_AGENTS=all)" '[ $rc -eq 0 ] && grep -q "agents=claude,codex,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@openai/codex" "$T/ct/1048/root/provision-base.sh"'
 # --- refusals: each one stops the whole run, hooks included (fail closed)
 refused() {   # $1 = expected message (grep -E); runs `agents`
   out="$(run "$S" agents 2>&1)"; rc=$?
@@ -870,14 +870,14 @@ check "export suggests the Claude Code VS Code extension" grep -q 'anthropic.cla
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
 G="$T/ct/1048/root/provision-base.sh"
-check_sh "bake with claude + deepseek installs Claude Code once" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral$" "$T/state/golden/stamp" && [ "$(grep -c "claude.ai/install.sh" "$G")" = 1 ] && grep -q "same installer as an agent above" "$G" && [ "$(grep -c "^claude --version$" "$G")" = 2 ]'
+check_sh "bake with claude + deepseek installs Claude Code once" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && [ "$(grep -c "claude.ai/install.sh" "$G")" = 1 ] && grep -q "same installer as an agent above" "$G" && [ "$(grep -c "^claude --version$" "$G")" = 2 ]'
 rm -f "$PD"/*.sh
 
 echo "== mistral: DeepSeek's models in Vibe (DEEPSEEK_API_KEY in its secrets.env)"
 fresh
 mkdir -p "$T/state/mistral"; SM="$T/state/mistral/secrets.env"
-vibe_cfg() {   # the CT's Vibe config.toml parsed as TOML (python 3.11+): one line per setting
-  python3 - "$T/ct/1051/root/.vibe/config.toml" <<'EOF'
+vibe_cfg() {   # a CT's Vibe config.toml parsed as TOML (python 3.11+): one line per setting; $1 = CTID, default 1051
+  python3 - "$T/ct/${1:-1051}/root/.vibe/config.toml" <<'EOF'
 import sys, tomllib
 d = tomllib.load(open(sys.argv[1], "rb"))
 for k, v in d.items():
@@ -920,6 +920,45 @@ check_sh "AGENT_HARDEN=off: the DeepSeek models are still written, without the d
 printf 'MISTRAL_API_KEY=test-not-real\n' > "$SM"
 out="$(run AGENT_HARDEN=off FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
 check_sh "  ...and with nothing to set, no config.toml at all, as before" '[ $rc -eq 0 ] && [ ! -e "$T/ct/1051/root/.vibe/config.toml" ]'
+
+echo "== built-in: Mistral Vibe on DeepSeek (vibedeepseek)"
+fresh
+out="$(run "$S" agents 2>&1)"
+check "vibedeepseek is built in (CT 1057)" grep -q 'vibedeepseek *CT 1057 *Mistral Vibe on DeepSeek' <<<"$out"
+out="$(run "$S" up vibedeepseek 2>&1)"; rc=$?
+check "up vibedeepseek without secrets exits 0" [ $rc -eq 0 ]
+[ $rc -eq 0 ] || echo "$out" | tail -8
+check_sh "  ...with the DeepSeek Platform hint" 'grep -q "platform.deepseek.com/api_keys" <<<"$out" && grep -q "DEEPSEEK_API_KEY=" <<<"$out"'
+P="$T/ct/1057/root/provision-base.sh"
+check_sh "  ...own CT and hostname, Vibe's installer, verify" 'grep -q "^hostname: ai-sandbox-vibedeepseek$" "$T/conf/1057.conf" && grep -q "mistral.ai/vibe/install.sh" "$P" && [ "$(tail -n1 "$P")" = "vibe --version" ]'
+mkdir -p "$T/state/vibedeepseek"; SV="$T/state/vibedeepseek/secrets.env"
+printf 'DEEPSEEK_API_KEY="sk-test_not.real"\n' > "$SV"; chmod 600 "$SV"
+: > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" up vibedeepseek 2>&1)"; rc=$?; cfg="$(vibe_cfg 1057)"
+check "a DeepSeek key: up exits 0" [ $rc -eq 0 ]
+[ $rc -eq 0 ] || echo "$out" | tail -15
+check_sh "  ...Vibe starts on deepseek-v4-pro, with DeepSeek's provider and both models" 'grep -qx "active_model=deepseek-v4-pro" <<<"$cfg" && grep -qx "provider api_base=https://api.deepseek.com/v1 api_key_env_var=DEEPSEEK_API_KEY api_style=openai backend=generic name=deepseek" <<<"$cfg" && [ "$(grep -c "^model .*provider=deepseek$" <<<"$cfg")" = 2 ]'
+check_sh "  ...the same default-deny settings as mistral" 'grep -qx "enable_connectors=False" <<<"$cfg" && grep -qx "enable_mcp=False" <<<"$cfg" && grep -qx "enable_auto_approve=False" <<<"$cfg"'
+check_sh "  ...the key reaches /root/.vibe/.env, never config.toml or a command line" 'grep -q "^DEEPSEEK_API_KEY=" "$T/ct/1057/root/.vibe/.env" && ! grep -q "sk-test_not" "$T/ct/1057/root/.vibe/config.toml" "$T/calls.log"'
+printf 'DEEPSEEK_API_KEY=sk-test_not.real\nMISTRAL_API_KEY=test-not-real\n' > "$SV"
+out="$(run FORCE=1 RESCUE=0 "$S" up vibedeepseek 2>&1)"; rc=$?; cfg="$(vibe_cfg 1057)"
+check_sh "a Mistral key as well: it still starts on deepseek-v4-pro" '[ $rc -eq 0 ] && grep -qx "active_model=deepseek-v4-pro" <<<"$cfg"'
+printf 'VIBE_MODEL=deepseek-flash\n' > "$T/state/vibedeepseek/config.env"; chmod 600 "$T/state/vibedeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up vibedeepseek 2>&1)"; rc=$?; cfg="$(vibe_cfg 1057)"
+check_sh "VIBE_MODEL in its config.env picks the start model" '[ $rc -eq 0 ] && grep -qx "active_model=deepseek-flash" <<<"$cfg"'
+rm -f "$T/state/vibedeepseek/config.env"
+printf 'MISTRAL_API_KEY=test-not-real\n' > "$SV"
+out="$(run FORCE=1 RESCUE=0 "$S" up vibedeepseek 2>&1)"; rc=$?
+check_sh "a secrets file without DEEPSEEK_API_KEY fails clearly" '[ $rc -ne 0 ] && grep -q "no DEEPSEEK_API_KEY line" <<<"$out"'
+printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$SV"
+out="$(run AGENT_HARDEN=off FORCE=1 RESCUE=0 "$S" up vibedeepseek 2>&1)"; rc=$?; cfg="$(vibe_cfg 1057)"
+check_sh "AGENT_HARDEN=off: still starts on DeepSeek, without the default-deny settings" '[ $rc -eq 0 ] && grep -qx "active_model=deepseek-v4-pro" <<<"$cfg" && [ "$(grep -c "^model " <<<"$cfg")" = 2 ] && ! grep -q "^enable_" <<<"$cfg"'
+out="$(run "$S" export vibedeepseek 2>&1)"
+check "export suggests the Vibe VS Code extension" grep -q 'mistralai.mistral-vibe-code' <<<"$out"
+printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
+out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
+G="$T/ct/1048/root/provision-base.sh"
+check_sh "bake with mistral + vibedeepseek installs Vibe once" '[ $rc -eq 0 ] && [ "$(grep -c "mistral.ai/vibe/install.sh" "$G")" = 1 ] && [ "$(grep -c "^vibe --version$" "$G")" = 2 ]'
 
 echo "== example drop-in: OpenCode on DeepSeek"
 fresh
@@ -1001,7 +1040,7 @@ out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
 check_sh "no key and no LOCAL_LLM_URL fails clearly" '[ $rc -ne 0 ] && grep -q "no DEEPSEEK_API_KEY line" <<<"$out"'
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-check_sh "bake includes opencode and never bakes its credential" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral,opencode$" "$T/state/golden/stamp" && grep -q "@opencode/cli" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/opencode/opencode.json" ]'
+check_sh "bake includes opencode and never bakes its credential" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral,opencode,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@opencode/cli" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/opencode/opencode.json" ]'
 rm -f "$PD"/*.sh
 
 echo

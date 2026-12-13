@@ -14,8 +14,8 @@ cd $HOME\AI-sandbox
 - **Push your work before `down`.** Every sandbox starts clean and `down`
   wipes the disk. It stops and asks if it finds uncommitted or unpushed work.
 - In VS Code, use the agent the sandbox is for (deepseek and claude:
-  **Claude Code**, the ✱ icon). Close any other agent's panel that asks you
-  to sign in.
+  **Claude Code**, the ✱ icon; mistral and vibedeepseek: **Mistral Vibe**).
+  Close any other agent's panel that asks you to sign in.
 - **After a rebuild from the Proxmox GUI**, run
   `.\ai-sandbox.ps1 connect <agent>` before reopening VS Code from its recent
   list. Every rebuild has a new SSH host key, which `connect` pins; until
@@ -42,17 +42,22 @@ cd $HOME\AI-sandbox
 | `codex` | OpenAI Codex CLI (drop-in) | 1054 | `OPENAI_API_KEY` |
 | `deepseek` | Claude Code on DeepSeek | 1055 | `DEEPSEEK_API_KEY` |
 | `opencode` | OpenCode on DeepSeek (drop-in) | 1056 | `DEEPSEEK_API_KEY` |
+| `vibedeepseek` | Mistral Vibe on DeepSeek | 1057 | `DEEPSEEK_API_KEY` |
 
 Keys live on the Proxmox host in `/root/.ai-sandbox/<agent>/secrets.env`, so
 a rebuilt desktop does not need them again.
 
-**DeepSeek inside Vibe:** give the Mistral sandbox a DeepSeek key as well, then
-rebuild it. In Vibe, `/model` then lists `deepseek-v4-pro` and `deepseek-flash`.
+**Vibe on DeepSeek:** use the `vibedeepseek` sandbox. Vibe starts there on
+`deepseek-v4-pro`, and `/model` also lists `deepseek-flash`.
 
 ```powershell
-.\ai-sandbox.ps1 secret mistral -Name DEEPSEEK_API_KEY   # paste the DeepSeek key
-.\ai-sandbox.ps1 up mistral -Code                        # rebuild with it
+.\ai-sandbox.ps1 secret vibedeepseek        # paste the DeepSeek key
+.\ai-sandbox.ps1 up vibedeepseek -Code
 ```
+
+A DeepSeek key in the `mistral` sandbox also adds DeepSeek's models there, but
+that sandbox keeps starting on Mistral. A model picked inside a sandbox, with
+`/model` or by asking the agent, only lasts until the next rebuild.
 
 ## Pasting a key
 
