@@ -235,7 +235,7 @@ check "status reports a fresh stub" grep -q 'stopped: fresh stub, ready for GUI 
 # GUI Start: PVE holds the CT config lock for the whole task and runs
 # pre-start env-less; then boots; then runs post-start (lock released).
 gui_hook() {   # $1 = vmid, $2 = phase; env-less like PVE
-  env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" bash -c "STATE_DIR=$T/state FW_DIR=$T/fw PVE_LXC_DIR=$T/conf HOOK_SNIPPET_DIR=$T/snip AUTO_UPDATE=off TEMPLATE=local:vztmpl/d.tar.zst $S hook $1 $2" 2>&1
+  env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" MOCK_DEEPSEEK="${MOCK_DEEPSEEK:-}" bash -c "STATE_DIR=$T/state FW_DIR=$T/fw PVE_LXC_DIR=$T/conf HOOK_SNIPPET_DIR=$T/snip AUTO_UPDATE=off TEMPLATE=local:vztmpl/d.tar.zst $S hook $1 $2" 2>&1
 }
 mkdir -p "$T/locked"; touch "$T/locked/1051"; : > "$T/calls.log"
 out="$(gui_hook 1051 pre-start)"; rc=$?
@@ -852,6 +852,7 @@ assert e[\"ANTHROPIC_MODEL\"]==e[\"ANTHROPIC_DEFAULT_OPUS_MODEL\"]==e[\"ANTHROPI
 assert e[\"ANTHROPIC_DEFAULT_HAIKU_MODEL\"]==e[\"CLAUDE_CODE_SUBAGENT_MODEL\"]==\"deepseek-flash\"
 assert \"ANTHROPIC_API_KEY\" not in e" "$U"'
 check "  ...and the key never appears on a command line" bash -c '! grep -q "sk-test_not" "$1"' _ "$T/calls.log"
+check_sh "  ...the host asks DeepSeek about the key, on curl's stdin: accepted" 'grep -q "^key check: DeepSeek accepts DEEPSEEK_API_KEY$" <<<"$out" && grep -q "^curl .*-H @- .*https://api.deepseek.com/user/balance" "$T/calls.log" && grep -qx "Authorization: Bearer sk-test_not.real" "$T/deepseek-headers"'
 printf 'DEEPSEEK_MODEL=deepseek-flash[1m]\nDEEPSEEK_SMALL_MODEL=deepseek-flash\n' > "$T/state/deepseek/config.env"; chmod 600 "$T/state/deepseek/config.env"
 out="$(run FORCE=1 RESCUE=0 "$S" up deepseek 2>&1)"; rc=$?
 check_sh "DEEPSEEK_MODEL in config.env overrides the main model ([1m] allowed)" '[ $rc -eq 0 ] && python3 -c "import json,sys; e=json.load(open(sys.argv[1]))[\"env\"]; assert e[\"ANTHROPIC_MODEL\"]==\"deepseek-flash[1m]\"" "$U"'
@@ -960,6 +961,48 @@ out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
 G="$T/ct/1048/root/provision-base.sh"
 check_sh "bake with mistral + vibedeepseek installs Vibe once" '[ $rc -eq 0 ] && [ "$(grep -c "mistral.ai/vibe/install.sh" "$G")" = 1 ] && [ "$(grep -c "^vibe --version$" "$G")" = 2 ]'
 
+echo "== DeepSeek key check: a refused key is a warning in the build output"
+fresh
+mkdir -p "$T/state/deepseek"; SD="$T/state/deepseek/secrets.env"
+printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$SD"; chmod 600 "$SD"
+out="$(run MOCK_DEEPSEEK=401 FORCE=1 RESCUE=0 "$S" up deepseek 2>&1)"; rc=$?
+check "a refused key: up still exits 0" [ $rc -eq 0 ]
+[ $rc -eq 0 ] || echo "$out" | tail -8
+check_sh "  ...a warning names the agent and the fix" 'grep -q "^warning: DeepSeek rejected DEEPSEEK_API_KEY (HTTP 401), so Claude Code on DeepSeek will not work until it is replaced:$" <<<"$out" && grep -qF ".\ai-sandbox.ps1 secret deepseek -Name DEEPSEEK_API_KEY on the desktop (or edit $SD here), then up again" <<<"$out"'
+check_sh "  ...said again as the last thing, after sandbox ready" '[ "$(grep -c "^warning: DeepSeek rejected" <<<"$out")" = 2 ] && [ "$(grep -n "^warning: DeepSeek rejected" <<<"$out" | tail -n1 | cut -d: -f1)" -gt "$(grep -n "^sandbox ready\.$" <<<"$out" | cut -d: -f1)" ]'
+check_sh "  ...and the sandbox is still built with that key" 'python3 -c "import json,sys; assert json.load(open(sys.argv[1]))[\"env\"][\"ANTHROPIC_AUTH_TOKEN\"]==\"sk-test_not.real\"" "$T/ct/1055/root/.claude/settings.json"'
+out="$(run MOCK_DEEPSEEK=200-broke FORCE=1 RESCUE=0 "$S" up deepseek 2>&1)"; rc=$?
+check_sh "an account that cannot pay: a warning to top it up" '[ $rc -eq 0 ] && grep -q "^warning: DeepSeek accepts DEEPSEEK_API_KEY, but says its balance cannot pay for requests" <<<"$out"'
+out="$(run MOCK_DEEPSEEK=000 FORCE=1 RESCUE=0 "$S" up deepseek 2>&1)"; rc=$?
+check_sh "no answer from DeepSeek: a note, no warning, and the build goes on" '[ $rc -eq 0 ] && grep -q "^note: could not check DEEPSEEK_API_KEY: no answer from api.deepseek.com" <<<"$out" && ! grep -q "^warning: DeepSeek" <<<"$out" && grep -q "^sandbox ready\.$" <<<"$out"'
+out="$(run MOCK_DEEPSEEK=503 FORCE=1 RESCUE=0 "$S" up deepseek 2>&1)"; rc=$?
+check_sh "  ...and an error status is named" '[ $rc -eq 0 ] && grep -q "api.deepseek.com answered HTTP 503; the build goes on" <<<"$out"'
+printf 'DEEPSEEK_KEY_CHECK=off\n' > "$T/state/deepseek/config.env"; chmod 600 "$T/state/deepseek/config.env"
+: > "$T/calls.log"
+out="$(run MOCK_DEEPSEEK=401 FORCE=1 RESCUE=0 "$S" up deepseek 2>&1)"; rc=$?
+check_sh "DEEPSEEK_KEY_CHECK=off in config.env: DeepSeek is not asked, nothing is said" '[ $rc -eq 0 ] && calls_lack "^curl " && ! grep -qE "^(warning: DeepSeek|key check:|note: could not check)" <<<"$out"'
+printf 'DEEPSEEK_KEY_CHECK=of\n' > "$T/state/deepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up deepseek 2>&1)"; rc=$?
+check_sh "  ...and a typo in it is refused, as for any on/off setting" '[ $rc -ne 0 ] && grep -q "invalid DEEPSEEK_KEY_CHECK=.of. (expected .on. or .off.)" <<<"$out"'
+rm -f "$T/state/deepseek/config.env"
+mkdir -p "$T/state/vibedeepseek"; printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/vibedeepseek/secrets.env"; chmod 600 "$T/state/vibedeepseek/secrets.env"
+out="$(run MOCK_DEEPSEEK=401 FORCE=1 RESCUE=0 "$S" up vibedeepseek 2>&1)"; rc=$?
+check_sh "vibedeepseek: the same warning, for Vibe on DeepSeek" '[ $rc -eq 0 ] && grep -q "so Mistral Vibe on DeepSeek will not work until it is replaced:$" <<<"$out" && grep -qF "secret vibedeepseek -Name DEEPSEEK_API_KEY" <<<"$out"'
+run FORCE=1 RESCUE=0 "$S" down vibedeepseek >/dev/null 2>&1
+mkdir -p "$T/locked"; touch "$T/locked/1057"
+MOCK_DEEPSEEK=401 gui_hook 1057 pre-start >/dev/null
+touch "$T/run/1057"
+out="$(MOCK_DEEPSEEK=401 gui_hook 1057 post-start)"; rc=$?
+rm -f "$T/locked/1057"
+check_sh "  ...and a GUI Start says it again after ready via GUI" '[ $rc -eq 0 ] && grep -q "vibedeepseek sandbox ready via GUI" <<<"$out" && [ "$(grep -n "^warning: DeepSeek rejected" <<<"$out" | tail -n1 | cut -d: -f1)" -gt "$(grep -n "sandbox ready via GUI" <<<"$out" | cut -d: -f1)" ]'
+mkdir -p "$T/state/mistral"; printf 'MISTRAL_API_KEY=test-not-real\nDEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/mistral/secrets.env"; chmod 600 "$T/state/mistral/secrets.env"
+out="$(run MOCK_DEEPSEEK=401 FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "mistral with a DeepSeek key: the warning is about DeepSeek's models only" '[ $rc -eq 0 ] && grep -q "so DeepSeek.s models in Vibe will not work until it is replaced:$" <<<"$out" && grep -qF "secret mistral -Name DEEPSEEK_API_KEY" <<<"$out"'
+printf 'MISTRAL_API_KEY=test-not-real\n' > "$T/state/mistral/secrets.env"
+: > "$T/calls.log"
+out="$(run MOCK_DEEPSEEK=401 FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "  ...and without one, DeepSeek is never asked" '[ $rc -eq 0 ] && calls_lack "^curl " && ! grep -qE "^(warning: DeepSeek|key check:)" <<<"$out"'
+
 echo "== example drop-in: OpenCode on DeepSeek"
 fresh
 PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
@@ -992,6 +1035,9 @@ import json,sys; d=json.load(open(sys.argv[1])); p=d[\"providers\"][\"deepseek\"
 assert p[\"package\"]==\"@opencode/ai/providers/openai-compatible\" and p[\"settings\"]=={\"baseURL\":\"https://api.deepseek.com/v1\",\"apiKey\":\"sk-test_not.real\"}
 assert set(p[\"models\"])=={\"deepseek-v4-pro\",\"deepseek-flash\"} and d[\"model\"]==\"deepseek/deepseek-v4-pro\"" "$U"'
 check "  ...and the key never appears on a command line" bash -c '! grep -q "sk-test_not" "$1"' _ "$T/calls.log"
+check "  ...and DeepSeek accepts it (the shared key check)" grep -q '^key check: DeepSeek accepts DEEPSEEK_API_KEY$' <<<"$out"
+out="$(run MOCK_DEEPSEEK=401 FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
+check_sh "  ...a refused key is a warning about DeepSeek's models in OpenCode" '[ $rc -eq 0 ] && grep -q "so DeepSeek.s models in OpenCode will not work until it is replaced:$" <<<"$out" && grep -qF "secret opencode -Name DEEPSEEK_API_KEY" <<<"$out"'
 printf 'OPENCODE_MODEL=deepseek/deepseek-flash\n' > "$T/state/opencode/config.env"; chmod 600 "$T/state/opencode/config.env"
 out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
 check_sh "OPENCODE_MODEL in config.env sets the default model" '[ $rc -eq 0 ] && python3 -c "import json,sys; assert json.load(open(sys.argv[1]))[\"model\"]==\"deepseek/deepseek-flash\"" "$U"'
@@ -1025,10 +1071,12 @@ out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
 check_sh "  ...a URL without a port means port 80" 'grep -q "add EGRESS_ALLOW=192.168.3.50:80 to" <<<"$out"'
 : > "$T/state/opencode/secrets.env"
 printf 'LOCAL_LLM_URL=http://192.168.3.50:8080/v1\nLOCAL_LLM_MODEL=qwen3-coder\nEGRESS_ALLOW=192.168.3.50\n' > "$T/state/opencode/config.env"
+: > "$T/calls.log"
 out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
 check_sh "local only: an empty secrets.env and LOCAL_LLM_URL make the local model the default" '[ $rc -eq 0 ] && python3 -c "
 import json,sys; d=json.load(open(sys.argv[1]))
 assert set(d[\"providers\"])=={\"local\"} and d[\"model\"]==\"local/qwen3-coder\"" "$U"'
+check "  ...and with no DeepSeek key, DeepSeek is never asked" calls_lack '^curl '
 printf 'LOCAL_LLM_URL=http://localhost:8080/v1\n' > "$T/state/opencode/config.env"
 out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
 check_sh "localhost is refused: inside the CT it is the sandbox itself" '[ $rc -ne 0 ] && grep -q "points at the sandbox itself" <<<"$out"'

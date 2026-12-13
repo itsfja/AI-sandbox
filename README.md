@@ -452,6 +452,14 @@ DeepSeek ignores prompt caching, so long sessions cost more than the token
 count suggests; MCP fields are ignored, image support depends on the model,
 and web search is billed as extra tokens.
 
+Every build also asks DeepSeek, in one free, read-only call from the host,
+whether it accepts the key. A refused key, or an account whose balance can
+no longer pay for requests, is a warning in the build output, said again
+after `sandbox ready`; the build still finishes, so you can fix the key and
+run `up` again. The same check runs for `vibedeepseek`, for `mistral` with
+a DeepSeek key, and in the `opencode` example. `DEEPSEEK_KEY_CHECK=off` in
+the agent's `config.env` skips it.
+
 ### Mistral Vibe on DeepSeek (`vibedeepseek`)
 
 The built-in `vibedeepseek` agent (CT 1057) runs the same Vibe CLI, policy
@@ -546,6 +554,7 @@ Settings (all optional):
 | `MODE` | `auto` | how sessions are built: `auto` (linked clone of the golden when it has this agent, else full rebuild), `clone` (clone or refuse), `rebuild` (always the full build) |
 | `BAKE_SCHEDULE` | `Sun *-*-* 03:00:00` | when `timer on` bakes: a systemd `OnCalendar` expression (global config only) |
 | `TOPUP` | `off` | `on` = re-run the agent's CLI installer on a clone at spawn, for the latest release |
+| `DEEPSEEK_KEY_CHECK` | `on` | `off` = don't ask DeepSeek during the build whether it accepts `DEEPSEEK_API_KEY` (see [Claude Code on DeepSeek](#claude-code-on-deepseek-deepseek)) |
 
 ## Golden template (bake)
 
@@ -1170,6 +1179,11 @@ PVE hookscript.)
   DHCP server. Fix DHCP on that network or set `BRIDGE`; `purge` the
   half-built CT and run `up` again.
 - `must run as root` or `permission denied` — `sudo -i` first.
+- `warning: DeepSeek rejected DEEPSEEK_API_KEY` — DeepSeek refuses the key
+  in that agent's `secrets.env`. Replace it with the command the warning
+  shows (`.\ai-sandbox.ps1 secret <agent> -Name DEEPSEEK_API_KEY` from the
+  desktop) and run `up` again. `...balance cannot pay for requests` means
+  the key is fine but the account needs topping up at platform.deepseek.com.
 - `another ai-sandbox operation is running on the <agent> sandbox` — a
   build or teardown of that agent is in progress; operations are serial
   per agent by design. Other agents are unaffected.
@@ -1350,9 +1364,13 @@ Work is tracked as PTFs (fixes delivered as PRs):
 9. **DeepSeek in the Mistral sandbox** *(done)*: a DeepSeek key in
    the `mistral` agent's `secrets.env` adds DeepSeek's models to Vibe,
    beside Mistral's; `VIBE_MODEL` picks the model Vibe starts on.
-10. **Vibe on DeepSeek** *(this release)*: the built-in `vibedeepseek`
+10. **Vibe on DeepSeek** *(done)*: the built-in `vibedeepseek`
     agent (CT 1057) runs Mistral Vibe on DeepSeek in a sandbox of its own,
     beside `mistral` on Mistral's models.
+11. **DeepSeek key check** *(this release)*: every build asks DeepSeek
+    whether it accepts the key, so a refused key, or an account that can no
+    longer pay, is a plain warning in the build output instead of an error
+    inside the sandbox later.
 
 Decisions so far: parallel instances (one CT per agent from a shared
 golden template); both API keys and subscription tokens supported where

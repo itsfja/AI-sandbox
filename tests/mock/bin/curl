@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Mock curl: DeepSeek's API answers from $MOCK_DEEPSEEK, so no test ever sends
+# a key to the real one; any other URL goes to the real curl.
+#   200 (default)    key accepted, balance available
+#   200-broke        key accepted, is_available false
+#   401, 403, 503 .. that status, with an error body
+#   000              no answer (curl's own code for a failed connection)
+# A mocked call is logged as "curl <args>" in calls.log (the key must never be
+# among them); the headers it read from stdin go to $MOCK_T/deepseek-headers.
+for a in "$@"; do
+  case "$a" in
+    https://api.deepseek.com/*)
+      T="${MOCK_T:?}"
+      echo "curl $*" >> "$T/calls.log"
+      cat >> "$T/deepseek-headers"
+      case "${MOCK_DEEPSEEK:-200}" in
+        200)       printf '%s\n%s' '{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"5.00"}]}' 200 ;;
+        200-broke) printf '%s\n%s' '{"is_available":false,"balance_infos":[{"currency":"USD","total_balance":"0.00"}]}' 200 ;;
+        000)       printf '\n000'; exit 28 ;;
+        *)         printf '%s\n%s' '{"error":{"message":"mock error","type":"authentication_error"}}' "$MOCK_DEEPSEEK" ;;
+      esac
+      exit 0 ;;
+  esac
+done
+# not DeepSeek: hand over to the first real curl on PATH
+self="$(readlink -f "$0")"
+IFS=: read -ra dirs <<<"$PATH"
+for d in "${dirs[@]}"; do
+  [ -x "$d/curl" ] && [ "$(readlink -f "$d/curl")" != "$self" ] && exec "$d/curl" "$@"
+done
+echo "mock curl: no real curl on PATH" >&2
+exit 127
