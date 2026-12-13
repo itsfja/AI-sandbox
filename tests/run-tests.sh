@@ -1187,6 +1187,61 @@ out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
 check_sh "bake includes crushdeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,crushdeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@charmland/crush" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/crush/crush.json" ]'
 rm -f "$PD"/*.sh
 
+echo "== example drop-in: GitHub Copilot CLI on DeepSeek (copilotdeepseek)"
+fresh
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+dropin copilotdeepseek < "$(cd "$HERE/../.." && pwd)/examples/profiles/copilotdeepseek.sh"
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "the copilotdeepseek drop-in loads (CT 1060) beside the built-ins" '[ $rc -eq 0 ] && grep -q "copilotdeepseek *CT 1060 *GitHub Copilot CLI on DeepSeek" <<<"$out" && grep -q "deepseek *CT 1055" <<<"$out"'
+out="$(run "$S" up copilotdeepseek 2>&1)"; rc=$?
+check_sh "up copilotdeepseek without a key: exits 0 with the DeepSeek Platform hint" '[ $rc -eq 0 ] && grep -q "platform.deepseek.com/api_keys" <<<"$out"'
+mkdir -p "$T/state/copilotdeepseek"; printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/copilotdeepseek/secrets.env"; chmod 600 "$T/state/copilotdeepseek/secrets.env"
+: > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" up copilotdeepseek 2>&1)"; rc=$?
+check "up copilotdeepseek with a key exits 0" [ $rc -eq 0 ]
+[ $rc -eq 0 ] || echo "$out" | tail -8
+P="$T/ct/1060/root/provision-base.sh"
+check_sh "  ...own CT and hostname, npm install of @github/copilot, verify" 'grep -q "^hostname: ai-sandbox-copilotdeepseek$" "$T/conf/1060.conf" && grep -q "npm install -g --no-fund --no-audit @github/copilot" "$P" && [ "$(tail -n1 "$P")" = "copilot --version" ]'
+# shellcheck disable=SC2034  # used inside check_sh strings
+PJ="$T/ct/1060/root/.copilot/providers.json"
+check_sh "  ...providers.json (600): DeepSeek as an OpenAI-compatible provider, two models, 1M context" '[ "$(stat -c %a "$PJ")" = 600 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1]))
+assert d[\"providers\"]==[{\"name\":\"deepseek\",\"type\":\"openai\",\"baseUrl\":\"https://api.deepseek.com/v1\",\"apiKey\":\"sk-test_not.real\"}]
+assert [m[\"id\"] for m in d[\"models\"]]==[\"deepseek-v4-pro\",\"deepseek-flash\"]
+for m in d[\"models\"]:
+    assert m[\"provider\"]==\"deepseek\" and (m[\"maxContextWindowTokens\"],m[\"maxPromptTokens\"],m[\"maxOutputTokens\"])==(1000000,872000,128000)
+    assert m[\"capabilities\"]=={\"supports\":{\"toolCalls\":True,\"streaming\":True}}" "$PJ"'
+check_sh "  ...settings.json makes deepseek/deepseek-v4-pro the default" 'python3 -c "
+import json,sys; assert json.load(open(sys.argv[1]))=={\"model\":\"deepseek/deepseek-v4-pro\"}" "$T/ct/1060/root/.copilot/settings.json"'
+check_sh "  ...the key never on a command line, and DeepSeek accepts it" '! grep -q "sk-test_not" "$T/calls.log" && grep -q "^key check: DeepSeek accepts DEEPSEEK_API_KEY$" <<<"$out"'
+# shellcheck disable=SC2034  # used inside check_sh strings
+MS="$T/ct/1060/etc/github-copilot/managed-settings.json"
+check_sh "  ...managed settings (444): no bypass modes, no MCP servers, no remote control" '[ "$(stat -c %a "$MS")" = 444 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1]))
+assert d=={\"permissions\":{\"disableBypassPermissionsMode\":True},\"allowedMcpServers\":[],\"remoteControl\":{\"mode\":\"disabled\"}}" "$MS"'
+check "  ...and offline mode for every SSH session, added to /etc/environment once" grep -q 'grep -qx COPILOT_OFFLINE=true /etc/environment 2>/dev/null || echo COPILOT_OFFLINE=true >> /etc/environment' "$T/calls.log"
+: > "$T/calls.log"
+out="$(run AGENT_AUTO_APPROVE=on AGENT_MCP=on AGENT_CONNECTORS=on FORCE=1 RESCUE=0 "$S" up copilotdeepseek 2>&1)"; rc=$?
+check_sh "  ...everything on: an empty managed settings file, and no offline mode" '[ $rc -eq 0 ] && python3 -c "
+import json,sys; assert json.load(open(sys.argv[1]))=={}" "$MS" && ! grep -q COPILOT_OFFLINE "$T/calls.log"'
+printf 'COPILOT_MODEL=deepseek-chat\nDEEPSEEK_CONTEXT_TOKENS=200000\nDEEPSEEK_MAX_OUTPUT_TOKENS=32000\n' > "$T/state/copilotdeepseek/config.env"; chmod 600 "$T/state/copilotdeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up copilotdeepseek 2>&1)"; rc=$?
+check_sh "COPILOT_MODEL picks the default (added to the model list) and the DeepSeek token limits apply" '[ $rc -eq 0 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1])); s=json.load(open(sys.argv[2]))
+assert [m[\"id\"] for m in d[\"models\"]]==[\"deepseek-v4-pro\",\"deepseek-flash\",\"deepseek-chat\"] and s[\"model\"]==\"deepseek/deepseek-chat\"
+assert {(m[\"maxContextWindowTokens\"],m[\"maxPromptTokens\"],m[\"maxOutputTokens\"]) for m in d[\"models\"]}=={(200000,168000,32000)}" "$PJ" "$T/ct/1060/root/.copilot/settings.json"'
+printf 'DEEPSEEK_MAX_OUTPUT_TOKENS=1000000\n' > "$T/state/copilotdeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up copilotdeepseek 2>&1)"; rc=$?
+check_sh "  ...an output limit that leaves no room for the prompt is refused" '[ $rc -ne 0 ] && grep -q "must be below DEEPSEEK_CONTEXT_TOKENS" <<<"$out"'
+printf 'COPILOT_MODEL=x"y\n' > "$T/state/copilotdeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up copilotdeepseek 2>&1)"; rc=$?
+check_sh "  ...and a model id that could break the JSON is refused" '[ $rc -ne 0 ] && grep -q "invalid COPILOT_MODEL" <<<"$out"'
+rm -f "$T/state/copilotdeepseek/config.env"
+printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
+out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
+check_sh "bake includes copilotdeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,copilotdeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@github/copilot" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.copilot/providers.json" ]'
+rm -f "$PD"/*.sh
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]
