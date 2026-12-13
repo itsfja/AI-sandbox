@@ -222,6 +222,7 @@ store and lock. Defaults:
 | `codex` (example drop-in) | 1054 | `ai-sandbox-codex` | `OPENAI_API_KEY=<key>` → `codex login --with-api-key` | `/etc/codex/requirements.toml` (mode 444) |
 | `opencode` (example drop-in) | 1056 | `ai-sandbox-opencode` | `DEEPSEEK_API_KEY=<key>` → `/root/.config/opencode/opencode.json` | `/etc/opencode/opencode.json` (mode 444) |
 | `deepseek` | 1055 | `ai-sandbox-deepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.claude/settings.json` | as `claude` |
+| `vibedeepseek` | 1057 | `ai-sandbox-vibedeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.vibe/.env` | as `mistral` |
 
 Override an agent's CTID with `CTID=` in its `config.env`. Instances do
 not share locks, so `up mistral` and a GUI Start of another agent can run
@@ -268,7 +269,9 @@ the Proxmox task status does not show (see
   another, such as `VIBE_MODEL=deepseek-v4-pro`. A DeepSeek key without a
   Mistral key works too: Vibe then starts on `deepseek-v4-pro` and never
   asks for a Mistral sign-in. Vibe's cost readout does not know DeepSeek's
-  prices; platform.deepseek.com shows the real usage.
+  prices; platform.deepseek.com shows the real usage. For a sandbox of its
+  own that always starts on DeepSeek, use
+  [`vibedeepseek`](#mistral-vibe-on-deepseek-vibedeepseek) instead.
 
 ### Claude Code (`claude`)
 
@@ -448,6 +451,30 @@ tokens (Claude Code's cap for a model it does not know);
 DeepSeek ignores prompt caching, so long sessions cost more than the token
 count suggests; MCP fields are ignored, image support depends on the model,
 and web search is billed as extra tokens.
+
+### Mistral Vibe on DeepSeek (`vibedeepseek`)
+
+The built-in `vibedeepseek` agent (CT 1057) runs the same Vibe CLI, policy
+and VS Code extension as `mistral`, starting on DeepSeek's models through
+DeepSeek's OpenAI-compatible API (`https://api.deepseek.com/v1`) with a
+DeepSeek Platform key; no Mistral account is involved. It reuses the
+`mistral` functions for install and verify, so a bake that includes both
+installs Vibe once. From the desktop:
+
+```powershell
+.\ai-sandbox.ps1 secret vibedeepseek        # paste the DeepSeek key (DEEPSEEK_API_KEY)
+.\ai-sandbox.ps1 up vibedeepseek -Code
+```
+
+(or, on the host, a `DEEPSEEK_API_KEY=<key>` line in
+`/root/.ai-sandbox/vibedeepseek/secrets.env`, mode 600). Vibe starts on
+`deepseek-v4-pro`; `/model` also lists `deepseek-flash`, and
+`VIBE_MODEL=deepseek-flash` in `/root/.ai-sandbox/vibedeepseek/config.env`
+makes that the start model. Mistral's own models show in `/model` too,
+usable only with a `MISTRAL_API_KEY` line as well. A `secrets.env` without
+`DEEPSEEK_API_KEY` fails the build, since Vibe would otherwise start on
+Mistral and ask for a sign-in. Vibe's cost readout does not know
+DeepSeek's prices; platform.deepseek.com shows the real usage.
 
 ## Configuration
 
@@ -1320,9 +1347,12 @@ Work is tracked as PTFs (fixes delivered as PRs):
    work-guard pass lasts for its whole operation, however long the rescue
    backup takes; tool caches never count as work; `init` links the
    dispatcher to your clone, so `git pull` updates it.
-9. **DeepSeek in the Mistral sandbox** *(this release)*: a DeepSeek key in
+9. **DeepSeek in the Mistral sandbox** *(done)*: a DeepSeek key in
    the `mistral` agent's `secrets.env` adds DeepSeek's models to Vibe,
    beside Mistral's; `VIBE_MODEL` picks the model Vibe starts on.
+10. **Vibe on DeepSeek** *(this release)*: the built-in `vibedeepseek`
+    agent (CT 1057) runs Mistral Vibe on DeepSeek in a sandbox of its own,
+    beside `mistral` on Mistral's models.
 
 Decisions so far: parallel instances (one CT per agent from a shared
 golden template); both API keys and subscription tokens supported where

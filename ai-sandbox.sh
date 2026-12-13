@@ -317,7 +317,8 @@ profile_mistral_credential_paths() { echo /root/.vibe/.env; }
 profile_mistral_credentials_hint() {
   echo "  create a Vibe key at chat.mistral.ai (Code > Vibe CLI), then run:"
   echo "    printf 'MISTRAL_API_KEY=<key>\\n' > $SECRETS_FILE && chmod 600 $SECRETS_FILE"
-  echo "  (for DeepSeek's models in Vibe, add a DEEPSEEK_API_KEY=<key> line, with or without the Mistral key)"
+  echo "  (for DeepSeek's models in Vibe, add a DEEPSEEK_API_KEY=<key> line, with or without the Mistral key,"
+  echo "   or use the vibedeepseek agent, which starts on DeepSeek)"
 }
 
 profile_mistral_policy() {
@@ -334,11 +335,14 @@ profile_mistral_policy() {
 # size for a model it does not know (DeepSeek's 1M). Vibe starts on VIBE_MODEL
 # (config.env) when set; else on deepseek-v4-pro when there is a DeepSeek key
 # but no Mistral one, since Vibe asks for a Mistral sign-in only when it starts
-# on a Mistral model; else on its own default. Nothing to set writes no file.
-profile_mistral_config() {
+# on a Mistral model; else on its own default. With $1 = deepseek (the
+# vibedeepseek agent), a DeepSeek key means deepseek-v4-pro, Mistral key or
+# not. Nothing to set writes no file.
+profile_mistral_config() {   # [$1 = deepseek]
   local ds="" model="${VIBE_MODEL:-}" tmp
   [ -z "$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")" ] || ds=1
-  if [ -z "$model" ] && [ -n "$ds" ] && [ -z "$(secrets_get MISTRAL_API_KEY "$SECRETS_FILE")" ]; then
+  if [ -z "$model" ] && [ -n "$ds" ] \
+     && { [ "${1:-}" = deepseek ] || [ -z "$(secrets_get MISTRAL_API_KEY "$SECRETS_FILE")" ]; }; then
     model=deepseek-v4-pro
   fi
   # the TOML string holds a model alias, never anything that could end it
@@ -652,6 +656,47 @@ profile_deepseek_credentials_hint() {
   echo "  create a key at platform.deepseek.com/api_keys, then run:"
   echo "    printf 'DEEPSEEK_API_KEY=<key>\\n' > $SECRETS_FILE && chmod 600 $SECRETS_FILE"
 }
+
+# ---- vibedeepseek: Mistral Vibe on DeepSeek -----------------------------------
+# The same Vibe CLI, policy and VS Code extension as `mistral`, in its own CT,
+# starting on DeepSeek's models through DeepSeek's OpenAI-compatible API with a
+# DeepSeek Platform key; no Mistral account or key is involved. /model lists
+# deepseek-v4-pro (where Vibe starts) and deepseek-flash; VIBE_MODEL in
+# $STATE_DIR/vibedeepseek/config.env picks the start model. Mistral's own
+# models are listed too, usable only with a MISTRAL_API_KEY line as well. The
+# DeepSeek provider and models are profile_mistral_config's, so the two agents
+# always offer the same ones.
+profile_vibedeepseek_meta() {
+  PROFILE_CTID=1057
+  PROFILE_LABEL="Mistral Vibe on DeepSeek"
+  PROFILE_VSCODE_EXT="mistralai.mistral-vibe-code"
+}
+
+# Install, verify and the credential path are the mistral profile's, so a
+# bake that includes both installs Vibe once.
+profile_vibedeepseek_install()          { profile_mistral_install; }
+profile_vibedeepseek_verify()           { profile_mistral_verify; }
+profile_vibedeepseek_credential_paths() { profile_mistral_credential_paths; }
+
+# secrets.env holds DEEPSEEK_API_KEY=sk-...; pushed whole as Vibe's
+# /root/.vibe/.env, as the mistral profile does. Without that key Vibe would
+# start on Mistral and ask for a Mistral sign-in, so its absence is an error.
+profile_vibedeepseek_credentials() {
+  [ -n "$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")" ] \
+    || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
+  ct_push_file "$SECRETS_FILE" /root/.vibe/.env 600 || return 1
+  echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.vibe/.env)"
+  # the models are config.toml settings, which the policy step writes; with
+  # AGENT_HARDEN=off it never runs, so they are written here
+  [ "$AGENT_HARDEN" = on ] || profile_mistral_config deepseek
+}
+
+profile_vibedeepseek_policy() {
+  profile_mistral_config deepseek || return 1
+  echo "hardening: injected /root/.vibe/config.toml"
+}
+
+profile_vibedeepseek_credentials_hint() { profile_deepseek_credentials_hint; }
 
 # One KEY=value from a secrets file, parsed like the config files (never
 # executed; one pair of surrounding quotes stripped). Empty if absent.

@@ -145,6 +145,8 @@ out="$(R "profile claude" "$P" 2>&1)"; rc=$?
 check_sh "a built-in agent cannot be replaced" '[ $rc -ne 0 ] && grep -q "built-in agent" <<<"$out"'
 out="$(R "profile deepseek" "$P" 2>&1)"; rc=$?
 check_sh "  ...deepseek included (built in now)" '[ $rc -ne 0 ] && grep -q "built-in agent" <<<"$out" && [ ! -e "$T/state/profiles/deepseek.sh" ]'
+out="$(R "profile vibedeepseek" "$P" 2>&1)"; rc=$?
+check_sh "  ...and vibedeepseek" '[ $rc -ne 0 ] && grep -q "built-in agent" <<<"$out" && [ ! -e "$T/state/profiles/vibedeepseek.sh" ]'
 out="$(R "profile junk" "not base64 !!" 2>&1)"; rc=$?
 check_sh "invalid base64 is refused" '[ $rc -ne 0 ] && [ ! -e "$T/state/profiles/junk.sh" ]'
 
