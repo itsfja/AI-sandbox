@@ -7,8 +7,33 @@
 #   000              no answer (curl's own code for a failed connection)
 # A mocked call is logged as "curl <args>" in calls.log (the key must never be
 # among them); the headers it read from stdin go to $MOCK_T/deepseek-headers.
+# DeepSeek's Codex setup script (cdn.deepseek.com) answers from
+# $MOCK_CODEX_SETUP: ok (default, a stand-in that holds a small model
+# catalog), nomarker (a script without one), or anything else: an HTTP error.
 for a in "$@"; do
   case "$a" in
+    https://cdn.deepseek.com/api-docs/codex-deepseek-setup-en.sh)
+      echo "curl $*" >> "${MOCK_T:?}/calls.log"
+      case "${MOCK_CODEX_SETUP:-ok}" in
+        ok) cat <<'EOS'
+#!/usr/bin/env bash
+# stand-in for DeepSeek's Codex setup script: only the catalog matters
+write_models() {
+  cat > "$1" <<'CODEX_MODELS_JSON'
+{
+  "models": [
+    { "slug": "deepseek-flash", "context_window": 1048576 },
+    { "slug": "deepseek-v4-pro", "context_window": 1048576 }
+  ]
+}
+CODEX_MODELS_JSON
+}
+EOS
+          ;;
+        nomarker) printf '#!/usr/bin/env bash\necho "the catalog moved elsewhere"\n' ;;
+        *) exit 22 ;;
+      esac
+      exit 0 ;;
     https://api.deepseek.com/*)
       T="${MOCK_T:?}"
       echo "curl $*" >> "$T/calls.log"

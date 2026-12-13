@@ -221,6 +221,7 @@ store and lock. Defaults:
 | `gemini` | 1053 | `ai-sandbox-gemini` | `GEMINI_API_KEY=<key>` → `/root/.gemini/.env` | `/etc/gemini-cli/settings.json` |
 | `codex` (example drop-in) | 1054 | `ai-sandbox-codex` | `OPENAI_API_KEY=<key>` → `codex login --with-api-key` | `/etc/codex/requirements.toml` (mode 444) |
 | `opencode` (example drop-in) | 1056 | `ai-sandbox-opencode` | `DEEPSEEK_API_KEY=<key>` → `/root/.config/opencode/opencode.json` | `/etc/opencode/opencode.json` (mode 444) |
+| `codexdeepseek` (example drop-in) | 1058 | `ai-sandbox-codexdeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.codex/config.toml` | `/etc/codex/requirements.toml` (mode 444) |
 | `deepseek` | 1055 | `ai-sandbox-deepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.claude/settings.json` | as `claude` |
 | `vibedeepseek` | 1057 | `ai-sandbox-vibedeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.vibe/.env` | as `mistral` |
 
@@ -395,6 +396,24 @@ alone (an address without a port would open every port on that machine).
 `up` warns when the address and port are not covered, and names the entry
 to add, rather than opening it for you. `localhost` is refused, because
 inside the sandbox it means the sandbox itself.
+
+More examples run other coding agents on DeepSeek, with the same
+`DEEPSEEK_API_KEY` as the built-in `deepseek` agent. Each one was tried
+end to end in a sandbox before it was added (a task that writes a file
+and runs a shell command, on `deepseek-v4-pro`); a tool that did not work
+is written up as an issue instead. From the desktop, each is three
+commands (the `profile` command needs `REMOTE_PROFILES=on` on the host,
+see [Driving it from your desktop](#driving-it-from-your-desktop-restricted-key)):
+
+```powershell
+.\ai-sandbox.ps1 profile examples\profiles\codexdeepseek.sh
+.\ai-sandbox.ps1 secret codexdeepseek          # paste the DeepSeek key
+.\ai-sandbox.ps1 up codexdeepseek -Code
+```
+
+| Example | CT | Tool | Notes |
+| --- | --- | --- | --- |
+| [`codexdeepseek.sh`](examples/profiles/codexdeepseek.sh) | 1058 | [Codex CLI](https://developers.openai.com/codex) and its VS Code extension | Set up as in DeepSeek's own Codex guide: the Responses API, the key in `/root/.codex/config.toml` (which the extension reads too), and DeepSeek's model catalog, copied out of DeepSeek's setup script at each spawn (without it Codex still works, with a warning). The same `/etc/codex/requirements.toml` as `codex`. Web search is off, since DeepSeek bills it per request; `CODEX_MODEL` picks the default model. |
 
 Claude Code on DeepSeek, shipped here as a third example until it became
 the built-in `deepseek` agent, is described under

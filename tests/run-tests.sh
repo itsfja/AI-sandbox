@@ -1091,6 +1091,53 @@ out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
 check_sh "bake includes opencode and never bakes its credential" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral,opencode,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@opencode/cli" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/opencode/opencode.json" ]'
 rm -f "$PD"/*.sh
 
+echo "== example drop-in: Codex CLI on DeepSeek (codexdeepseek)"
+fresh
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+CX="$(cd "$HERE/../.." && pwd)/examples/profiles/codexdeepseek.sh"
+dropin codexdeepseek < "$CX"
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "the codexdeepseek drop-in loads (CT 1058) beside the built-ins" '[ $rc -eq 0 ] && grep -q "codexdeepseek *CT 1058 *OpenAI Codex CLI on DeepSeek" <<<"$out" && grep -q "deepseek *CT 1055" <<<"$out"'
+mkdir -p "$T/state/codexdeepseek"; printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/codexdeepseek/secrets.env"; chmod 600 "$T/state/codexdeepseek/secrets.env"
+: > "$T/calls.log"
+out="$(run "$S" up codexdeepseek 2>&1)"; rc=$?
+check "up codexdeepseek exits 0" [ $rc -eq 0 ]
+[ $rc -eq 0 ] || echo "$out" | tail -8
+P="$T/ct/1058/root/provision-base.sh"
+check_sh "  ...own CT and hostname, Codex and bubblewrap installed, verify" 'grep -q "^hostname: ai-sandbox-codexdeepseek$" "$T/conf/1058.conf" && grep -q "npm install -g --no-fund --no-audit @openai/codex" "$P" && grep -q "bubblewrap" "$P" && [ "$(tail -n1 "$P")" = "codex --version" ]'
+# shellcheck disable=SC2034  # used inside check_sh strings
+CF="$T/ct/1058/root/.codex/config.toml"
+check_sh "  ...config.toml (600): DeepSeek over the Responses API, the key as bearer token, web search off" '[ "$(stat -c %a "$CF")" = 600 ] && python3 -c "
+import tomllib,sys; d=tomllib.load(open(sys.argv[1],\"rb\")); p=d[\"model_providers\"][\"deepseek\"]
+assert d[\"model\"]==\"deepseek-v4-pro\" and d[\"model_provider\"]==\"deepseek\" and d[\"web_search\"]==\"disabled\" and d[\"model_catalog_json\"]==\"/root/.codex/models.json\"
+assert p[\"base_url\"]==\"https://api.deepseek.com/\" and p[\"wire_api\"]==\"responses\" and p[\"experimental_bearer_token\"]==\"sk-test_not.real\"" "$CF"'
+check_sh "  ...DeepSeek's model catalog, copied out of its setup script (never run)" 'python3 -c "
+import json,sys; d=json.load(open(sys.argv[1])); assert [m[\"slug\"] for m in d[\"models\"]]==[\"deepseek-flash\",\"deepseek-v4-pro\"]" "$T/ct/1058/root/.codex/models.json" && grep -q "^curl .*https://cdn.deepseek.com/api-docs/codex-deepseek-setup-en.sh" "$T/calls.log"'
+check_sh "  ...the key never on a command line, and DeepSeek accepts it" '! grep -q "sk-test_not" "$T/calls.log" && grep -q "^key check: DeepSeek accepts DEEPSEEK_API_KEY$" <<<"$out"'
+# shellcheck disable=SC2034  # used inside check_sh strings
+R="$T/ct/1058/etc/codex/requirements.toml"
+check_sh "  ...requirements.toml (444): no never/danger-full-access, empty mcp_servers" '[ "$(stat -c %a "$R")" = 444 ] && python3 -c "import tomllib,sys; d=tomllib.load(open(sys.argv[1],\"rb\")); assert d[\"allowed_approval_policies\"]==[\"untrusted\",\"on-request\"] and d[\"allowed_sandbox_modes\"]==[\"read-only\",\"workspace-write\"] and d[\"mcp_servers\"]=={}" "$R"'
+out="$(run MOCK_CODEX_SETUP=000 FORCE=1 RESCUE=0 "$S" up codexdeepseek 2>&1)"; rc=$?
+check_sh "no catalog (DeepSeek's CDN does not answer): a note, and config.toml leaves it out" '[ $rc -eq 0 ] && grep -q "^note: could not copy DeepSeek.s model catalog for Codex" <<<"$out" && ! grep -q "model_catalog_json" "$CF" && grep -q "^wire_api = \"responses\"$" "$CF"'
+out="$(run MOCK_CODEX_SETUP=nomarker FORCE=1 RESCUE=0 "$S" up codexdeepseek 2>&1)"; rc=$?
+check_sh "  ...nor when the catalog has moved out of the setup script" '[ $rc -eq 0 ] && grep -q "^note: could not copy DeepSeek.s model catalog" <<<"$out" && ! grep -q "model_catalog_json" "$CF"'
+printf 'CODEX_MODEL=deepseek-flash\n' > "$T/state/codexdeepseek/config.env"; chmod 600 "$T/state/codexdeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up codexdeepseek 2>&1)"; rc=$?
+check_sh "CODEX_MODEL picks the default model" '[ $rc -eq 0 ] && grep -q "^model = \"deepseek-flash\"$" "$CF"'
+printf 'CODEX_MODEL=x"\n' > "$T/state/codexdeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up codexdeepseek 2>&1)"; rc=$?
+check_sh "  ...and one that could break the TOML is refused" '[ $rc -ne 0 ] && grep -q "invalid CODEX_MODEL" <<<"$out"'
+rm -f "$T/state/codexdeepseek/config.env"
+printf 'DEEPSEEK_API_KEY=sk-x"y\n' > "$T/state/codexdeepseek/secrets.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up codexdeepseek 2>&1)"; rc=$?
+check_sh "a key with characters a key never contains is refused" '[ $rc -ne 0 ] && grep -q "has characters a key never contains" <<<"$out"'
+dropin codex < "$(cd "$HERE/../.." && pwd)/examples/profiles/codex.sh"
+printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
+out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
+G="$T/ct/1048/root/provision-base.sh"
+check_sh "bake with codex + codexdeepseek installs Codex once and never bakes the key" '[ $rc -eq 0 ] && grep -q "agents=claude,codex,codexdeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && [ "$(grep -c "@openai/codex" "$G")" = 1 ] && [ "$(grep -c "^codex --version$" "$G")" = 2 ] && [ ! -e "$T/ct/1048/root/.codex/config.toml" ]'
+rm -f "$PD"/*.sh
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]
