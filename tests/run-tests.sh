@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Dry-run tests for ai-sandbox.sh against the mock Proxmox commands.
-# Needs root (STATE_DIR ownership checks, /run/lock), bash, python3, ssh-keygen.
+# Needs root (STATE_DIR ownership checks, /run/lock), bash, python3 (3.11+), ssh-keygen.
 # Usage: sudo bash tests/run-tests.sh [path/to/ai-sandbox.sh]
 set -uo pipefail
 [ ! -d /etc/pve ] || { echo "refusing to run on a Proxmox host: the tests clear /run/lock/ai-sandbox.* (live locks)" >&2; exit 2; }
@@ -872,6 +872,54 @@ out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
 G="$T/ct/1048/root/provision-base.sh"
 check_sh "bake with claude + deepseek installs Claude Code once" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral$" "$T/state/golden/stamp" && [ "$(grep -c "claude.ai/install.sh" "$G")" = 1 ] && grep -q "same installer as an agent above" "$G" && [ "$(grep -c "^claude --version$" "$G")" = 2 ]'
 rm -f "$PD"/*.sh
+
+echo "== mistral: DeepSeek's models in Vibe (DEEPSEEK_API_KEY in its secrets.env)"
+fresh
+mkdir -p "$T/state/mistral"; SM="$T/state/mistral/secrets.env"
+vibe_cfg() {   # the CT's Vibe config.toml parsed as TOML (python 3.11+): one line per setting
+  python3 - "$T/ct/1051/root/.vibe/config.toml" <<'EOF'
+import sys, tomllib
+d = tomllib.load(open(sys.argv[1], "rb"))
+for k, v in d.items():
+    if not isinstance(v, list):
+        print(f"{k}={v}")
+for t in ("providers", "models"):
+    for e in d.get(t, []):
+        print(t[:-1] + " " + " ".join(f"{k}={e[k]}" for k in sorted(e)))
+EOF
+}
+rm -f "$SM"
+out="$(run "$S" up mistral 2>&1)"
+check "no secrets: the hint mentions the optional DeepSeek key" grep -q 'add a DEEPSEEK_API_KEY=<key> line' <<<"$out"
+printf 'MISTRAL_API_KEY=test-not-real\n' > "$SM"; chmod 600 "$SM"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?; cfg="$(vibe_cfg)"
+check_sh "a Mistral key alone: the three default-deny settings and nothing else, as before" '[ $rc -eq 0 ] && [ "$(grep -c . <<<"$cfg")" = 3 ] && [ "$(grep -c "=False$" <<<"$cfg")" = 3 ] && ! grep -q deepseek <<<"$out"'
+printf 'MISTRAL_API_KEY=test-not-real\nDEEPSEEK_API_KEY="sk-test_not.real"\n' > "$SM"
+: > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?; cfg="$(vibe_cfg)"
+check "a DeepSeek key too: up exits 0" [ $rc -eq 0 ]
+[ $rc -eq 0 ] || echo "$out" | tail -15
+check "  ...default-deny kept" grep -qx 'enable_mcp=False' <<<"$cfg"
+check "  ...DeepSeek's OpenAI-compatible API as a provider, its key named, not copied" grep -qx 'provider api_base=https://api.deepseek.com/v1 api_key_env_var=DEEPSEEK_API_KEY api_style=openai backend=generic name=deepseek' <<<"$cfg"
+check_sh "  ...deepseek-v4-pro and deepseek-flash, each with DeepSeek's 1M context" '[ "$(grep -c "^model " <<<"$cfg")" = 2 ] && grep -qx "model alias=deepseek-v4-pro max_context_length=1000000 name=deepseek-v4-pro provider=deepseek" <<<"$cfg" && grep -qx "model alias=deepseek-flash max_context_length=1000000 name=deepseek-flash provider=deepseek" <<<"$cfg"'
+check_sh "  ...Vibe keeps its own default model; the build says what /model lists" '! grep -q "^active_model=" <<<"$cfg" && grep -q "deepseek: Vibe lists deepseek-v4-pro and deepseek-flash under /model$" <<<"$out"'
+check_sh "  ...both keys reach /root/.vibe/.env, never config.toml or a command line" 'grep -q "^DEEPSEEK_API_KEY=" "$T/ct/1051/root/.vibe/.env" && grep -q "^MISTRAL_API_KEY=" "$T/ct/1051/root/.vibe/.env" && ! grep -qE "sk-test_not|test-not-real" "$T/ct/1051/root/.vibe/config.toml" "$T/calls.log"'
+printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$SM"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?; cfg="$(vibe_cfg)"
+check_sh "a DeepSeek key alone: Vibe starts on deepseek-v4-pro, so it never asks for a Mistral sign-in" '[ $rc -eq 0 ] && grep -qx "active_model=deepseek-v4-pro" <<<"$cfg" && grep -q "it starts on deepseek-v4-pro" <<<"$out"'
+printf 'MISTRAL_API_KEY=test-not-real\nDEEPSEEK_API_KEY=sk-test_not.real\n' > "$SM"
+printf 'VIBE_MODEL=deepseek-flash\n' > "$T/state/mistral/config.env"; chmod 600 "$T/state/mistral/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?; cfg="$(vibe_cfg)"
+check_sh "VIBE_MODEL in config.env picks the model Vibe starts on" '[ $rc -eq 0 ] && grep -qx "active_model=deepseek-flash" <<<"$cfg"'
+printf 'VIBE_MODEL=x" enable_mcp = true #\n' > "$T/state/mistral/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "  ...a value that could end the TOML string is refused" '[ $rc -ne 0 ] && grep -q "invalid VIBE_MODEL" <<<"$out"'
+rm -f "$T/state/mistral/config.env"
+out="$(run AGENT_HARDEN=off FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?; cfg="$(vibe_cfg)"
+check_sh "AGENT_HARDEN=off: the DeepSeek models are still written, without the default-deny settings" '[ $rc -eq 0 ] && grep -q "^provider .*name=deepseek$" <<<"$cfg" && [ "$(grep -c "^model " <<<"$cfg")" = 2 ] && ! grep -q "^enable_" <<<"$cfg" && grep -q "AGENT_HARDEN=off - skipping" <<<"$out"'
+printf 'MISTRAL_API_KEY=test-not-real\n' > "$SM"
+out="$(run AGENT_HARDEN=off FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "  ...and with nothing to set, no config.toml at all, as before" '[ $rc -eq 0 ] && [ ! -e "$T/ct/1051/root/.vibe/config.toml" ]'
 
 echo "== example drop-in: OpenCode on DeepSeek"
 fresh

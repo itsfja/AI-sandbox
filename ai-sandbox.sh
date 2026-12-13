@@ -301,11 +301,15 @@ EOF
 profile_mistral_verify() { echo "vibe --version"; }
 
 # secrets.env holds MISTRAL_API_KEY=<key> (a *Vibe* key from chat.mistral.ai,
-# Code > Vibe CLI — a Studio key lacks the Vibe Code entitlement). The CLI
-# reads /root/.vibe/.env on startup.
+# Code > Vibe CLI — a Studio key lacks the Vibe Code entitlement) and, for
+# DeepSeek's models in Vibe, DEEPSEEK_API_KEY=<key>: either or both (see
+# profile_mistral_config). The CLI reads /root/.vibe/.env on startup.
 profile_mistral_credentials() {
-  ct_push_file "$SECRETS_FILE" /root/.vibe/.env 600
+  ct_push_file "$SECRETS_FILE" /root/.vibe/.env 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.vibe/.env)"
+  # the DeepSeek models are config.toml settings, which the policy step
+  # writes; with AGENT_HARDEN=off it never runs, so they are written here
+  [ "$AGENT_HARDEN" = on ] || profile_mistral_config
 }
 
 profile_mistral_credential_paths() { echo /root/.vibe/.env; }
@@ -313,21 +317,74 @@ profile_mistral_credential_paths() { echo /root/.vibe/.env; }
 profile_mistral_credentials_hint() {
   echo "  create a Vibe key at chat.mistral.ai (Code > Vibe CLI), then run:"
   echo "    printf 'MISTRAL_API_KEY=<key>\\n' > $SECRETS_FILE && chmod 600 $SECRETS_FILE"
+  echo "  (for DeepSeek's models in Vibe, add a DEEPSEEK_API_KEY=<key> line, with or without the Mistral key)"
 }
 
 profile_mistral_policy() {
-  local tmp
+  profile_mistral_config || return 1
+  echo "hardening: injected /root/.vibe/config.toml"
+}
+
+# Vibe's /root/.vibe/config.toml: the default-deny settings (AGENT_HARDEN=on)
+# and, when secrets.env holds DEEPSEEK_API_KEY, DeepSeek as a second provider
+# beside Mistral's own, through DeepSeek's OpenAI-compatible API; /model then
+# lists deepseek-v4-pro and deepseek-flash. Vibe reads the key from
+# /root/.vibe/.env by the name in api_key_env_var, so it never lands in the
+# TOML. Vibe needs usage in streamed replies (DeepSeek sends it) and a context
+# size for a model it does not know (DeepSeek's 1M). Vibe starts on VIBE_MODEL
+# (config.env) when set; else on deepseek-v4-pro when there is a DeepSeek key
+# but no Mistral one, since Vibe asks for a Mistral sign-in only when it starts
+# on a Mistral model; else on its own default. Nothing to set writes no file.
+profile_mistral_config() {
+  local ds="" model="${VIBE_MODEL:-}" tmp
+  [ -z "$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")" ] || ds=1
+  if [ -z "$model" ] && [ -n "$ds" ] && [ -z "$(secrets_get MISTRAL_API_KEY "$SECRETS_FILE")" ]; then
+    model=deepseek-v4-pro
+  fi
+  # the TOML string holds a model alias, never anything that could end it
+  [ -z "$model" ] || [[ "$model" =~ ^[A-Za-z0-9_.:/-]{1,128}$ ]] \
+    || die "invalid VIBE_MODEL '$model' (a Vibe model alias such as deepseek-flash)"
+  [ "$AGENT_HARDEN" = on ] || [ -n "$ds$model" ] || return 0
   tmp="$(mktemp)"
-  cat > "$tmp" <<EOF
+  {
+    if [ "$AGENT_HARDEN" = on ]; then
+      cat <<EOF
 # Managed by ai-sandbox.sh — override at build time via AGENT_CONNECTORS /
 # AGENT_MCP / AGENT_AUTO_APPROVE, or AGENT_HARDEN=off to skip.
 enable_connectors = $(bool_word "$AGENT_CONNECTORS")
 enable_mcp = $(bool_word "$AGENT_MCP")
 enable_auto_approve = $(bool_word "$AGENT_AUTO_APPROVE")
 EOF
+    fi
+    # top-level keys go before the first [[table]], or TOML files them under it
+    [ -z "$model" ] || printf 'active_model = "%s"\n' "$model"
+    [ -z "$ds" ] || cat <<'EOF'
+
+# DeepSeek, added by ai-sandbox.sh because secrets.env holds DEEPSEEK_API_KEY
+[[providers]]
+name = "deepseek"
+api_base = "https://api.deepseek.com/v1"
+api_key_env_var = "DEEPSEEK_API_KEY"
+api_style = "openai"
+backend = "generic"
+
+[[models]]
+name = "deepseek-v4-pro"
+provider = "deepseek"
+alias = "deepseek-v4-pro"
+max_context_length = 1000000
+
+[[models]]
+name = "deepseek-flash"
+provider = "deepseek"
+alias = "deepseek-flash"
+max_context_length = 1000000
+EOF
+  } > "$tmp"
   ct_push_file "$tmp" /root/.vibe/config.toml 400 || { rm -f "$tmp"; return 1; }
   rm -f "$tmp"
-  echo "hardening: injected /root/.vibe/config.toml"
+  [ -z "$ds" ] || echo "deepseek: Vibe lists deepseek-v4-pro and deepseek-flash under /model${model:+; it starts on $model}"
+  [ -n "$ds" ] || [ -z "$model" ] || echo "vibe: starts on $model"
 }
 
 # ---- claude: Claude Code ------------------------------------------------------

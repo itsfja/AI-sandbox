@@ -36,7 +36,7 @@ cd $HOME\AI-sandbox
 
 | Agent | Tool | CT | Key in `secrets.env` |
 | --- | --- | --- | --- |
-| `mistral` | Mistral Vibe CLI | 1051 | `MISTRAL_API_KEY` |
+| `mistral` | Mistral Vibe CLI | 1051 | `MISTRAL_API_KEY` (add `DEEPSEEK_API_KEY` for DeepSeek's models) |
 | `claude` | Claude Code | 1052 | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` |
 | `gemini` | Gemini CLI | 1053 | `GEMINI_API_KEY` |
 | `codex` | OpenAI Codex CLI (drop-in) | 1054 | `OPENAI_API_KEY` |
@@ -45,6 +45,14 @@ cd $HOME\AI-sandbox
 
 Keys live on the Proxmox host in `/root/.ai-sandbox/<agent>/secrets.env`, so
 a rebuilt desktop does not need them again.
+
+**DeepSeek inside Vibe:** give the Mistral sandbox a DeepSeek key as well, then
+rebuild it. In Vibe, `/model` then lists `deepseek-v4-pro` and `deepseek-flash`.
+
+```powershell
+.\ai-sandbox.ps1 secret mistral -Name DEEPSEEK_API_KEY   # paste the DeepSeek key
+.\ai-sandbox.ps1 up mistral -Code                        # rebuild with it
+```
 
 ## Pasting a key
 
