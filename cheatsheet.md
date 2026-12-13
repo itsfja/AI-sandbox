@@ -54,6 +54,15 @@ rebuild it. In Vibe, `/model` then lists `deepseek-v4-pro` and `deepseek-flash`.
 .\ai-sandbox.ps1 up mistral -Code                        # rebuild with it
 ```
 
+To make Vibe start on DeepSeek every time, run this once on the Proxmox host.
+It applies from the next rebuild. Picking a model inside the sandbox, with
+`/model` or by asking the agent, only lasts until the next rebuild.
+
+```bash
+echo 'VIBE_MODEL=deepseek-v4-pro' >> /root/.ai-sandbox/mistral/config.env
+chmod 600 /root/.ai-sandbox/mistral/config.env
+```
+
 ## Pasting a key
 
 - `secret` asks at a hidden prompt. In the classic PowerShell window paste
