@@ -222,6 +222,7 @@ store and lock. Defaults:
 | `codex` (example drop-in) | 1054 | `ai-sandbox-codex` | `OPENAI_API_KEY=<key>` → `codex login --with-api-key` | `/etc/codex/requirements.toml` (mode 444) |
 | `opencode` (example drop-in) | 1056 | `ai-sandbox-opencode` | `DEEPSEEK_API_KEY=<key>` → `/root/.config/opencode/opencode.json` | `/etc/opencode/opencode.json` (mode 444) |
 | `codexdeepseek` (example drop-in) | 1058 | `ai-sandbox-codexdeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.codex/config.toml` | `/etc/codex/requirements.toml` (mode 444) |
+| `crushdeepseek` (example drop-in) | 1059 | `ai-sandbox-crushdeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.config/crush/crush.json` | `/etc/crush/crush.json` (mode 444; defaults, see below) |
 | `deepseek` | 1055 | `ai-sandbox-deepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.claude/settings.json` | as `claude` |
 | `vibedeepseek` | 1057 | `ai-sandbox-vibedeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.vibe/.env` | as `mistral` |
 
@@ -413,7 +414,8 @@ see [Driving it from your desktop](#driving-it-from-your-desktop-restricted-key)
 
 | Example | CT | Tool | Notes |
 | --- | --- | --- | --- |
-| [`codexdeepseek.sh`](examples/profiles/codexdeepseek.sh) | 1058 | [Codex CLI](https://developers.openai.com/codex) and its VS Code extension | Set up as in DeepSeek's own Codex guide: the Responses API, the key in `/root/.codex/config.toml` (which the extension reads too), and DeepSeek's model catalog, copied out of DeepSeek's setup script at each spawn (without it Codex still works, with a warning). The same `/etc/codex/requirements.toml` as `codex`. Web search is off, since DeepSeek bills it per request; `CODEX_MODEL` picks the default model. |
+| [`codexdeepseek.sh`](examples/profiles/codexdeepseek.sh) | 1058 | [Codex CLI](https://github.com/openai/codex) and its VS Code extension | Set up as in DeepSeek's own Codex guide: the Responses API, the key in `/root/.codex/config.toml` (which the extension reads too), and DeepSeek's model catalog, copied out of DeepSeek's setup script at each spawn (without it Codex still works, with a warning). The same `/etc/codex/requirements.toml` as `codex`. Web search is off, since DeepSeek bills it per request; `CODEX_MODEL` picks the default model. |
+| [`crushdeepseek.sh`](examples/profiles/crushdeepseek.sh) | 1059 | [Crush](https://github.com/charmbracelet/crush), in a terminal (it has no VS Code extension) | DeepSeek is one of Crush's built-in providers: the key goes in `/root/.config/crush/crush.json`, where the shell commands Crush runs never see it. `deepseek-v4-pro` does the work, `deepseek-flash` the background jobs; `CRUSH_MODEL` picks the first. Crush has no settings a project cannot change, so `/etc/crush/crush.json` only sets defaults: no usage metrics, Charm's Hyper service off (`AGENT_CONNECTORS`), and yolo mode only with `AGENT_AUTO_APPROVE=on`. `AGENT_MCP` has nothing to turn off. |
 
 Claude Code on DeepSeek, shipped here as a third example until it became
 the built-in `deepseek` agent, is described under

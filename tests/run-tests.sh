@@ -1138,6 +1138,55 @@ G="$T/ct/1048/root/provision-base.sh"
 check_sh "bake with codex + codexdeepseek installs Codex once and never bakes the key" '[ $rc -eq 0 ] && grep -q "agents=claude,codex,codexdeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && [ "$(grep -c "@openai/codex" "$G")" = 1 ] && [ "$(grep -c "^codex --version$" "$G")" = 2 ] && [ ! -e "$T/ct/1048/root/.codex/config.toml" ]'
 rm -f "$PD"/*.sh
 
+echo "== example drop-in: Crush on DeepSeek (crushdeepseek)"
+fresh
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+dropin crushdeepseek < "$(cd "$HERE/../.." && pwd)/examples/profiles/crushdeepseek.sh"
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "the crushdeepseek drop-in loads (CT 1059) beside the built-ins" '[ $rc -eq 0 ] && grep -q "crushdeepseek *CT 1059 *Crush on DeepSeek" <<<"$out" && grep -q "deepseek *CT 1055" <<<"$out"'
+out="$(run "$S" up crushdeepseek 2>&1)"; rc=$?
+check_sh "up crushdeepseek without a key: exits 0 with the DeepSeek Platform hint" '[ $rc -eq 0 ] && grep -q "platform.deepseek.com/api_keys" <<<"$out"'
+mkdir -p "$T/state/crushdeepseek"; printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/crushdeepseek/secrets.env"; chmod 600 "$T/state/crushdeepseek/secrets.env"
+: > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" up crushdeepseek 2>&1)"; rc=$?
+check "up crushdeepseek with a key exits 0" [ $rc -eq 0 ]
+[ $rc -eq 0 ] || echo "$out" | tail -8
+P="$T/ct/1059/root/provision-base.sh"
+check_sh "  ...own CT and hostname, npm install of @charmland/crush, verify" 'grep -q "^hostname: ai-sandbox-crushdeepseek$" "$T/conf/1059.conf" && grep -q "npm install -g --no-fund --no-audit @charmland/crush" "$P" && [ "$(tail -n1 "$P")" = "crush --version" ]'
+# shellcheck disable=SC2034  # used inside check_sh strings
+CJ="$T/ct/1059/root/.config/crush/crush.json"
+check_sh "  ...crush.json (600): the key on the built-in deepseek provider, v4-pro large, flash small" '[ "$(stat -c %a "$CJ")" = 600 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1]))
+assert d[\"providers\"]=={\"deepseek\":{\"api_key\":\"sk-test_not.real\"}}
+assert d[\"models\"]=={\"large\":{\"provider\":\"deepseek\",\"model\":\"deepseek-v4-pro\"},\"small\":{\"provider\":\"deepseek\",\"model\":\"deepseek-flash\"}}
+assert \"env\" not in d" "$CJ"'
+check_sh "  ...the key never on a command line, and DeepSeek accepts it" '! grep -q "sk-test_not" "$T/calls.log" && grep -q "^key check: DeepSeek accepts DEEPSEEK_API_KEY$" <<<"$out"'
+# shellcheck disable=SC2034  # used inside check_sh strings
+CP="$T/ct/1059/etc/crush/crush.json"
+check_sh "  ...system config (444): no metrics, Hyper off, no yolo" '[ "$(stat -c %a "$CP")" = 444 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1]))
+assert d[\"options\"]=={\"disable_metrics\":True} and d[\"providers\"]=={\"hyper\":{\"disable\":True}}" "$CP"'
+out="$(run AGENT_AUTO_APPROVE=on AGENT_CONNECTORS=on FORCE=1 RESCUE=0 "$S" up crushdeepseek 2>&1)"; rc=$?
+check_sh "  ...auto-approve and connectors on: yolo by default, Hyper left alone" '[ $rc -eq 0 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1]))
+assert d[\"options\"]=={\"disable_metrics\":True,\"default_mode\":\"yolo\"} and \"providers\" not in d" "$CP"'
+printf 'CRUSH_MODEL=deepseek-flash\n' > "$T/state/crushdeepseek/config.env"; chmod 600 "$T/state/crushdeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up crushdeepseek 2>&1)"; rc=$?
+check_sh "CRUSH_MODEL picks the large model" '[ $rc -eq 0 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1])); assert d[\"models\"][\"large\"][\"model\"]==\"deepseek-flash\"" "$CJ"'
+printf 'CRUSH_MODEL=$(id)\n' > "$T/state/crushdeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up crushdeepseek 2>&1)"; rc=$?
+check_sh "  ...and one Crush would expand as a command is refused" '[ $rc -ne 0 ] && grep -q "invalid CRUSH_MODEL" <<<"$out"'
+rm -f "$T/state/crushdeepseek/config.env"
+printf 'DEEPSEEK_API_KEY=sk-$HOME\n' > "$T/state/crushdeepseek/secrets.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up crushdeepseek 2>&1)"; rc=$?
+check_sh "a key Crush would expand (\$VAR) is refused" '[ $rc -ne 0 ] && grep -q "has characters a key never contains" <<<"$out"'
+printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/crushdeepseek/secrets.env"
+printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
+out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
+check_sh "bake includes crushdeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,crushdeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@charmland/crush" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/crush/crush.json" ]'
+rm -f "$PD"/*.sh
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]
