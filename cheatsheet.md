@@ -47,21 +47,17 @@ Keys live on the Proxmox host in `/root/.ai-sandbox/<agent>/secrets.env`, so
 a rebuilt desktop does not need them again.
 
 **DeepSeek inside Vibe:** give the Mistral sandbox a DeepSeek key as well, then
-rebuild it. In Vibe, `/model` then lists `deepseek-v4-pro` and `deepseek-flash`.
+rebuild it. Vibe then starts on `deepseek-v4-pro`, and `/model` also lists
+`deepseek-flash` and Mistral's models.
 
 ```powershell
 .\ai-sandbox.ps1 secret mistral -Name DEEPSEEK_API_KEY   # paste the DeepSeek key
 .\ai-sandbox.ps1 up mistral -Code                        # rebuild with it
 ```
 
-To make Vibe start on DeepSeek every time, run this once on the Proxmox host.
-It applies from the next rebuild. Picking a model inside the sandbox, with
-`/model` or by asking the agent, only lasts until the next rebuild.
-
-```bash
-echo 'VIBE_MODEL=deepseek-v4-pro' >> /root/.ai-sandbox/mistral/config.env
-chmod 600 /root/.ai-sandbox/mistral/config.env
-```
+A model picked inside the sandbox, with `/model` or by asking the agent, only
+lasts until the next rebuild. To start on another model every time, set
+`VIBE_MODEL` on the host (see the README).
 
 ## Pasting a key
 

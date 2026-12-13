@@ -263,12 +263,16 @@ the Proxmox task status does not show (see
   `.\ai-sandbox.ps1 secret mistral -Name DEEPSEEK_API_KEY` (it leaves
   `MISTRAL_API_KEY` alone), or add a `DEEPSEEK_API_KEY=<key>` line on the
   host; then `up mistral`. The key stays in `/root/.vibe/.env`, and
-  `config.toml` only names it. Vibe starts on its usual default model
-  unless `VIBE_MODEL=` in `/root/.ai-sandbox/mistral/config.env` names
-  another, such as `VIBE_MODEL=deepseek-v4-pro`. A DeepSeek key without a
-  Mistral key works too: Vibe then starts on `deepseek-v4-pro` and never
-  asks for a Mistral sign-in. Vibe's cost readout does not know DeepSeek's
-  prices; platform.deepseek.com shows the real usage.
+  `config.toml` only names it. With a DeepSeek key, Vibe starts on
+  `deepseek-v4-pro`, whether or not there is a Mistral key too; DeepSeek
+  bills per token. To start on another model, name it in `VIBE_MODEL=` in
+  `/root/.ai-sandbox/mistral/config.env`: `VIBE_MODEL=deepseek-flash`, say,
+  or a Mistral model such as `VIBE_MODEL=mistral-medium-3.5`. A model
+  picked inside the sandbox, with `/model` or by the agent editing
+  `~/.vibe/config.toml`, lasts only until the next rebuild. A DeepSeek key
+  without a Mistral key works too: Vibe never asks for a Mistral sign-in.
+  Vibe's cost readout does not know DeepSeek's prices;
+  platform.deepseek.com shows the real usage.
 
 ### Claude Code (`claude`)
 
@@ -1253,8 +1257,8 @@ Mistral-specific:
   reinstalls itself on connect.
 - No DeepSeek models in `/model` — the last build found no
   `DEEPSEEK_API_KEY` in `/root/.ai-sandbox/mistral/secrets.env` (a build
-  that found one prints `deepseek: Vibe lists deepseek-v4-pro and
-  deepseek-flash under /model`). Set it with
+  that found one prints a `deepseek: Vibe lists deepseek-v4-pro and
+  deepseek-flash under /model` line). Set it with
   `.\ai-sandbox.ps1 secret mistral -Name DEEPSEEK_API_KEY` and
   `up mistral` again.
 
@@ -1322,7 +1326,8 @@ Work is tracked as PTFs (fixes delivered as PRs):
    dispatcher to your clone, so `git pull` updates it.
 9. **DeepSeek in the Mistral sandbox** *(this release)*: a DeepSeek key in
    the `mistral` agent's `secrets.env` adds DeepSeek's models to Vibe,
-   beside Mistral's; `VIBE_MODEL` picks the model Vibe starts on.
+   beside Mistral's, and Vibe starts on `deepseek-v4-pro`; `VIBE_MODEL`
+   picks another.
 
 Decisions so far: parallel instances (one CT per agent from a shared
 golden template); both API keys and subscription tokens supported where

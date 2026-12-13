@@ -902,7 +902,7 @@ check "a DeepSeek key too: up exits 0" [ $rc -eq 0 ]
 check "  ...default-deny kept" grep -qx 'enable_mcp=False' <<<"$cfg"
 check "  ...DeepSeek's OpenAI-compatible API as a provider, its key named, not copied" grep -qx 'provider api_base=https://api.deepseek.com/v1 api_key_env_var=DEEPSEEK_API_KEY api_style=openai backend=generic name=deepseek' <<<"$cfg"
 check_sh "  ...deepseek-v4-pro and deepseek-flash, each with DeepSeek's 1M context" '[ "$(grep -c "^model " <<<"$cfg")" = 2 ] && grep -qx "model alias=deepseek-v4-pro max_context_length=1000000 name=deepseek-v4-pro provider=deepseek" <<<"$cfg" && grep -qx "model alias=deepseek-flash max_context_length=1000000 name=deepseek-flash provider=deepseek" <<<"$cfg"'
-check_sh "  ...Vibe keeps its own default model; the build says what /model lists" '! grep -q "^active_model=" <<<"$cfg" && grep -q "deepseek: Vibe lists deepseek-v4-pro and deepseek-flash under /model$" <<<"$out"'
+check_sh "  ...Vibe starts on deepseek-v4-pro though there is a Mistral key; the build says so" 'grep -qx "active_model=deepseek-v4-pro" <<<"$cfg" && grep -q "deepseek: Vibe lists deepseek-v4-pro and deepseek-flash under /model; it starts on deepseek-v4-pro$" <<<"$out"'
 check_sh "  ...both keys reach /root/.vibe/.env, never config.toml or a command line" 'grep -q "^DEEPSEEK_API_KEY=" "$T/ct/1051/root/.vibe/.env" && grep -q "^MISTRAL_API_KEY=" "$T/ct/1051/root/.vibe/.env" && ! grep -qE "sk-test_not|test-not-real" "$T/ct/1051/root/.vibe/config.toml" "$T/calls.log"'
 printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$SM"
 out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?; cfg="$(vibe_cfg)"
@@ -911,6 +911,9 @@ printf 'MISTRAL_API_KEY=test-not-real\nDEEPSEEK_API_KEY=sk-test_not.real\n' > "$
 printf 'VIBE_MODEL=deepseek-flash\n' > "$T/state/mistral/config.env"; chmod 600 "$T/state/mistral/config.env"
 out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?; cfg="$(vibe_cfg)"
 check_sh "VIBE_MODEL in config.env picks the model Vibe starts on" '[ $rc -eq 0 ] && grep -qx "active_model=deepseek-flash" <<<"$cfg"'
+printf 'VIBE_MODEL=mistral-medium-3.5\n' > "$T/state/mistral/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?; cfg="$(vibe_cfg)"
+check_sh "  ...a Mistral model too, to start on Mistral despite the DeepSeek key" '[ $rc -eq 0 ] && grep -qx "active_model=mistral-medium-3.5" <<<"$cfg" && [ "$(grep -c "^model " <<<"$cfg")" = 2 ]'
 printf 'VIBE_MODEL=x" enable_mcp = true #\n' > "$T/state/mistral/config.env"
 out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
 check_sh "  ...a value that could end the TOML string is refused" '[ $rc -ne 0 ] && grep -q "invalid VIBE_MODEL" <<<"$out"'

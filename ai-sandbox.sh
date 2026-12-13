@@ -332,13 +332,14 @@ profile_mistral_policy() {
 # /root/.vibe/.env by the name in api_key_env_var, so it never lands in the
 # TOML. Vibe needs usage in streamed replies (DeepSeek sends it) and a context
 # size for a model it does not know (DeepSeek's 1M). Vibe starts on VIBE_MODEL
-# (config.env) when set; else on deepseek-v4-pro when there is a DeepSeek key
-# but no Mistral one, since Vibe asks for a Mistral sign-in only when it starts
-# on a Mistral model; else on its own default. Nothing to set writes no file.
+# (config.env) when set; else on deepseek-v4-pro whenever there is a DeepSeek
+# key, Mistral key or not (Mistral's models stay in /model, and Vibe asks for a
+# Mistral sign-in only when it starts on a Mistral model); else on its own
+# default. Nothing to set writes no file.
 profile_mistral_config() {
   local ds="" model="${VIBE_MODEL:-}" tmp
   [ -z "$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")" ] || ds=1
-  if [ -z "$model" ] && [ -n "$ds" ] && [ -z "$(secrets_get MISTRAL_API_KEY "$SECRETS_FILE")" ]; then
+  if [ -z "$model" ] && [ -n "$ds" ]; then
     model=deepseek-v4-pro
   fi
   # the TOML string holds a model alias, never anything that could end it
