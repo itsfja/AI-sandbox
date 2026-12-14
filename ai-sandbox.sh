@@ -2011,12 +2011,15 @@ export DEBIAN_FRONTEND=noninteractive
 export LC_ALL=C
 export PATH="/root/.local/bin:$PATH"
 
-# general-purpose baseline: the agent extends this at runtime as needed
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 \
+# general-purpose baseline: the agent extends this at runtime as needed.
+# A failed install stops the build (set -e): a sandbox without git or
+# curl fails later and confusingly, and without git the work guard has
+# nothing to scan with. Retries ride out a flaky mirror.
+apt-get update -qq -o Acquire::Retries=3
+apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 -o Acquire::Retries=3 \
   ca-certificates curl wget git build-essential \
   python3 python3-pip python3-venv \
-  unzip zip jq ripgrep man-db sudo locales || true
+  unzip zip jq ripgrep man-db sudo locales
 
 
 # root access is by the injected keypair ONLY: the template ships root's
