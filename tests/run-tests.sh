@@ -95,6 +95,14 @@ check "firewall file has marker + lan-block" grep -q '^# ai-sandbox managed fire
 P="$T/ct/1051/root/provision-base.sh"
 check "provision script pushed" [ -f "$P" ]
 check "  ...has baseline apt toolchain" grep -q 'ripgrep man-db sudo locales' "$P"
+# the script's own lines up to the baseline install, then a marker, with an
+# apt-get that cannot install: the build must stop before the marker
+mkdir -p "$T/fakeapt"
+printf '#!/bin/sh\n[ "$1" = install ] && { echo "E: Unable to locate package ripgrep" >&2; exit 100; }\nexit 0\n' > "$T/fakeapt/apt-get"
+chmod +x "$T/fakeapt/apt-get"
+{ sed -n '1,/sudo locales/p' "$P"; echo 'echo AFTER-APT'; } > "$T/apt-part.sh"
+apt_out="$(PATH="$T/fakeapt:$PATH" bash "$T/apt-part.sh" 2>&1)"; apt_rc=$?   # $out stays the up output
+check "  ...and a failed apt install stops the build (#51)" bash -c '[ "$1" -eq 100 ] && grep -q "Unable to locate package" <<<"$2" && ! grep -q AFTER-APT <<<"$2"' _ "$apt_rc" "$apt_out"
 check "  ...has Vibe installer" grep -q 'curl -LsSf https://mistral.ai/vibe/install.sh | bash' "$P"
 check "  ...ends with verify" [ "$(tail -n1 "$P")" = "vibe --version" ]
 check "  ...pins key-only root ssh" grep -q '10-ai-sandbox-root-key-only.conf' "$P"
