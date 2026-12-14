@@ -32,6 +32,7 @@ profile_opencode_meta() {
   PROFILE_CTID=1056
   PROFILE_LABEL="OpenCode on DeepSeek"
   PROFILE_VSCODE_EXT=""   # the OpenCode docs name no extension ID; use the terminal
+  PROFILE_SECRET_VAR="DEEPSEEK_API_KEY"
 }
 
 # OpenCode ships as an npm package whose postinstall picks the native
@@ -39,11 +40,8 @@ profile_opencode_meta() {
 # ships 18); in a golden template that also bakes Gemini or Codex, Node is
 # already there and this step is skipped.
 profile_opencode_install() {
+  install_node22_snippet
   cat <<'EOF'
-if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 nodejs
-fi
 npm install -g --no-fund --no-audit @opencode/cli
 EOF
 }

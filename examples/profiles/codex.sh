@@ -19,6 +19,7 @@ profile_codex_meta() {
   PROFILE_CTID=1054
   PROFILE_LABEL="OpenAI Codex CLI"
   PROFILE_VSCODE_EXT="openai.chatgpt"
+  PROFILE_SECRET_VAR="OPENAI_API_KEY"
 }
 
 # Codex ships as an npm package; Node 20+ comes from NodeSource when the CT
@@ -28,11 +29,8 @@ profile_codex_meta() {
 # uses a bundled copy. The codexdeepseek example uses this installer word
 # for word, so a golden template that bakes both installs Codex once.
 profile_codex_install() {
+  install_node22_snippet
   cat <<'EOF'
-if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 nodejs
-fi
 command -v bwrap >/dev/null 2>&1 || apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 bubblewrap
 npm install -g --no-fund --no-audit @openai/codex
 EOF
@@ -41,13 +39,11 @@ EOF
 profile_codex_verify() { echo "codex --version"; }
 
 # secrets.env: OPENAI_API_KEY=<key>, parsed (never executed) with the
-# script's secrets_get. The key reaches `codex login --with-api-key` on
+# script's require_api_key. The key reaches `codex login --with-api-key` on
 # stdin, never on a command line, and Codex caches it in ~/.codex/auth.json.
 profile_codex_credentials() {
   local key
-  key="$(secrets_get OPENAI_API_KEY "$SECRETS_FILE")"
-  [ -n "$key" ] || die "no OPENAI_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "OPENAI_API_KEY in $SECRETS_FILE has characters a key never contains"
+  key="$(require_api_key OPENAI_API_KEY)" || return 1
   printf '%s\n' "$key" | ct_run codex login --with-api-key >/dev/null \
     || die "codex login --with-api-key failed in CT $CTID"
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.codex/auth.json via codex login)"

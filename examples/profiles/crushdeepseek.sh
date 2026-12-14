@@ -35,17 +35,15 @@ profile_crushdeepseek_meta() {
   PROFILE_CTID=1059
   PROFILE_LABEL="Crush on DeepSeek"
   PROFILE_VSCODE_EXT=""   # Crush has no VS Code extension; use the terminal
+  PROFILE_SECRET_VAR="DEEPSEEK_API_KEY"
 }
 
 # Crush ships on npm as @charmland/crush (its install step fetches Crush's
 # own binary). Node 20+ comes from NodeSource when the CT has none (Debian
 # 12 ships 18), the same step as the other npm-based profiles.
 profile_crushdeepseek_install() {
+  install_node22_snippet
   cat <<'EOF'
-if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 nodejs
-fi
 npm install -g --no-fund --no-audit @charmland/crush
 EOF
 }
@@ -60,9 +58,7 @@ profile_crushdeepseek_verify() { echo "crush --version"; }
 # first to hold neither.
 profile_crushdeepseek_credentials() {
   local key model
-  key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
-  [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  key="$(require_api_key DEEPSEEK_API_KEY)" || return 1
   model="${CRUSH_MODEL:-deepseek-v4-pro}"
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid CRUSH_MODEL '$model' (expected a model id such as deepseek-flash)"
   {

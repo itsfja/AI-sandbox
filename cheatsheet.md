@@ -1,7 +1,8 @@
 # AI-sandbox cheat sheet
 
-One page for day-to-day use from a Windows desktop. The [README](README.md)
-has the details.
+One page for day-to-day use from a Windows (`ai-sandbox.ps1`) or Linux/macOS
+(`ai-sandbox-desktop.sh`, with `--code` / `--name` flags) desktop. The
+[README](README.md) has the details.
 
 ## Every day (PowerShell, in your clone of this repo)
 
@@ -27,7 +28,7 @@ cd $HOME\AI-sandbox
 | `.\ai-sandbox.ps1 status [agent]` | one sandbox, or all of them |
 | `.\ai-sandbox.ps1 up <agent> [-Code]` | build a fresh sandbox (and open VS Code) |
 | `.\ai-sandbox.ps1 connect <agent> [folder]` | VS Code into a running sandbox |
-| `.\ai-sandbox.ps1 ssh <agent>` | terminal into a running sandbox |
+| `.\ai-sandbox.ps1 ssh <agent> [cmd...]` | terminal (or command) into a running sandbox |
 | `.\ai-sandbox.ps1 reset <agent> [-Code]` | `down` then `up`: start over mid-work |
 | `.\ai-sandbox.ps1 down <agent>` | wipe it |
 | `.\ai-sandbox.ps1 secret <agent>` | set or change the agent's API key (pasted hidden) |

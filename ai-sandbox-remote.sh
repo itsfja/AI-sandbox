@@ -61,7 +61,6 @@ AUTH_KEYS="${AUTHORIZED_KEYS:-${HOME:-/root}/.ssh/authorized_keys}"
 KEY_TAG="ai-sandbox-remote"
 MAX_PROFILE_BYTES=65536
 MAX_SECRET_BYTES=4096
-BUILTIN_AGENTS=" mistral claude gemini deepseek vibedeepseek "
 
 die()  { echo "ai-sandbox-remote: $*" >&2; exit 1; }
 log()  { logger -t "$KEY_TAG" -- "$*" 2>/dev/null || true; }
@@ -70,7 +69,7 @@ valid_agent() { [[ "${1:-}" =~ ^[a-z][a-z0-9]{0,15}$ ]] && [ "$1" != golden ]; }
 usage_remote() {
   cat <<'EOF'
 ai-sandbox-remote verbs:
-  agents | status [agent] | ip <agent> | sshinfo <agent> | up <agent> | down <agent> | reset <agent>
+  agents [--meta] | status [agent] | ip <agent> | sshinfo <agent> | up <agent> | down <agent> | reset <agent>
   key [agent] | secret <agent> <NAME> (value on stdin) | profile <agent> (base64 on stdin) | help
 EOF
 }
@@ -78,6 +77,16 @@ EOF
 known_agent() {   # $1 = agent; rc 0 when ai-sandbox.sh lists it
   valid_agent "$1" || return 1
   "$SCRIPT" agents 2>/dev/null | awk '{print $1}' | grep -qx -- "$1"
+}
+
+is_builtin_agent() {   # $1 = agent; rc 0 when ai-sandbox.sh marks it built-in
+  local meta
+  if meta="$("$SCRIPT" agents --meta 2>/dev/null)" && grep -q $'\tbuiltin\t' <<<"$meta"; then
+    awk -F'\t' -v a="$1" '$1 == a && $3 == "builtin" { found = 1 } END { exit !found }' <<<"$meta"
+    return $?
+  fi
+  # Fallback for older ai-sandbox.sh copies without `agents --meta`
+  grep -qE "^profile_${1}_meta\(\)" "$SCRIPT" 2>/dev/null
 }
 
 need_agent() {   # $1 = agent
@@ -196,7 +205,7 @@ remote_secret() {   # $1 = agent, $2 = NAME; value = first line of stdin
 remote_profile() {   # $1 = agent; base64 profile body on stdin
   local agent="$1" dir dest tmp bak="" out
   valid_agent "$agent" || die "invalid agent name '$agent'"
-  case "$BUILTIN_AGENTS" in *" $agent "*) die "'$agent' is a built-in agent; a drop-in cannot replace it" ;; esac
+  ! is_builtin_agent "$agent" || die "'$agent' is a built-in agent; a drop-in cannot replace it"
   config_on REMOTE_PROFILES \
     || die "profile upload is off: a drop-in runs as root on the host, so it is opt-in. Set REMOTE_PROFILES=on in ${STATE_DIR}/config.env on the host to allow it"
   dir="${STATE_DIR}/profiles"
@@ -238,8 +247,9 @@ run_remote() {
   case "$verb" in
     help) usage_remote ;;
     agents)
-      [ "$n" -eq 1 ] || die "usage: agents"
-      exec "$SCRIPT" agents ;;
+      if [ "$n" -eq 1 ]; then exec "$SCRIPT" agents; fi
+      if [ "$n" -eq 2 ] && [ "${w[1]}" = "--meta" ]; then exec "$SCRIPT" agents --meta; fi
+      die "usage: agents [--meta]" ;;
     status)
       [ "$n" -le 2 ] || die "usage: status [agent]"
       if [ "$n" -eq 2 ]; then need_agent "${w[1]}"; exec "$SCRIPT" status "${w[1]}"; fi

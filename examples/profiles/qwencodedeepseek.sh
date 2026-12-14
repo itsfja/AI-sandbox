@@ -33,16 +33,14 @@ profile_qwencodedeepseek_meta() {
   PROFILE_CTID=1061
   PROFILE_LABEL="Qwen Code on DeepSeek"
   PROFILE_VSCODE_EXT=""   # no extension is set up here; use the terminal
+  PROFILE_SECRET_VAR="DEEPSEEK_API_KEY"
 }
 
 # Qwen Code needs Node 22+, so unlike the other npm-based profiles this
 # step also replaces a Node 20 or 21; NodeSource ships 22.
 profile_qwencodedeepseek_install() {
+  install_node22_snippet 22
   cat <<'EOF'
-if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 nodejs
-fi
 npm install -g --no-fund --no-audit @qwen-code/qwen-code
 EOF
 }
@@ -58,9 +56,7 @@ profile_qwencodedeepseek_verify() { echo "qwen --version"; }
 # default.
 profile_qwencodedeepseek_credentials() {
   local key model id ids=() i
-  key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
-  [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  key="$(require_api_key DEEPSEEK_API_KEY)" || return 1
   model="${QWEN_MODEL:-deepseek-v4-pro}"
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid QWEN_MODEL '$model' (expected a model id such as deepseek-flash)"
   ids=(deepseek-v4-pro deepseek-flash)

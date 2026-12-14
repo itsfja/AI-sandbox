@@ -32,16 +32,14 @@ profile_clinedeepseek_meta() {
   PROFILE_CTID=1062
   PROFILE_LABEL="Cline CLI on DeepSeek"
   PROFILE_VSCODE_EXT=""   # the extension keeps its key in VS Code; use the terminal
+  PROFILE_SECRET_VAR="DEEPSEEK_API_KEY"
 }
 
 # The npm package carries a ready-built Cline program (about 400 MB with
 # its dependencies), so a golden template that bakes it grows by that much.
 profile_clinedeepseek_install() {
+  install_node22_snippet
   cat <<'EOF'
-if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 nodejs
-fi
 npm install -g --no-fund --no-audit cline
 EOF
 }
@@ -56,9 +54,7 @@ profile_clinedeepseek_verify() { echo "cline --version"; }
 # a Cline account, so the entry carries the time it was written.
 profile_clinedeepseek_credentials() {
   local key model now
-  key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
-  [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  key="$(require_api_key DEEPSEEK_API_KEY)" || return 1
   model="${CLINE_MODEL:-deepseek-v4-pro}"
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid CLINE_MODEL '$model' (expected a model id such as deepseek-flash)"
   now="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"

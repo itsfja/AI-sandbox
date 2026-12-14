@@ -36,6 +36,7 @@ profile_codexdeepseek_meta() {
   PROFILE_CTID=1058
   PROFILE_LABEL="OpenAI Codex CLI on DeepSeek"
   PROFILE_VSCODE_EXT="openai.chatgpt"
+  PROFILE_SECRET_VAR="DEEPSEEK_API_KEY"
 }
 
 # The same installer as the codex example, word for word, so a golden
@@ -44,11 +45,8 @@ profile_codexdeepseek_meta() {
 # Codex fences the commands it runs with; without it Codex warns and uses a
 # bundled copy.
 profile_codexdeepseek_install() {
+  install_node22_snippet
   cat <<'EOF'
-if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 nodejs
-fi
 command -v bwrap >/dev/null 2>&1 || apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 bubblewrap
 npm install -g --no-fund --no-audit @openai/codex
 EOF
@@ -68,9 +66,7 @@ profile_codexdeepseek_verify() { echo "codex --version"; }
 # config.toml leaves the catalog out and Codex uses generic settings.
 profile_codexdeepseek_credentials() {
   local key model catalog=""
-  key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
-  [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  key="$(require_api_key DEEPSEEK_API_KEY)" || return 1
   model="${CODEX_MODEL:-deepseek-v4-pro}"
   # a plain model id, so a config value can never break out of the TOML string
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid CODEX_MODEL '$model' (expected a model id such as deepseek-flash)"

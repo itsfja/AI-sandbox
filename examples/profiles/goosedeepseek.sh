@@ -34,6 +34,7 @@ profile_goosedeepseek_meta() {
   PROFILE_CTID=1064
   PROFILE_LABEL="Goose on DeepSeek"
   PROFILE_VSCODE_EXT=""   # Goose has no VS Code extension; use the terminal
+  PROFILE_SECRET_VAR="DEEPSEEK_API_KEY"
 }
 
 # Goose's own install script puts its single program (about 200 MB) in
@@ -55,9 +56,7 @@ profile_goosedeepseek_verify() { echo "goose --version"; }
 # models and says which secret holds the key.
 profile_goosedeepseek_credentials() {
   local key model ctx id ids=() i
-  key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
-  [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  key="$(require_api_key DEEPSEEK_API_KEY)" || return 1
   model="${GOOSE_MODEL:-deepseek-v4-pro}"
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid GOOSE_MODEL '$model' (expected a model id such as deepseek-flash)"
   ctx="${DEEPSEEK_CONTEXT_TOKENS:-1000000}"

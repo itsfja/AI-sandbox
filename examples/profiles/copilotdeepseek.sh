@@ -39,16 +39,14 @@ profile_copilotdeepseek_meta() {
   PROFILE_CTID=1060
   PROFILE_LABEL="GitHub Copilot CLI on DeepSeek"
   PROFILE_VSCODE_EXT=""   # the Copilot extension needs a GitHub sign-in; use the terminal
+  PROFILE_SECRET_VAR="DEEPSEEK_API_KEY"
 }
 
 # Node 20+ comes from NodeSource when the CT has none (Debian 12 ships 18),
 # the same step as the other npm-based profiles.
 profile_copilotdeepseek_install() {
+  install_node22_snippet
   cat <<'EOF'
-if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 nodejs
-fi
 npm install -g --no-fund --no-audit @github/copilot
 EOF
 }
@@ -62,9 +60,7 @@ profile_copilotdeepseek_verify() { echo "copilot --version"; }
 # /root/.copilot/settings.json makes the chosen one the default.
 profile_copilotdeepseek_credentials() {
   local key model ctx out id ids=() i
-  key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
-  [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  key="$(require_api_key DEEPSEEK_API_KEY)" || return 1
   model="${COPILOT_MODEL:-deepseek-v4-pro}"
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid COPILOT_MODEL '$model' (expected a model id such as deepseek-flash)"
   ctx="${DEEPSEEK_CONTEXT_TOKENS:-1000000}"
