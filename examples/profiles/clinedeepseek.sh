@@ -55,15 +55,14 @@ profile_clinedeepseek_verify() { echo "cline --version"; }
 # ignores a provider entry without updatedAt and falls back to asking for
 # a Cline account, so the entry carries the time it was written.
 profile_clinedeepseek_credentials() {
-  local key model tmp now
+  local key model now
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
   [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
   model="${CLINE_MODEL:-deepseek-v4-pro}"
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid CLINE_MODEL '$model' (expected a model id such as deepseek-flash)"
   now="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
-  tmp="$(mktemp)"
-  cat > "$tmp" <<JSON
+  ct_push_stdin /root/.cline/data/settings/providers.json 600 <<JSON || return 1
 {
   "version": 1,
   "lastUsedProvider": "deepseek",
@@ -81,8 +80,6 @@ profile_clinedeepseek_credentials() {
   }
 }
 JSON
-  ct_push_file "$tmp" /root/.cline/data/settings/providers.json 600 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.cline/data/settings/providers.json; $model via the built-in DeepSeek provider)"
   if declare -F deepseek_key_check >/dev/null; then deepseek_key_check "$key"; fi
 }

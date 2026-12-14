@@ -69,7 +69,7 @@ profile_opencode_verify() { echo "opencode --version"; }
 # EGRESS_ALLOW=192.168.3.50:8080): a deliberate, narrow hole, which this
 # profile names but never opens itself.
 profile_opencode_credentials() {
-  local key model tmp url lmodel host port providers=() i
+  local key model url lmodel host port providers=() i
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   url="${LOCAL_LLM_URL:-}"
   lmodel="${LOCAL_LLM_MODEL:-local-model}"
@@ -123,7 +123,6 @@ EOF
   if [ -n "$key" ]; then model="${OPENCODE_MODEL:-deepseek/deepseek-v4-pro}"; else model="${OPENCODE_MODEL:-local/$lmodel}"; fi
   # provider/model only, so a config value can never break out of the JSON string
   [[ "$model" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.:/-]+$ ]] || die "invalid OPENCODE_MODEL '$model' (expected provider/model)"
-  tmp="$(mktemp)"
   {
     echo "{"
     echo '  "$schema": "https://opencode.ai/config.json",'
@@ -134,9 +133,7 @@ EOF
     echo '  },'
     printf '  "model": "%s"\n' "$model"
     echo "}"
-  } > "$tmp"
-  ct_push_file "$tmp" /root/.config/opencode/opencode.json 600 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
+  } | ct_push_stdin /root/.config/opencode/opencode.json 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.config/opencode/opencode.json; default $model${url:+; local model via $url})"
   # say now if DeepSeek refuses the key (an ai-sandbox.sh older than its key
   # check has no deepseek_key_check, and then this is skipped)

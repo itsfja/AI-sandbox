@@ -138,13 +138,23 @@ list_profiles() {
 # --------------------------- drop-in profiles (#12) --------------------------
 # $PROFILES_DIR/<agent>.sh adds an agent without editing this script. It is
 # SOURCED as root on every run (hooks included), so it is held to more than
-# config.env: the directory and file root-owned and not group/other-
-# writable, no symlinks, a valid unused agent name, every required part,
-# a CTID no other profile uses, and it may only ADD functions named
-# profile_<agent>_*: one that redefines any existing function (a built-in
-# profile's, or the script's own, e.g. guard_ct) or changes the script's
-# paths is refused, and with it the whole run (fail closed).
-DROPIN_GUARDED_VARS=(STATE_DIR PROFILES_DIR FW_DIR PVE_LXC_DIR SYSTEMD_UNIT_DIR SANDBOX_TAG HOOK_VOL_ID HOOK_SNIPPET_DIR PATH)
+# config.env:
+#   before source: directory and file root-owned and not group/other-writable,
+#     no symlinks, valid unused agent name, valid bash syntax (bash -n).
+#   after source (fail closed): it may only ADD functions named
+#     profile_<agent>_*, must not redefine any existing function (a built-in
+#     profile's, or the script's own, e.g. guard_ct), must not change the
+#     script's guarded settings, must provide every required part, and must
+#     use a unique CTID >= 100.
+# Because post-source checks run after top-level code executes, treat every
+# drop-in file as trusted host-root code (which is why REMOTE_PROFILES is off
+# by default).
+DROPIN_GUARDED_VARS=(
+  STATE_DIR PROFILES_DIR FW_DIR PVE_LXC_DIR SYSTEMD_UNIT_DIR SANDBOX_TAG
+  HOOK_VOL_ID HOOK_SNIPPET_DIR STORAGE_CFG SHARED_LOCK RAW_URL AUTO_UPDATE
+  SSH_KEY_FILE SSH_PUBKEY FIREWALL AGENT_HARDEN EGRESS_POLICY EGRESS_ALLOW
+  EGRESS_DENY EGRESS_DNS SCRIPT_DEFAULTED PATH
+)
 PROFILE_PARTS=(meta install verify credentials policy credential_paths)
 # Agents that shipped as example drop-ins and are now built in. A leftover
 # copy in $PROFILES_DIR is skipped with a warning (never sourced) instead of
@@ -152,8 +162,16 @@ PROFILE_PARTS=(meta install verify credentials policy credential_paths)
 # installed the example.
 PROMOTED_DROPINS=" deepseek "
 
+dropin_guarded_snapshot() {
+  local v
+  for v in "${DROPIN_GUARDED_VARS[@]}"; do
+    printf '%s=%s:%s\n' "$v" "${!v+set}" "${!v-}"
+  done
+}
+
 load_dropin_profiles() {
-  local dir="$PROFILES_DIR" f name fns dump_before dump_after vars_before fn part bad=""
+  local dir="$PROFILES_DIR" f name dump_before="" hash_before="" hash_after vars_before fn part bad=""
+  local -a fns=() new_fns=()
   [ -e "$dir" ] || return 0
   [ ! -L "$dir" ] || die "refusing drop-in profiles: $dir is a symlink"
   [ -d "$dir" ] || die "refusing drop-in profiles: $dir is not a directory"
@@ -173,13 +191,20 @@ load_dropin_profiles() {
       || die "refusing drop-in profile $f: '$name' is not a valid agent name (a lowercase letter, then up to 15 lowercase letters or digits; 'golden' is reserved)"
     ! declare -F "profile_${name}_meta" >/dev/null \
       || die "refusing drop-in profile $f: agent '$name' already exists (built-in)"
-    read -r -a fns <<<"$(declare -F | awk '{print $3}' | paste -sd' ' -)"
-    dump_before="$(declare -f "${fns[@]}")"
-    vars_before="$(for v in "${DROPIN_GUARDED_VARS[@]}"; do printf '%s=%s\n' "$v" "${!v-}"; done)"
+    bash -n "$f" 2>/dev/null \
+      || die "refusing drop-in profile $f: bash syntax error"
+    # Initialize the function baseline lazily once across all drop-ins so
+    # multiple drop-ins do not re-dump the entire script twice per file.
+    if [ -z "$hash_before" ]; then
+      read -r -a fns <<<"$(declare -F | awk '{print $3}' | paste -sd' ' -)"
+      dump_before="$(declare -f "${fns[@]}")"
+      hash_before="$(printf '%s\n' "$dump_before" | sha256sum | cut -d' ' -f1)"
+    fi
+    vars_before="$(dropin_guarded_snapshot)"
     # shellcheck source=/dev/null
     source "$f"
-    dump_after="$(declare -f "${fns[@]}")"
-    if [ "$dump_after" != "$dump_before" ]; then
+    hash_after="$(declare -f "${fns[@]}" | sha256sum | cut -d' ' -f1)"
+    if [ "$hash_after" != "$hash_before" ]; then
       # Each function's old text runs from its header to the next header:
       # a heredoc inside a body (deepseek's JSON) can hold a bare "}" line,
       # so the first "}" is not where a function ends.
@@ -188,17 +213,24 @@ load_dropin_profiles() {
       done
       die "refusing drop-in profile $f: it redefines existing function(s):${bad:- (unknown)}"
     fi
-    [ "$(for v in "${DROPIN_GUARDED_VARS[@]}"; do printf '%s=%s\n' "$v" "${!v-}"; done)" = "$vars_before" ] \
+    [ "$(dropin_guarded_snapshot)" = "$vars_before" ] \
       || die "refusing drop-in profile $f: it changes the script's own settings (one of ${DROPIN_GUARDED_VARS[*]})"
+    new_fns=()
     for fn in $(declare -F | awk '{print $3}'); do
       [[ " ${fns[*]} " == *" $fn "* ]] && continue
       [[ "$fn" == "profile_${name}_"* ]] \
         || die "refusing drop-in profile $f: it defines '$fn'; a drop-in may only define profile_${name}_* functions"
+      new_fns+=("$fn")
     done
     for part in "${PROFILE_PARTS[@]}"; do
       declare -F "profile_${name}_${part}" >/dev/null \
         || die "refusing drop-in profile $f: no profile_${name}_${part} (required: ${PROFILE_PARTS[*]})"
     done
+    if [ "${#new_fns[@]}" -gt 0 ]; then
+      fns+=("${new_fns[@]}")
+      dump_before="${dump_before}"$'\n'"$(declare -f "${new_fns[@]}")"
+      hash_before="$(printf '%s\n' "$dump_before" | sha256sum | cut -d' ' -f1)"
+    fi
   done
   check_profile_ctids
 }
@@ -298,7 +330,8 @@ apply_defaults() {
 #   credential_paths   print the in-CT paths the credential lands at, one per
 #                 line; `bake` fails if any of them exists in the golden image
 #   credentials_hint   (optional) how to create $SECRETS_FILE, shown when absent
-# Helpers for profiles: ct_push_file <src> <dest> <mode>, bool_word on|off.
+# Helpers for profiles: ct_push_file <src> <dest> <mode>,
+# ct_push_stdin <dest> <mode>, bool_word on|off.
 
 # ---- mistral: Mistral Vibe CLI ----------------------------------------------
 profile_mistral_meta() {
@@ -324,10 +357,15 @@ profile_mistral_verify() { echo "vibe --version"; }
 # DeepSeek's models in Vibe, DEEPSEEK_API_KEY=<key>: either or both (see
 # profile_mistral_config). The CLI reads /root/.vibe/.env on startup.
 profile_mistral_credentials() {
-  local ds
+  local mk ds
+  mk="$(secrets_get MISTRAL_API_KEY "$SECRETS_FILE")"
+  ds="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
+  [ -z "$mk" ] || [[ "$mk" =~ ^[A-Za-z0-9_.-]+$ ]] \
+    || die "MISTRAL_API_KEY in $SECRETS_FILE has characters a key never contains"
+  [ -z "$ds" ] || [[ "$ds" =~ ^[A-Za-z0-9_.-]+$ ]] \
+    || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
   ct_push_file "$SECRETS_FILE" /root/.vibe/.env 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.vibe/.env)"
-  ds="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   [ -z "$ds" ] || deepseek_key_check "$ds" "DeepSeek's models in Vibe"
   # the DeepSeek models are config.toml settings, which the policy step
   # writes; with AGENT_HARDEN=off it never runs, so they are written here
@@ -440,7 +478,7 @@ profile_claude_verify() { echo "claude --version"; }
 # It reaches Claude Code through the `env` block of the user settings file,
 # which the CLI and the VS Code extension both read.
 profile_claude_credentials() {
-  local api oauth tmp key val
+  local api oauth key val
   api="$(secrets_get ANTHROPIC_API_KEY "$SECRETS_FILE")"
   oauth="$(secrets_get CLAUDE_CODE_OAUTH_TOKEN "$SECRETS_FILE")"
   [ -n "$api" ] || [ -n "$oauth" ] \
@@ -453,15 +491,12 @@ profile_claude_credentials() {
     [ -z "$val" ] || [[ "$val" =~ ^[A-Za-z0-9_.-]+$ ]] \
       || die "$key in $SECRETS_FILE has characters a key or token never contains"
   done
-  tmp="$(mktemp)"
   {
     printf '{\n  "env": {'
     [ -n "$api" ] && printf '\n    "ANTHROPIC_API_KEY": "%s"%s' "$api" "$([ -n "$oauth" ] && echo ,)"
     [ -n "$oauth" ] && printf '\n    "CLAUDE_CODE_OAUTH_TOKEN": "%s"' "$oauth"
     printf '\n  }\n}\n'
-  } > "$tmp"
-  ct_push_file "$tmp" /root/.claude/settings.json 600 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
+  } | ct_push_stdin /root/.claude/settings.json 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.claude/settings.json env)"
 }
 
@@ -536,16 +571,14 @@ profile_gemini_verify() { echo "gemini --version"; }
 # a project has its own .env (the first .env found wins). The user settings
 # select API-key auth so the first run does not ask how to sign in.
 profile_gemini_credentials() {
-  local key tmp
+  local key
   key="$(secrets_get GEMINI_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no GEMINI_API_KEY line in $SECRETS_FILE"
   [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "GEMINI_API_KEY in $SECRETS_FILE has characters a key never contains"
-  tmp="$(mktemp)"
-  printf 'GEMINI_API_KEY=%s\n' "$key" > "$tmp"
-  ct_push_file "$tmp" /root/.gemini/.env 600 || { rm -f "$tmp"; return 1; }
-  printf '{\n  "security": { "auth": { "selectedType": "gemini-api-key" } }\n}\n' > "$tmp"
-  ct_push_file "$tmp" /root/.gemini/settings.json 600 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
+  printf 'GEMINI_API_KEY=%s\n' "$key" \
+    | ct_push_stdin /root/.gemini/.env 600 || return 1
+  printf '{\n  "security": { "auth": { "selectedType": "gemini-api-key" } }\n}\n' \
+    | ct_push_stdin /root/.gemini/settings.json 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.gemini/.env)"
 }
 
@@ -632,7 +665,7 @@ profile_deepseek_credential_paths() { profile_claude_credential_paths; }
 # with the endpoint and model names as the `env` block of the user settings,
 # as the claude profile does with an Anthropic key.
 profile_deepseek_credentials() {
-  local base="https://api.deepseek.com/anthropic" key model small tmp v
+  local base="https://api.deepseek.com/anthropic" key model small v
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
   [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
@@ -653,8 +686,7 @@ profile_deepseek_credentials() {
   for v in "$ctx" "$out"; do
     [[ "$v" =~ ^[0-9]{1,9}$ ]] || die "DEEPSEEK_CONTEXT_TOKENS / DEEPSEEK_MAX_OUTPUT_TOKENS must be plain token counts"
   done
-  tmp="$(mktemp)"
-  cat > "$tmp" <<EOF
+  ct_push_stdin /root/.claude/settings.json 600 <<EOF || return 1
 {
   "env": {
     "ANTHROPIC_BASE_URL": "$base",
@@ -669,8 +701,6 @@ profile_deepseek_credentials() {
   }
 }
 EOF
-  ct_push_file "$tmp" /root/.claude/settings.json 600 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.claude/settings.json env; $model / $small via $base)"
   deepseek_key_check "$key"
 }
@@ -747,11 +777,17 @@ profile_vibedeepseek_credential_paths() { profile_mistral_credential_paths; }
 # /root/.vibe/.env, as the mistral profile does. Without that key Vibe would
 # start on Mistral and ask for a Mistral sign-in, so its absence is an error.
 profile_vibedeepseek_credentials() {
-  [ -n "$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")" ] \
-    || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
+  local ds mk
+  ds="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
+  mk="$(secrets_get MISTRAL_API_KEY "$SECRETS_FILE")"
+  [ -n "$ds" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
+  [[ "$ds" =~ ^[A-Za-z0-9_.-]+$ ]] \
+    || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  [ -z "$mk" ] || [[ "$mk" =~ ^[A-Za-z0-9_.-]+$ ]] \
+    || die "MISTRAL_API_KEY in $SECRETS_FILE has characters a key never contains"
   ct_push_file "$SECRETS_FILE" /root/.vibe/.env 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.vibe/.env)"
-  deepseek_key_check "$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
+  deepseek_key_check "$ds"
   # the models are config.toml settings, which the policy step writes; with
   # AGENT_HARDEN=off it never runs, so they are written here
   [ "$AGENT_HARDEN" = on ] || profile_mistral_config deepseek
@@ -971,16 +1007,20 @@ CT_ENV=(env -i HOME=/root USER=root LOGNAME=root SHELL=/bin/bash TERM=dumb
   LANG=C.UTF-8 PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin)
 ct_run() { ct_attach "$CTID" "${CT_ENV[@]}" "$@"; }
 
-# Copy a host file into the CT as root:root with the given mode, creating
-# the destination directory. Streams the file through `pct exec` (stdin)
+# Stream stdin into a file inside the CT as root:root with the given mode,
+# creating the destination directory. Streams through `lxc-attach` (stdin)
 # rather than `pct push`: push takes the CT's config lock, which Proxmox
 # holds for the whole Start task — post-start hook included — so a push
-# from GUI-Start provisioning times out. exec goes straight to lxc-attach.
-# The file is created under umask 077 and only then given its final mode,
-# so a secret is never briefly world-readable.
-ct_push_file() {   # $1 = host src, $2 = CT dest path, $3 = octal mode
+# from GUI-Start provisioning times out. The file is created under umask
+# 077 and only then given its final mode, so a secret is never briefly
+# world-readable, and never touches host /tmp.
+ct_push_stdin() {   # $1 = CT dest path, $2 = octal mode (content on stdin)
   ct_run sh -c 'umask 077 && mkdir -p "$(dirname "$1")" && cat > "$1" && chown root:root "$1" && chmod "$2" "$1"' \
-    sh "$2" "$3" < "$1"
+    sh "$1" "$2"
+}
+
+ct_push_file() {   # $1 = host src, $2 = CT dest path, $3 = octal mode
+  ct_push_stdin "$2" "$3" < "$1"
 }
 
 template_auto() {
@@ -1320,13 +1360,21 @@ work_guard() {   # $1 = teardown label (up|down|purge|pre-stop); fail-closed
 # on $CTID by design or by operator error — aborts loudly instead of being
 # destroyed. Pre-tagging sandboxes are recognized (and healed) only when
 # they also carry this script's managed hookscript.
+# Proxmox separates CT tags with semicolons (and accepts commas or spaces).
+# Exact literal match: grep -w treats '-' as a word boundary, so a tag like
+# 'not-ai-sandbox' or 'ai-sandbox-prod' would wrongly match 'ai-sandbox'.
+ct_has_tag() {   # $1 = tags string, $2 = exact tag
+  local norm="${1//,/;}"; norm="${norm// /;}"
+  [[ ";${norm};" == *";${2};"* ]]
+}
+
 guard_ct() {
   ct_exists || return 0
   local cfg hostname tags
   cfg="$(ct_conf "$CTID")"
   hostname="$(echo "$cfg" | awk '/^hostname:/ {print $2}')"
   tags="$(echo "$cfg" | awk '/^tags:/ {print $2}')"
-  if [ "$hostname" = "$CTHOST" ] && echo "$tags" | grep -qw "$SANDBOX_TAG"; then
+  if [ "$hostname" = "$CTHOST" ] && ct_has_tag "$tags" "$SANDBOX_TAG"; then
     return 0
   fi
   # legacy sandbox from before tagging: our hostname AND our hookscript
@@ -2054,13 +2102,16 @@ EOF
 # Re-inject the agent's permanent credential store into the fresh CT, in
 # whatever form its profile wants (env file, settings, token file...).
 inject_credentials() {
-  if [ ! -f "$SECRETS_FILE" ]; then
+  [ ! -L "$SECRETS_FILE" ] || die "refusing $SECRETS_FILE: a symlink"
+  if [ ! -e "$SECRETS_FILE" ]; then
     echo "warning: no credential store at $SECRETS_FILE - $PROFILE_LABEL will need its own sign-in" >&2
     if declare -F "profile_${AGENT}_credentials_hint" >/dev/null; then
       "profile_${AGENT}_credentials_hint" >&2
     fi
     return 0
   fi
+  [ -f "$SECRETS_FILE" ] || die "refusing $SECRETS_FILE: not a regular file"
+  require_root_safe "$SECRETS_FILE"
   [ "$(stat -c %a "$SECRETS_FILE")" = "600" ] || chmod 600 "$SECRETS_FILE"
   "profile_${AGENT}_credentials" || die "failed to inject credentials for $PROFILE_LABEL"
 }
@@ -2260,6 +2311,9 @@ golden_leak_check() {
 report_bake_failure() {
   local rc=$?
   [ "$rc" -eq 0 ] && return 0
+  if ct_exists && ct_running; then
+    pct stop "$CTID" >/dev/null 2>&1 || true
+  fi
   echo "bake: FAILED (exit $rc) - CT $CTID was not templated; the current golden$(c="$(golden_current)"; [ -n "$c" ] && echo " (CT $c)") is unchanged. Read the output above, then re-run: $0 bake"
 }
 

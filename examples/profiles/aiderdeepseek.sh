@@ -55,23 +55,20 @@ profile_aiderdeepseek_verify() { echo "aider --version"; }
 # the edit format. Aider puts the key in its environment, so the shell
 # commands it runs can read it.
 profile_aiderdeepseek_credentials() {
-  local key model tmp
+  local key model
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
   [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
   model="${AIDER_MODEL:-deepseek-v4-pro}"
   model="${model#deepseek/}"   # accept Aider's own spelling, deepseek/<model>
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid AIDER_MODEL '$model' (expected a model id such as deepseek-flash)"
-  tmp="$(mktemp)"
-  cat > "$tmp" <<YAML
+  ct_push_stdin /root/.aider.conf.yml 600 <<YAML || return 1
 model: deepseek/$model
 weak-model: deepseek/deepseek-flash
 edit-format: diff
 api-key:
   - deepseek=$key
 YAML
-  ct_push_file "$tmp" /root/.aider.conf.yml 600 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.aider.conf.yml; deepseek/$model via the built-in DeepSeek provider)"
   if declare -F deepseek_key_check >/dev/null; then deepseek_key_check "$key"; fi
 }

@@ -67,7 +67,7 @@ profile_codexdeepseek_verify() { echo "codex --version"; }
 # the catalog out of it; the script itself is never run. If that fails,
 # config.toml leaves the catalog out and Codex uses generic settings.
 profile_codexdeepseek_credentials() {
-  local key model tmp catalog=""
+  local key model catalog=""
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
   [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
@@ -75,7 +75,6 @@ profile_codexdeepseek_credentials() {
   # a plain model id, so a config value can never break out of the TOML string
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid CODEX_MODEL '$model' (expected a model id such as deepseek-flash)"
   if profile_codexdeepseek_catalog; then catalog=/root/.codex/models.json; fi
-  tmp="$(mktemp)"
   {
     echo "# ai-sandbox: managed by ai-sandbox.sh (codexdeepseek drop-in profile); rewritten at every spawn"
     printf 'model = "%s"\n' "$model"
@@ -91,9 +90,7 @@ profile_codexdeepseek_credentials() {
     echo 'base_url = "https://api.deepseek.com/"'
     echo 'wire_api = "responses"'
     printf 'experimental_bearer_token = "%s"\n' "$key"
-  } > "$tmp"
-  ct_push_file "$tmp" /root/.codex/config.toml 600 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
+  } | ct_push_stdin /root/.codex/config.toml 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.codex/config.toml; $model via the DeepSeek Responses API${catalog:+, with the DeepSeek model catalog})"
   # say now if DeepSeek refuses the key (skipped on an ai-sandbox.sh older
   # than its key check)
