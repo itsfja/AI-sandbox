@@ -1603,7 +1603,7 @@ check_sh "built-in claude accepts base64-style secret chars (+/=) (#59)" '[ $rc 
 for badkey in 'sk-bad:key' 'sk-bad@key'; do
   printf 'ANTHROPIC_API_KEY=%s\n' "$badkey" > "$T/state/claude/secrets.env"
   out="$(run FORCE=1 RESCUE=0 "$S" up claude 2>&1)"; rc=$?
-  check_sh "built-in claude rejects secret '$badkey' (#59)" '[ $rc -ne 0 ] && grep -q "has characters a key never contains" <<<"$out"'
+  check_sh "built-in claude rejects secret '$badkey' (#59)" '[ $rc -ne 0 ] && grep -q "has characters a key or token never contains" <<<"$out"'
 done
 PD="$T/state/profiles"
 dropin codex < "$EXAMPLE"
