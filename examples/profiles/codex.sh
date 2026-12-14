@@ -47,7 +47,7 @@ profile_codex_credentials() {
   local key
   key="$(secrets_get OPENAI_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no OPENAI_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_-]+$ ]] || die "OPENAI_API_KEY in $SECRETS_FILE has characters a key never contains"
+  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "OPENAI_API_KEY in $SECRETS_FILE has characters a key never contains"
   printf '%s\n' "$key" | ct_run codex login --with-api-key >/dev/null \
     || die "codex login --with-api-key failed in CT $CTID"
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.codex/auth.json via codex login)"

@@ -170,8 +170,8 @@ remote_secret() {   # $1 = agent, $2 = NAME; value = first line of stdin
   [ -n "$val" ] || die "empty value; nothing changed"
   [ "${#val}" -le "$MAX_SECRET_BYTES" ] || die "value longer than $MAX_SECRET_BYTES bytes; nothing changed"
   # credentials are tokens: refuse anything that could break a KEY=value
-  # line or smuggle shell syntax into a profile that is careless with it
-  [[ "$val" =~ ^[A-Za-z0-9_.:/+=@-]+$ ]] || die "value has characters a key never contains; nothing changed"
+  # line, JSON/TOML/YAML config, or smuggle shell syntax into a profile
+  [[ "$val" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "value has characters a key never contains; nothing changed"
   file="$(secrets_file_for "$agent")"
   dir="$(dirname "$file")"
   umask 077
@@ -326,18 +326,19 @@ rewrite_auth_keys() {   # $1 = ERE of lines to drop, $2 = optional line to appen
 }
 
 install_key() {   # $1 = optional file holding the public key; else stdin
-  local line type blob entry others
+  local line type blob blob_re entry others
   if [ -n "${1:-}" ]; then IFS= read -r line < "$1" || true; else IFS= read -r line || true; fi
   line="${line%$'\r'}"
   [[ "$line" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+([A-Za-z0-9+/]+=*)([[:space:]].*)?$ ]] \
     || die "not an OpenSSH public key line (expected e.g. 'ssh-ed25519 AAAA... comment')"
   type="${BASH_REMATCH[1]}"; blob="${BASH_REMATCH[2]}"
+  blob_re="${blob//+/\\+}"
   [[ "$SELF" =~ ^[A-Za-z0-9_./-]+$ ]] || die "refusing: this script's path ($SELF) has characters unsafe in authorized_keys"
   ensure_auth_keys
   # a line for this key that is not our restricted entry lets it log in
   # some other way (a full root shell, or other options); restricting it
   # here would silently cut that access off
-  others="$(grep_ok -F -- " $blob" "$AUTH_KEYS")" || die "could not read $AUTH_KEYS"
+  others="$(grep_ok -E -- "[[:space:]]${blob_re}([[:space:]]|\$)" "$AUTH_KEYS")" || die "could not read $AUTH_KEYS"
   if [ -n "$others" ] && grep -vqE -- "$(restricted_re "$blob")" <<<"$others"; then
     die "this key already has other access in $AUTH_KEYS (e.g. a full root login); generate a dedicated key for the desktop (ai-sandbox.ps1 init does)"
   fi

@@ -58,7 +58,7 @@ profile_aiderdeepseek_credentials() {
   local key model
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
   model="${AIDER_MODEL:-deepseek-v4-pro}"
   model="${model#deepseek/}"   # accept Aider's own spelling, deepseek/<model>
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid AIDER_MODEL '$model' (expected a model id such as deepseek-flash)"

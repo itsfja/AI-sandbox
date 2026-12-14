@@ -77,6 +77,7 @@ if (-not (Get-Command code -ErrorAction SilentlyContinue)) {
 if (-not $PveHost) {
   Die "PVE_HOST is not set, e.g. `$env:PVE_HOST = 'root@192.168.3.188'; .\vscode-connect.ps1 (transient: this window only)`n  or make it permanent: [Environment]::SetEnvironmentVariable('PVE_HOST', 'root@192.168.3.188', 'User'), then open a new window"
 }
+if ($PveHost -match '^-' -or $PveHost -match '\s') { Die "invalid PVE_HOST '$PveHost'" }
 
 # --- fast path: alias already works, with a pinned host key -------------
 if ((Test-PinnedEntry) -and (Probe)) { Launch }
@@ -98,7 +99,7 @@ if (Test-Path $pinnedPub) {
 
 # one call: the sandbox's IP, the SSH host key the host read from inside
 # the container, and the public half of the sandbox key
-$lines = ssh @PveOpts $PveHost "$PveScript sshinfo $Agent"
+$lines = ssh @PveOpts -- $PveHost "$PveScript sshinfo $Agent"
 if ($LASTEXITCODE -ne 0) { Die "could not get the $Agent sandbox's address and host key from $PveHost (output above). Not running? Run '$PveScript up $Agent' on the Proxmox host. A host script older than 'sshinfo'? Update it there (git pull)." }
 $info = @{}
 foreach ($line in $lines) {
@@ -121,11 +122,12 @@ if (-not $fetch -and $info['userkey']) {
   }
 }
 if ($fetch) {
-  scp -q @PveOpts "${PveHost}:$PveKey" $KeyFile
+  # pre-create and lock ACLs before scp writes the private key
+  if (-not (Test-Path $KeyFile)) { [IO.File]::WriteAllText($KeyFile, '') }
+  $aclOut = icacls $KeyFile /inheritance:r /grant:r "$($env:USERNAME):F" 2>&1
+  if ($LASTEXITCODE -ne 0) { Die "could not lock permissions on ${KeyFile}: $aclOut" }
+  scp -q @PveOpts -- "${PveHost}:$PveKey" $KeyFile
   if ($LASTEXITCODE -ne 0) { Die "could not fetch the sandbox key from ${PveHost}:$PveKey" }
-  # private key readable by this user only (Windows OpenSSH checks ACLs)
-  icacls $KeyFile /inheritance:r 2>$null | Out-Null
-  icacls $KeyFile /grant:r "$($env:USERNAME):F" 2>$null | Out-Null
   Note "sandbox key saved at $KeyFile (rebuilds reuse it)."
 }
 # the host key the Proxmox host read from the container, for this alias only

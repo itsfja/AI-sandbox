@@ -2,8 +2,8 @@
 # ============================================================================
 # ai-sandbox.sh — single-use, rebuild-on-demand LXC sandboxes for AI coding
 #                 agents on Proxmox VE (Mistral Vibe, Claude Code, Gemini CLI,
-#                 Claude Code on DeepSeek, and any other agent as a drop-in
-#                 profile)
+#                 Claude Code on DeepSeek, Mistral Vibe on DeepSeek, and any
+#                 other agent as a drop-in profile)
 #
 # Usage:  ai-sandbox.sh <command> [agent]        (or AGENT=<agent> in env)
 #
@@ -319,7 +319,8 @@ apply_defaults() {
 }
 
 # --------------------------- agent profiles ----------------------------------
-# A profile is five functions named profile_<agent>_<part>:
+# A profile is six functions named profile_<agent>_<part> (plus optional
+# credentials_hint):
 #   meta          set PROFILE_CTID, PROFILE_LABEL, PROFILE_VSCODE_EXT
 #   install       print a bash snippet that installs the CLI (runs in the CT
 #                 as root, after the base toolchain; /root/.local/bin is on PATH)
@@ -360,9 +361,9 @@ profile_mistral_credentials() {
   local mk ds
   mk="$(secrets_get MISTRAL_API_KEY "$SECRETS_FILE")"
   ds="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
-  [ -z "$mk" ] || [[ "$mk" =~ ^[A-Za-z0-9_.-]+$ ]] \
+  [ -z "$mk" ] || [[ "$mk" =~ ^[A-Za-z0-9_.+/=-]+$ ]] \
     || die "MISTRAL_API_KEY in $SECRETS_FILE has characters a key never contains"
-  [ -z "$ds" ] || [[ "$ds" =~ ^[A-Za-z0-9_.-]+$ ]] \
+  [ -z "$ds" ] || [[ "$ds" =~ ^[A-Za-z0-9_.+/=-]+$ ]] \
     || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
   ct_push_file "$SECRETS_FILE" /root/.vibe/.env 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.vibe/.env)"
@@ -488,7 +489,7 @@ profile_claude_credentials() {
   fi
   for key in ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN; do
     val="$(secrets_get "$key" "$SECRETS_FILE")"
-    [ -z "$val" ] || [[ "$val" =~ ^[A-Za-z0-9_.-]+$ ]] \
+    [ -z "$val" ] || [[ "$val" =~ ^[A-Za-z0-9_.+/=-]+$ ]] \
       || die "$key in $SECRETS_FILE has characters a key or token never contains"
   done
   {
@@ -574,7 +575,7 @@ profile_gemini_credentials() {
   local key
   key="$(secrets_get GEMINI_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no GEMINI_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "GEMINI_API_KEY in $SECRETS_FILE has characters a key never contains"
+  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "GEMINI_API_KEY in $SECRETS_FILE has characters a key never contains"
   printf 'GEMINI_API_KEY=%s\n' "$key" \
     | ct_push_stdin /root/.gemini/.env 600 || return 1
   printf '{\n  "security": { "auth": { "selectedType": "gemini-api-key" } }\n}\n' \
@@ -668,7 +669,7 @@ profile_deepseek_credentials() {
   local base="https://api.deepseek.com/anthropic" key model small v
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
   model="${DEEPSEEK_MODEL:-deepseek-v4-pro}"
   small="${DEEPSEEK_SMALL_MODEL:-deepseek-flash}"
   # Claude Code has no metadata for a non-Anthropic model ID, so it warns that
@@ -781,9 +782,9 @@ profile_vibedeepseek_credentials() {
   ds="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   mk="$(secrets_get MISTRAL_API_KEY "$SECRETS_FILE")"
   [ -n "$ds" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$ds" =~ ^[A-Za-z0-9_.-]+$ ]] \
+  [[ "$ds" =~ ^[A-Za-z0-9_.+/=-]+$ ]] \
     || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
-  [ -z "$mk" ] || [[ "$mk" =~ ^[A-Za-z0-9_.-]+$ ]] \
+  [ -z "$mk" ] || [[ "$mk" =~ ^[A-Za-z0-9_.+/=-]+$ ]] \
     || die "MISTRAL_API_KEY in $SECRETS_FILE has characters a key never contains"
   ct_push_file "$SECRETS_FILE" /root/.vibe/.env 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.vibe/.env)"
@@ -1417,7 +1418,8 @@ validate_on_off() {   # $1 = var name, $2 = value
 }
 
 validate_cidr_or_ip() {   # $1 = token; strict IPv4/IPv6 or CIDR validation (blocks .fw rule injection)
-  local token="$1" addr prefix o1 o2 o3 o4
+  local token="$1" addr prefix o left right g count=0
+  local -a groups=()
   # Full-string regex (rejects newlines, whitespace, comments, and metacharacters)
   [[ "$token" =~ ^[0-9A-Fa-f.:/]+$ ]] || return 1
   if [[ "$token" == *.* ]]; then
@@ -1425,32 +1427,50 @@ validate_cidr_or_ip() {   # $1 = token; strict IPv4/IPv6 or CIDR validation (blo
     if [[ "$token" == */* ]]; then
       addr="${token%%/*}"
       prefix="${token#*/}"
-      [[ "$prefix" =~ ^[0-9]{1,2}$ ]] && [ "$prefix" -ge 0 ] && [ "$prefix" -le 32 ] || return 1
+      [[ "$prefix" =~ ^(0|[1-9][0-9]?)$ ]] && [ "$prefix" -le 32 ] || return 1
     else
       addr="$token"
     fi
     [[ "$addr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
-    o1="${BASH_REMATCH[1]}"; o2="${BASH_REMATCH[2]}"
-    o3="${BASH_REMATCH[3]}"; o4="${BASH_REMATCH[4]}"
-    [ "$o1" -le 255 ] && [ "$o2" -le 255 ] && [ "$o3" -le 255 ] && [ "$o4" -le 255 ] || return 1
+    for o in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; do
+      [[ "$o" =~ ^(0|[1-9][0-9]{0,2})$ ]] && [ "$o" -le 255 ] || return 1
+    done
     return 0
   elif [[ "$token" == *:* ]]; then
     # IPv6 or IPv6/prefix
     if [[ "$token" == */* ]]; then
       addr="${token%%/*}"
       prefix="${token#*/}"
-      [[ "$prefix" =~ ^[0-9]{1,3}$ ]] && [ "$prefix" -ge 0 ] && [ "$prefix" -le 128 ] || return 1
+      [[ "$prefix" =~ ^(0|[1-9][0-9]{0,2})$ ]] && [ "$prefix" -le 128 ] || return 1
     else
       addr="$token"
     fi
-    # Require valid hex groups (1-4 hex digits), no :::, at most one ::, not bare ":"
+    # Require valid hex groups (1-4 hex digits), no :::, at most one ::,
+    # no leading/trailing single ':', and exact group bounds (8 without ::, <=7 with ::)
     [[ "$addr" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
-    [ "$addr" != ":" ] || return 1
     [[ "$addr" != *:::* ]] || return 1
-    local stripped="${addr/::/}"
-    [[ "$stripped" != *::* ]] || return 1
-    [[ "$addr" =~ [0-9A-Fa-f] ]] || [ "$addr" = "::" ] || return 1
-    [[ ! "$addr" =~ [0-9A-Fa-f]{5} ]] || return 1
+    [[ ! "$addr" =~ ^:([^:]|$) ]] || return 1
+    [[ ! "$addr" =~ (^|[^:]):$ ]] || return 1
+    if [[ "$addr" == *::* ]]; then
+      left="${addr%%::*}"
+      right="${addr#*::}"
+      [[ "$right" != *::* ]] || return 1
+      for o in "$left" "$right"; do
+        [ -n "$o" ] || continue
+        IFS=':' read -r -a groups <<<"$o"
+        for g in "${groups[@]}"; do
+          [[ "$g" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+          count=$((count + 1))
+        done
+      done
+      [ "$count" -le 7 ] || return 1
+    else
+      IFS=':' read -r -a groups <<<"$addr"
+      [ "${#groups[@]}" -eq 8 ] || return 1
+      for g in "${groups[@]}"; do
+        [[ "$g" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+      done
+    fi
     return 0
   fi
   return 1
@@ -1879,6 +1899,7 @@ systemctl is-active --quiet ssh' \
 # a full build, is re-parked onto the new golden: a stub holds nothing, and
 # moving it frees the old golden slot for the next bake.
 cmd_refresh_stub() {
+  [ "$MODE" != rebuild ] || return 0
   exec 9>"$LOCK_FILE"
   flock -n 9 || { echo "refresh: $AGENT is busy - its stub moves at its next park"; return 0; }
   stub_is_pristine || return 0
@@ -2501,12 +2522,12 @@ print_golden_summary() {   # one line per golden slot that exists, for `status`
 # --------------------------- subcommands ------------------------------------
 cmd_up() {
   self_check up "$AGENT"
+  [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
   lock_or_die
   validate_hardening_config
   # AUTO REBUILD: never resume — tear down any prior sandbox first
   destroy_sandbox
 
-  [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
   shared_setup
 
   echo "building $AGENT sandbox (CT $CTID, $PROFILE_LABEL) ..."
@@ -2532,8 +2553,8 @@ cmd_up() {
 }
 
 cmd_down() {
-  lock_or_die
   [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
+  lock_or_die
   validate_hardening_config
   work_guard down || die "work guard: refusing to park CT $CTID"
   park_sandbox
@@ -2542,6 +2563,7 @@ cmd_down() {
 }
 
 cmd_purge() {
+  [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
   lock_or_die
   work_guard purge || die "work guard: refusing to purge CT $CTID"
   ct_running && pct stop "$CTID"
@@ -2559,8 +2581,8 @@ cmd_purge() {
 # Honest cost: the private key then also exists in $EXPORT_DIR and on the
 # desktop — delete the export dir after fetching the tarball.
 cmd_export() {
-  lock_or_die
   [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
+  lock_or_die
   ct_running || die "sandbox not running; run 'up' first (export embeds the current IP)"
   [ -n "$SSH_KEY_FILE" ] || die "export needs the managed keypair; SSH_PUBKEY-override keys live outside this script"
   local ip mac hostip
@@ -2831,7 +2853,7 @@ cmd_status() {
 # Every ai-sandbox CT on this node, whichever agent and CTID.
 cmd_status_all() {
   local vmid host state ip ready found=0
-  printf '%-10s %-6s %-8s %-15s %s\n' AGENT CTID STATE IP PROVISIONED
+  printf '%-17s %-6s %-8s %-15s %s\n' AGENT CTID STATE IP PROVISIONED
   for vmid in $(ct_list); do
     host="$(ct_conf "$vmid" | awk '/^hostname:/ {print $2}')"
     case "$host" in ai-sandbox-golden) continue ;; ai-sandbox-?*) ;; *) continue ;; esac
@@ -2844,7 +2866,7 @@ cmd_status_all() {
       ready="NO"
       [ "$(cat "${STATE_DIR}/${host#ai-sandbox-}/provisioned" 2>/dev/null)" = "$vmid" ] && ready="yes"
     fi
-    printf '%-10s %-6s %-8s %-15s %s\n' "${host#ai-sandbox-}" "$vmid" "${state:-?}" "${ip:--}" "$ready"
+    printf '%-17s %-6s %-8s %-15s %s\n' "${host#ai-sandbox-}" "$vmid" "${state:-?}" "${ip:--}" "$ready"
   done
   [ "$found" = 1 ] || echo "(no ai-sandbox CTs on this node)"
   print_golden_summary
@@ -2853,7 +2875,7 @@ cmd_status_all() {
 cmd_agents() {
   local a
   for a in $(list_profiles); do
-    ( "profile_${a}_meta"; printf '%-10s CT %-6s %s\n' "$a" "$PROFILE_CTID" "$PROFILE_LABEL" )
+    ( "profile_${a}_meta"; printf '%-17s CT %-6s %s\n' "$a" "$PROFILE_CTID" "$PROFILE_LABEL" )
   done
 }
 
