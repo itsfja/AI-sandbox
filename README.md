@@ -19,10 +19,35 @@ and that several agents can run side by side.
 | Claude Code | `claude` | available |
 | Gemini CLI | `gemini` | available |
 | Claude Code on DeepSeek | `deepseek` | available |
-| anything else (examples: OpenAI Codex CLI, OpenCode on DeepSeek) | drop-in profile | available (see [Writing a profile](#writing-a-profile)) |
+| Mistral Vibe on DeepSeek | `vibedeepseek` | available |
+| anything else (examples: OpenAI Codex CLI, OpenCode, Crush, Copilot, Qwen Code, Cline, Aider, Goose) | drop-in profile | available (see [Writing a profile](#writing-a-profile)) |
 
 See [Roadmap](#roadmap) for what is coming and the design decisions behind it.
 For day-to-day commands on one page, see [cheatsheet.md](cheatsheet.md).
+
+## Contents
+
+- [Design](#design)
+- [Requirements](#requirements)
+- [Quick start (step by step)](#quick-start-step-by-step)
+- [Agents](#agents) ([Writing a profile](#writing-a-profile))
+- [Configuration](#configuration)
+- [Golden template (bake)](#golden-template-bake)
+- [Driving it from your desktop (restricted key)](#driving-it-from-your-desktop-restricted-key)
+- [From your desktop (export)](#from-your-desktop-export)
+- [Coding from the sandbox in VS Code (Remote-SSH)](#coding-from-the-sandbox-in-vs-code-remote-ssh)
+- [GUI-driven lifecycle (Proxmox right-click)](#gui-driven-lifecycle-proxmox-right-click)
+- [Ownership guard](#ownership-guard)
+- [Connector & egress hardening](#connector--egress-hardening)
+- [Subcommands](#subcommands)
+- [Self-check and update](#self-check-and-update)
+- [Credentials (rotation and revocation)](#credentials-rotation-and-revocation)
+- [Provisioning hooks](#provisioning-hooks)
+- [Auto-rebuild on host boot (optional)](#auto-rebuild-on-host-boot-optional)
+- [Troubleshooting](#troubleshooting)
+- [Tests](#tests)
+- [Roadmap](#roadmap)
+- [Security notes](#security-notes)
 
 ## Design
 
@@ -31,7 +56,7 @@ For day-to-day commands on one page, see [cheatsheet.md](cheatsheet.md).
   rebuilds from the template, so every session starts clean.
 - **One instance per agent** — each agent has its own CTID, hostname
   (`ai-sandbox-<agent>`), MAC, credential store, and lock, so a Mistral
-  sandbox and (later) a Claude sandbox can run at the same time without
+  sandbox and a Claude sandbox can run at the same time without
   touching each other. One SSH keypair serves every instance.
 - **Profiles** — everything agent-specific (CLI install, version check,
   credential injection, default-deny policy config, VS Code extension ID)
@@ -1193,7 +1218,7 @@ revoke at the provider at any time; to rotate locally, edit the host
 file — the next rebuild picks it up. Use a credential dedicated to the
 sandbox so revoking it never disturbs your other usage.
 
-Both kinds of credential will be supported as profiles land: pay-per-use
+Both kinds of credential are supported: pay-per-use
 **API keys**, and reusable **subscription tokens** where a provider
 offers one. Interactive sign-ins are never baked into an image, so they
 would be lost at every rebuild; a token in `secrets.env` is the way to

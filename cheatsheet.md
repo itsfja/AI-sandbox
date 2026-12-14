@@ -129,7 +129,7 @@ Don't `ssh-add` the desktop key (`~\.ssh\ai-sandbox-pve`): a plain
 | --- | --- |
 | `cd /root/AI-sandbox && git pull` | update everything (only once `main`'s CI is green); then `git pull` in `$HOME\AI-sandbox` on the desktop |
 | `/root/ai-sandbox.sh agents` | list the agents |
-| `/root/ai-sandbox.sh status` | every sandbox: state, IP, firewall |
+| `/root/ai-sandbox.sh status` | every sandbox: state, IP, provisioned (`status <agent>` adds firewall) |
 | `/root/ai-sandbox.sh up <agent>` / `down <agent>` | same as from the desktop |
 | `/root/ai-sandbox.sh purge <agent>` | remove a sandbox completely |
 | `/root/ai-sandbox-remote.sh list-keys` | show the desktop keys |

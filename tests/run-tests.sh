@@ -1574,6 +1574,72 @@ check_sh "bake failing golden_leak_check leaves build CT stopped (#56)" '[ $rc -
 out="$(run STORAGE_CFG="$T/storage.cfg" MOCK_PROVISION_FAIL=1 "$S" bake 2>&1)"; rc=$?
 check_sh "bake failing provisioning leaves build CT stopped (#56)" '[ $rc -ne 0 ] && [ -f "$T/conf/1048.conf" ] && [ ! -e "$T/run/1048" ] && ! grep -q "^template: 1$" "$T/conf/1048.conf"'
 
+echo "== wave 3: refresh-stub MODE=rebuild (#57), CIDR/IP validation (#58), secret chars (#59), EUID/column alignment (#61)"
+fresh
+# #57: MODE=rebuild agent's pristine stub is not re-parked onto the golden during bake
+printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n\tcontent rootdir,images\n' > "$T/storage.cfg"
+mkdir -p "$T/state/mistral"
+printf 'MODE=rebuild\n' > "$T/state/mistral/config.env"; chmod 600 "$T/state/mistral/config.env"
+run STORAGE_CFG="$T/storage.cfg" "$S" up mistral >/dev/null 2>&1
+run STORAGE_CFG="$T/storage.cfg" FORCE=1 RESCUE=0 "$S" down mistral >/dev/null 2>&1
+out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
+check_sh "bake skips re-parking a MODE=rebuild pristine stub onto the golden (#57)" '[ $rc -eq 0 ] && ! grep -q "refresh: re-parking the mistral stub" <<<"$out" && [ -z "$(origin_of 1051)" ] && [ -e "$T/state/mistral/pristine-stub" ]'
+
+# #58: validate_cidr_or_ip rejects leading-zero IPv4, malformed IPv6 colons/group counts, accepts valid full/compressed IPv6
+fresh
+for bad in 010.0.0.1 10.0.0.1/08 :1:2 1:2: 1:2:3 1:2:3:4:5:6:7:8:9 1:2:3:4:5:6:7::8 2001:db8::1/08; do
+  out="$(run EGRESS_DENY="$bad" "$S" up mistral 2>&1)"; rc=$?
+  check_sh "validate_cidr_or_ip rejects '$bad' (#58)" '[ $rc -ne 0 ] && grep -q "invalid IP/CIDR .* in EGRESS_DENY" <<<"$out"'
+done
+out="$(run EGRESS_DENY='2001:db8:0:0:0:0:0:1,::1/128,10.0.0.0/8' FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "validate_cidr_or_ip accepts valid 8-group IPv6, ::1/128, and clean IPv4 CIDR (#58)" '[ $rc -eq 0 ] && grep -q "OUT DROP -dest 2001:db8:0:0:0:0:0:1" "$T/fw/1051.fw" && grep -q "OUT DROP -dest ::1/128" "$T/fw/1051.fw"'
+
+# #59: unified secret character class accepts +/= and rejects : and @
+fresh
+mkdir -p "$T/state/claude"
+printf 'ANTHROPIC_API_KEY=sk-test.key+1/2=\n' > "$T/state/claude/secrets.env"; chmod 600 "$T/state/claude/secrets.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up claude 2>&1)"; rc=$?
+check_sh "built-in claude accepts base64-style secret chars (+/=) (#59)" '[ $rc -eq 0 ] && grep -q "sk-test.key+1/2=" "$T/ct/1052/root/.claude/settings.json"'
+for badkey in 'sk-bad:key' 'sk-bad@key'; do
+  printf 'ANTHROPIC_API_KEY=%s\n' "$badkey" > "$T/state/claude/secrets.env"
+  out="$(run FORCE=1 RESCUE=0 "$S" up claude 2>&1)"; rc=$?
+  check_sh "built-in claude rejects secret '$badkey' (#59)" '[ $rc -ne 0 ] && grep -q "has characters a key or token never contains" <<<"$out"'
+done
+PD="$T/state/profiles"
+dropin codex < "$EXAMPLE"
+mkdir -p "$T/state/codex"
+printf 'OPENAI_API_KEY=sk-test.key+1/2=\n' > "$T/state/codex/secrets.env"; chmod 600 "$T/state/codex/secrets.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up codex 2>&1)"; rc=$?
+check_sh "drop-in codex accepts base64-style secret chars (+/=) (#59)" '[ $rc -eq 0 ] && grep -q "credentials injected" <<<"$out"'
+printf 'OPENAI_API_KEY=sk-bad:key\n' > "$T/state/codex/secrets.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up codex 2>&1)"; rc=$?
+check_sh "drop-in codex rejects ':' in secret (#59)" '[ $rc -ne 0 ] && grep -q "has characters a key never contains" <<<"$out"'
+rm -f "$PD"/*.sh
+
+# #61: %-17s column alignment for long names and EUID check before lock_or_die (incl. purge)
+fresh
+PD="$T/state/profiles"
+dropin qwencodedeepseek < "$(cd "$HERE/../.." && pwd)/examples/profiles/qwencodedeepseek.sh"
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "agents aligns 12-char and 16-char names cleanly to %-17s (#61)" '[ $rc -eq 0 ] && grep -q "^vibedeepseek      CT 1057" <<<"$out" && grep -q "^qwencodedeepseek  CT 1061" <<<"$out"'
+mkdir -p "$T/conf"
+printf 'hostname: ai-sandbox-vibedeepseek\ntags: ai-sandbox\n' > "$T/conf/1057.conf"
+printf 'hostname: ai-sandbox-qwencodedeepseek\ntags: ai-sandbox\n' > "$T/conf/1061.conf"
+out="$(run "$S" status 2>&1)"; rc=$?
+check_sh "status aligns 12-char and 16-char names cleanly to %-17s (#61)" '[ $rc -eq 0 ] && grep -q "^AGENT             CTID" <<<"$out" && grep -q "^vibedeepseek      1057" <<<"$out" && grep -q "^qwencodedeepseek  1061" <<<"$out"'
+rm -f "$PD"/*.sh
+if id -u nobody >/dev/null 2>&1; then
+  PUB="$(mktemp -d)"
+  chmod 755 "$PUB"
+  cp "$S" "$PUB/ai-sandbox.sh"; chmod 755 "$PUB/ai-sandbox.sh"
+  mkdir -p "$PUB/locked"; chmod 700 "$PUB/locked"
+  for verb in up down purge export; do
+    out="$(su -s /bin/bash nobody -c "STATE_DIR='$PUB/state' SHARED_LOCK='$PUB/locked/lock' bash '$PUB/ai-sandbox.sh' $verb mistral" 2>&1)"; rc=$?
+    check_sh "non-root '$verb' fails with root check before lock acquisition (#61)" '[ $rc -ne 0 ] && grep -q "must run as root on the Proxmox host" <<<"$out"'
+  done
+  rm -rf "$PUB"
+fi
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

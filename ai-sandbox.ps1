@@ -97,11 +97,16 @@ function Assert-Agent([string]$a) {
   if ($a -cnotmatch '^[a-z][a-z0-9]{0,15}$') { Die "give an agent name, e.g. '.\ai-sandbox.ps1 $Command deepseek' ('.\ai-sandbox.ps1 agents' lists them)" }
 }
 
+function Assert-PveHost([string]$h) {
+  if ($h -notmatch '^[A-Za-z0-9._][A-Za-z0-9._-]*@[A-Za-z0-9.:_-]+$') { Die "PVE_HOST must look like root@192.168.3.188" }
+}
+
 function Assert-Ready($s) {
   if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {
     Die "ssh not found; Settings > Apps > Optional Features > OpenSSH Client, then reopen the terminal"
   }
   if (-not $s.PVE_HOST) { Die "no Proxmox host set; run '.\ai-sandbox.ps1 init -PveHost root@<address>' first" }
+  Assert-PveHost $s.PVE_HOST
   if (-not (Test-Path $s.PVE_KEY)) { Die "desktop key $($s.PVE_KEY) not found; run '.\ai-sandbox.ps1 init' first" }
   if (Test-KeyInAgent $s) {
     Write-Host ("ai-sandbox: warning: $($s.PVE_KEY) is loaded in ssh-agent. A plain 'ssh $($s.PVE_HOST)' may then log in " +
@@ -128,7 +133,7 @@ function Test-KeyInAgent($s) {
 function PveArgs($s, [switch]$Tty) {
   $a = @('-i', $s.PVE_KEY, '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=10')
   if ($Tty) { $a += '-t' }
-  return $a + @($s.PVE_HOST)
+  return $a + @('--', $s.PVE_HOST)
 }
 
 # Verbs run through ai-sandbox-remote.sh on the host. Interactive calls
@@ -168,8 +173,8 @@ function Invoke-SshWithInput([string[]]$sshArgs, [string]$text) {
 
 function Lock-KeyFile([string]$path) {
   # private key readable by this user only (Windows OpenSSH checks ACLs)
-  icacls $path /inheritance:r 2>$null | Out-Null
-  icacls $path /grant:r "$($env:USERNAME):F" 2>$null | Out-Null
+  $out = icacls $path /inheritance:r /grant:r "$($env:USERNAME):F" 2>&1
+  if ($LASTEXITCODE -ne 0) { Die "could not lock permissions on ${path}: $out" }
 }
 
 # Blob (second field) of the public half of a private key file; '' when
@@ -237,8 +242,9 @@ function Update-SandboxEntry($s, [string]$agent, [switch]$Soft) {
   if ($fetch) {
     $key = (Get-PveOutput $s "key $agent") -join "`n"
     if ($key -notmatch 'PRIVATE KEY') { Die "the host did not return a private key" }
-    [IO.File]::WriteAllText($SandboxKey, $key + "`n")
+    if (-not (Test-Path $SandboxKey)) { [IO.File]::WriteAllText($SandboxKey, '') }
     Lock-KeyFile $SandboxKey
+    [IO.File]::WriteAllText($SandboxKey, $key + "`n")
     Note "sandbox key saved at $SandboxKey (rebuilds reuse it)"
   }
   $knownHosts = Join-Path $SshDir "$alias.known_hosts"
@@ -314,7 +320,7 @@ $s = Read-Settings
 switch ($Command) {
   'init' {
     if (-not $s.PVE_HOST) { Die "usage: .\ai-sandbox.ps1 init -PveHost root@<proxmox address>" }
-    if ($s.PVE_HOST -notmatch '^[A-Za-z0-9._-]+@[A-Za-z0-9.:_-]+$') { Die "PVE_HOST must look like root@192.168.3.188" }
+    Assert-PveHost $s.PVE_HOST
     if ($s.PVE_DIR -notmatch '^/[A-Za-z0-9._/-]*$') { Die "PVE_DIR must be an absolute path like /root" }
     if ($PveScript -and $PveScript -notmatch '^/[A-Za-z0-9._/-]+$') { Die "-PveScript must be an absolute path on the host, like /root/AI-sandbox/ai-sandbox.sh" }
     foreach ($tool in 'ssh', 'ssh-keygen') {
@@ -355,7 +361,7 @@ switch ($Command) {
     # This login needs a shell. If the desktop key (already pinned to the
     # dispatcher by an earlier init) is in ssh-agent, ssh would offer it
     # first, so then use only your identity files or a password.
-    $loginArgs = @($s.PVE_HOST, 'bash -s')
+    $loginArgs = @('--', $s.PVE_HOST, 'bash -s')
     if (Test-KeyInAgent $s) {
       Note "the desktop key is in ssh-agent; logging in with your identity files or password instead"
       $loginArgs = @('-o', 'IdentitiesOnly=yes') + $loginArgs
@@ -419,7 +425,7 @@ switch ($Command) {
     if ($plain) { $plain = $plain.Trim() }
     if (-not $plain) { Die "nothing entered; nothing changed" }
     # the host's rule, checked here too so a failed paste gets a useful message
-    if ($plain -cnotmatch '^[A-Za-z0-9_.:/+=@-]+$' -or $plain.Length -lt 8) {
+    if ($plain -cnotmatch '^[A-Za-z0-9_.+/=-]+$' -or $plain.Length -lt 8) {
       $n = $plain.Length
       $plain = $null
       Die ("that is not a key ($n character(s), or characters a key never contains); nothing changed.`n" +

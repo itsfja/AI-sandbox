@@ -70,7 +70,7 @@ profile_codexdeepseek_credentials() {
   local key model catalog=""
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
   model="${CODEX_MODEL:-deepseek-v4-pro}"
   # a plain model id, so a config value can never break out of the TOML string
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid CODEX_MODEL '$model' (expected a model id such as deepseek-flash)"

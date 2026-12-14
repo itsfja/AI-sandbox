@@ -68,6 +68,7 @@ command -v ssh  >/dev/null 2>&1 || die "ssh not found (install openssh-client)"
 command -v code >/dev/null 2>&1 || die "'code' CLI not found (in VS Code: Command Palette > 'Shell Command: Install code command in PATH')"
 [ -n "$PVE_HOST" ] || die "PVE_HOST is not set, e.g. PVE_HOST=root@192.168.3.188 bash vscode-connect.sh $AGENT (transient: that shell only)
   or make it permanent: add 'export PVE_HOST=root@192.168.3.188' to ~/.bashrc (macOS: ~/.zshrc)"
+[[ "$PVE_HOST" != -* && "$PVE_HOST" != *[[:space:]]* ]] || die "invalid PVE_HOST '$PVE_HOST'"
 case "$WORKSPACE" in /*) ;; *) WORKSPACE="/$WORKSPACE" ;; esac
 
 probe() { ssh "${SSH_OPTS[@]}" "$SSH_ALIAS" true >/dev/null 2>&1; }
@@ -91,7 +92,7 @@ fi
 # --- stale path: refresh from the host ---------------------------------
 note "refreshing the ssh entry for $SSH_ALIAS from $PVE_HOST (new IP or host key after a rebuild, or a first connect) ..."
 
-info="$(ssh "$PVE_HOST" "$PVE_SCRIPT sshinfo $AGENT")" \
+info="$(ssh -- "$PVE_HOST" "$PVE_SCRIPT sshinfo $AGENT")" \
   || die "could not get the $AGENT sandbox's address and host key from $PVE_HOST (output above). Not running? Run '$PVE_SCRIPT up $AGENT' on the Proxmox host. A host script older than 'sshinfo'? Update it there (git pull)."
 new_ip="$(sed -n 's/^ip=//p' <<<"$info" | head -n 1)"
 host_key="$(sed -n 's/^hostkey=//p' <<<"$info" | head -n 1)"
@@ -112,20 +113,21 @@ if [ "$fetch" = 0 ] && [ -n "$user_key" ] \
 fi
 if [ "$fetch" = 1 ]; then
   command -v scp >/dev/null 2>&1 || die "scp not found (install openssh-client)"
-  scp -q "$PVE_HOST:$PVE_KEY" "$KEY_FILE" || die "could not fetch the sandbox key from $PVE_HOST:$PVE_KEY"
+  scp -q -- "$PVE_HOST:$PVE_KEY" "$KEY_FILE" || die "could not fetch the sandbox key from $PVE_HOST:$PVE_KEY"
   chmod 600 "$KEY_FILE"
   note "sandbox key saved at $KEY_FILE (rebuilds reuse it)."
 fi
 # the host key the Proxmox host read from the container, for this alias only
 printf '%s %s\n' "$SSH_ALIAS" "$host_key" > "$SSH_DIR/$SSH_ALIAS.known_hosts"
 
-# Rewrite ONLY the managed block: drop the previous managed block and any
-# legacy unmarked 'Host <alias>' block left by the manual export flow,
-# keep every other host entry untouched, then append a fresh marked block.
+# Rewrite ONLY the managed block: drop any previous managed block for this
+# alias (written by this script or another) and any legacy unmarked
+# 'Host <alias>' block left by the manual export flow, keep every other
+# host entry untouched, then append a fresh marked block.
 tmp="$(mktemp)"
 if [ -f "$CONFIG_FILE" ]; then
-  awk -v begin="$MARK_BEGIN" -v end="$MARK_END" -v alias_re='^Host[ \t]+'"$SSH_ALIAS"'[ \t]*$' '
-    $0 == begin { inm = 1; next }
+  awk -v begin="# BEGIN $SSH_ALIAS (managed by " -v end="$MARK_END" -v alias_re='^Host[ \t]+'"$SSH_ALIAS"'[ \t]*$' '
+    index($0, begin) == 1 { inm = 1; next }
     $0 == end   { inm = 0; next }
     inm         { next }
     inl && $0 ~ /^(Host|Match)[ \t]/ { inl = 0 }   # end of legacy block

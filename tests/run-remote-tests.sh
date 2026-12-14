@@ -310,6 +310,30 @@ cp "$T/root/provision.sh" "$T/root/AI-sandbox/provision.sh"
 out="$(IS "$T/copy.sh" "$T/root/AI-sandbox/ai-sandbox.sh" 2>&1)"; rc=$?
 check_sh "  ...and links once the same provision.sh is beside the clone" '[ $rc -eq 0 ] && grep -q "^linked" <<<"$out"'
 
+echo "== wave 3: secret character class (#59), tab-delimited authorized_keys & vscode-connect.sh hygiene (#60)"
+fresh
+F="$T/state/claude/secrets.env"
+out="$(R "secret claude ANTHROPIC_API_KEY" "sk-test.key+1/2=" 2>&1)"; rc=$?
+check_sh "secret accepts unified base64-style characters (+/=) (#59)" '[ $rc -eq 0 ] && grep -qx "ANTHROPIC_API_KEY=sk-test.key+1/2=" "$F"'
+for badval in "sk-bad:key" "sk-bad@key"; do
+  out="$(R "secret claude ANTHROPIC_API_KEY" "$badval" 2>&1)"; rc=$?
+  check_sh "secret rejects '$badval' (#59)" '[ $rc -ne 0 ] && grep -q "has characters a key never contains" <<<"$out"'
+done
+printf 'ssh-ed25519\tAAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyForTestsOnlyNotARealKey0000000000\tadmin@desk\n' > "$T/home/.ssh/authorized_keys"
+out="$(L install-key <<<"$K" 2>&1)"; rc=$?
+check_sh "install-key refuses a tab-delimited existing key in authorized_keys (#60)" '[ $rc -ne 0 ] && grep -q "other access" <<<"$out" && ! grep -q "^restrict," "$T/home/.ssh/authorized_keys"'
+VSC="$(dirname "$SRC")/vscode-connect.sh"
+if [ -f "$VSC" ]; then
+  mkdir -p "$T/vbin"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$T/vbin/ssh"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$T/vbin/code"
+  chmod +x "$T/vbin/ssh" "$T/vbin/code"
+  out="$(PATH="$T/vbin:$PATH" HOME="$T/home" PVE_HOST="-oProxyCommand=evil" bash "$VSC" mistral 2>&1)"; rc=$?
+  check_sh "vscode-connect.sh rejects leading-dash PVE_HOST (#60)" '[ $rc -ne 0 ] && grep -q "invalid PVE_HOST" <<<"$out"'
+  out="$(PATH="$T/vbin:$PATH" HOME="$T/home" PVE_HOST="root@host extra" bash "$VSC" mistral 2>&1)"; rc=$?
+  check_sh "vscode-connect.sh rejects whitespace in PVE_HOST (#60)" '[ $rc -ne 0 ] && grep -q "invalid PVE_HOST" <<<"$out"'
+fi
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

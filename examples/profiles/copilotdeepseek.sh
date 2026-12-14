@@ -64,7 +64,7 @@ profile_copilotdeepseek_credentials() {
   local key model ctx out id ids=() i
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
   model="${COPILOT_MODEL:-deepseek-v4-pro}"
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid COPILOT_MODEL '$model' (expected a model id such as deepseek-flash)"
   ctx="${DEEPSEEK_CONTEXT_TOKENS:-1000000}"

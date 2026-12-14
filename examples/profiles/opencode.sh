@@ -75,7 +75,7 @@ profile_opencode_credentials() {
   lmodel="${LOCAL_LLM_MODEL:-local-model}"
   [ -n "$key" ] || [ -n "$url" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE (and no LOCAL_LLM_URL in config.env)"
   if [ -n "$key" ]; then
-    [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+    [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
     providers+=("$(cat <<EOF
     "deepseek": {
       "name": "DeepSeek",
