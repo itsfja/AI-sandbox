@@ -382,10 +382,10 @@ run "$S" up mistral >/dev/null 2>&1
 check "up prints the ssh shortcut" bash -c "grep -q 'or on this host: .* ssh mistral' <<<\"\$(cat)\"" < <(run "$S" up mistral 2>&1)
 : > "$T/calls.log"
 run "$S" ssh mistral uname -a >/dev/null 2>&1
-check "ssh <agent> uses the managed key, accept-new, and passes the command" grep -qx "ssh -i $T/state/ssh/ai-sandbox -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new root@192.168.3.77 uname -a" "$T/calls.log"
+check "ssh <agent> uses the managed key, accept-new, and passes the command" grep -qx "ssh -i $T/state/ssh/ai-sandbox -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -- root@192.168.3.77 uname -a" "$T/calls.log"
 : > "$T/calls.log"
 run AGENT=mistral "$S" ssh >/dev/null 2>&1
-check "ssh takes the agent from AGENT= too" grep -qx "ssh -i $T/state/ssh/ai-sandbox -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new root@192.168.3.77" "$T/calls.log"
+check "ssh takes the agent from AGENT= too" grep -qx "ssh -i $T/state/ssh/ai-sandbox -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -- root@192.168.3.77" "$T/calls.log"
 out="$(run "$S" 2>&1)"
 check "usage starts with the description, no shebang or rule lines" bash -c "head -n1 <<<\"\$1\" | grep -q '^ai-sandbox.sh ' && ! grep -qE '^#!|====' <<<\"\$1\"" _ "$out"
 check "usage lists ssh" grep -q '^  ssh     <agent>' <<<"$out"
