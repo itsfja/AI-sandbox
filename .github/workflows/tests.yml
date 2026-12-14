@@ -45,6 +45,9 @@ jobs:
         # as a normal user: the dispatcher drives a stub ai-sandbox.sh in a temp dir
         run: bash tests/run-remote-tests.sh
 
+      - name: Gemini proxy integration tests
+        run: node tests/test-gemini-proxy.mjs
+
       - name: PowerShell scripts parse and pass PSScriptAnalyzer (errors)
         shell: pwsh
         run: |

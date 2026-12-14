@@ -547,9 +547,15 @@ real="$(command -v gemini)"
 if [ "$real" != /usr/local/bin/gemini ]; then
   printf '%s\n' '#!/bin/sh' \
     '# ai-sandbox: GEMINI_API_KEY from ~/.gemini/.env, also in untrusted folders' \
-    'if [ -z "${GEMINI_API_KEY:-}" ] && [ -r "${HOME:-/root}/.gemini/.env" ]; then' \
-    '  GEMINI_API_KEY="$(sed -n "s/^GEMINI_API_KEY=//p" "${HOME:-/root}/.gemini/.env" | tail -n 1)"' \
-    '  export GEMINI_API_KEY' \
+    'if [ -r "${HOME:-/root}/.gemini/.env" ]; then' \
+    '  if [ -z "${GEMINI_API_KEY:-}" ]; then' \
+    '    GEMINI_API_KEY="$(sed -n "s/^GEMINI_API_KEY=//p" "${HOME:-/root}/.gemini/.env" | tail -n 1)"' \
+    '    [ -z "$GEMINI_API_KEY" ] || export GEMINI_API_KEY' \
+    '  fi' \
+    '  if [ -z "${GOOGLE_GEMINI_BASE_URL:-}" ]; then' \
+    '    GOOGLE_GEMINI_BASE_URL="$(sed -n "s/^GOOGLE_GEMINI_BASE_URL=//p" "${HOME:-/root}/.gemini/.env" | tail -n 1)"' \
+    '    [ -z "$GOOGLE_GEMINI_BASE_URL" ] || export GOOGLE_GEMINI_BASE_URL' \
+    '  fi' \
     'fi' \
     "exec $real \"\$@\"" > /usr/local/bin/gemini
   chmod 755 /usr/local/bin/gemini
