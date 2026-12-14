@@ -1334,6 +1334,41 @@ out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
 check_sh "bake includes clinedeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,clinedeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -qx "npm install -g --no-fund --no-audit cline" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.cline/data/settings/providers.json" ]'
 rm -f "$PD"/*.sh
 
+echo "== example drop-in: Aider on DeepSeek (aiderdeepseek)"
+fresh
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+dropin aiderdeepseek < "$(cd "$HERE/../.." && pwd)/examples/profiles/aiderdeepseek.sh"
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "the aiderdeepseek drop-in loads (CT 1063) beside the built-ins" '[ $rc -eq 0 ] && grep -q "aiderdeepseek *CT 1063 *Aider on DeepSeek" <<<"$out" && grep -q "deepseek *CT 1055" <<<"$out"'
+out="$(run "$S" up aiderdeepseek 2>&1)"; rc=$?
+check_sh "up aiderdeepseek without a key: exits 0 with the DeepSeek Platform hint" '[ $rc -eq 0 ] && grep -q "platform.deepseek.com/api_keys" <<<"$out"'
+mkdir -p "$T/state/aiderdeepseek"; printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/aiderdeepseek/secrets.env"; chmod 600 "$T/state/aiderdeepseek/secrets.env"
+: > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" up aiderdeepseek 2>&1)"; rc=$?
+check "up aiderdeepseek with a key exits 0" [ $rc -eq 0 ]
+[ $rc -eq 0 ] || echo "$out" | tail -8
+P="$T/ct/1063/root/provision-base.sh"
+check_sh "  ...own CT and hostname, uv and aider-chat with its own Python 3.12, verify" 'grep -q "^hostname: ai-sandbox-aiderdeepseek$" "$T/conf/1063.conf" && grep -q "https://astral.sh/uv/install.sh" "$P" && grep -q "uv tool install --no-cache --python 3.12 aider-chat$" "$P" && [ "$(tail -n1 "$P")" = "aider --version" ]'
+# shellcheck disable=SC2034  # used inside check_sh strings
+AY="$T/ct/1063/root/.aider.conf.yml"
+check_sh "  ...aider.conf.yml (600): deepseek-v4-pro in diff format, flash for commit messages, the key" '[ "$(stat -c %a "$AY")" = 600 ] && [ "$(cat "$AY")" = "$(printf "model: deepseek/deepseek-v4-pro\nweak-model: deepseek/deepseek-flash\nedit-format: diff\napi-key:\n  - deepseek=sk-test_not.real")" ]'
+check_sh "  ...the key never on a command line, and DeepSeek accepts it" '! grep -q "sk-test_not" "$T/calls.log" && grep -q "^key check: DeepSeek accepts DEEPSEEK_API_KEY$" <<<"$out"'
+check "  ...no analytics, update check or Playwright offer, set once in /etc/environment" grep -q '>> /etc/environment; done bash AIDER_ANALYTICS_DISABLE=true AIDER_CHECK_UPDATE=false AIDER_DISABLE_PLAYWRIGHT=true$' "$T/calls.log"
+: > "$T/calls.log"
+out="$(run AGENT_AUTO_APPROVE=on FORCE=1 RESCUE=0 "$S" up aiderdeepseek 2>&1)"; rc=$?
+check_sh "  ...AGENT_AUTO_APPROVE=on adds AIDER_YES_ALWAYS=true" '[ $rc -eq 0 ] && grep -q "AIDER_DISABLE_PLAYWRIGHT=true AIDER_YES_ALWAYS=true$" "$T/calls.log"'
+printf 'AIDER_MODEL=deepseek/deepseek-flash\n' > "$T/state/aiderdeepseek/config.env"; chmod 600 "$T/state/aiderdeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up aiderdeepseek 2>&1)"; rc=$?
+check_sh "AIDER_MODEL picks the main model, in Aider's own spelling too" '[ $rc -eq 0 ] && grep -qx "model: deepseek/deepseek-flash" "$AY"'
+printf 'AIDER_MODEL=a b\n' > "$T/state/aiderdeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up aiderdeepseek 2>&1)"; rc=$?
+check_sh "  ...and a model id that could break the YAML is refused" '[ $rc -ne 0 ] && grep -q "invalid AIDER_MODEL" <<<"$out"'
+rm -f "$T/state/aiderdeepseek/config.env"
+printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
+out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
+check_sh "bake includes aiderdeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=aiderdeepseek,claude,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "aider-chat$" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.aider.conf.yml" ]'
+rm -f "$PD"/*.sh
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]
