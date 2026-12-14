@@ -1291,6 +1291,49 @@ out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
 check_sh "bake includes qwencodedeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral,qwencodedeepseek,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@qwen-code/qwen-code" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.qwen/.env" ]'
 rm -f "$PD"/*.sh
 
+echo "== example drop-in: Cline CLI on DeepSeek (clinedeepseek)"
+fresh
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+dropin clinedeepseek < "$(cd "$HERE/../.." && pwd)/examples/profiles/clinedeepseek.sh"
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "the clinedeepseek drop-in loads (CT 1062) beside the built-ins" '[ $rc -eq 0 ] && grep -q "clinedeepseek *CT 1062 *Cline CLI on DeepSeek" <<<"$out" && grep -q "deepseek *CT 1055" <<<"$out"'
+out="$(run "$S" up clinedeepseek 2>&1)"; rc=$?
+check_sh "up clinedeepseek without a key: exits 0 with the DeepSeek Platform hint" '[ $rc -eq 0 ] && grep -q "platform.deepseek.com/api_keys" <<<"$out"'
+mkdir -p "$T/state/clinedeepseek"; printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/clinedeepseek/secrets.env"; chmod 600 "$T/state/clinedeepseek/secrets.env"
+: > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" up clinedeepseek 2>&1)"; rc=$?
+check "up clinedeepseek with a key exits 0" [ $rc -eq 0 ]
+[ $rc -eq 0 ] || echo "$out" | tail -8
+P="$T/ct/1062/root/provision-base.sh"
+check_sh "  ...own CT and hostname, npm install of cline, verify" 'grep -q "^hostname: ai-sandbox-clinedeepseek$" "$T/conf/1062.conf" && grep -qx "npm install -g --no-fund --no-audit cline" "$P" && [ "$(tail -n1 "$P")" = "cline --version" ]'
+# shellcheck disable=SC2034  # used inside check_sh strings
+CP="$T/ct/1062/root/.cline/data/settings/providers.json"
+check_sh "  ...providers.json (600): the key on the built-in deepseek provider, deepseek-v4-pro, timestamped" '[ "$(stat -c %a "$CP")" = 600 ] && python3 -c "
+import json,re,sys; d=json.load(open(sys.argv[1])); e=d[\"providers\"][\"deepseek\"]
+assert d[\"version\"]==1 and d[\"lastUsedProvider\"]==\"deepseek\" and list(d[\"providers\"])==[\"deepseek\"]
+assert e[\"settings\"]=={\"provider\":\"deepseek\",\"apiKey\":\"sk-test_not.real\",\"model\":\"deepseek-v4-pro\"} and e[\"tokenSource\"]==\"manual\"
+assert re.fullmatch(r\"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z\", e[\"updatedAt\"])" "$CP"'
+check_sh "  ...the key never on a command line, and DeepSeek accepts it" '! grep -q "sk-test_not" "$T/calls.log" && grep -q "^key check: DeepSeek accepts DEEPSEEK_API_KEY$" <<<"$out"'
+# shellcheck disable=SC2034  # used inside check_sh strings
+CG="$T/ct/1062/root/.cline/data/settings/global-settings.json"
+check_sh "  ...global settings (600): no telemetry, no self-update, ask before acting" '[ "$(stat -c %a "$CG")" = 600 ] && python3 -c "
+import json,sys; assert json.load(open(sys.argv[1]))=={\"telemetryOptOut\":True,\"autoUpdateEnabled\":False,\"toolAutoApprove\":False}" "$CG"'
+out="$(run AGENT_AUTO_APPROVE=on FORCE=1 RESCUE=0 "$S" up clinedeepseek 2>&1)"; rc=$?
+check_sh "  ...AGENT_AUTO_APPROVE=on: Cline approves its own actions, telemetry still off" '[ $rc -eq 0 ] && python3 -c "
+import json,sys; assert json.load(open(sys.argv[1]))=={\"telemetryOptOut\":True,\"autoUpdateEnabled\":False,\"toolAutoApprove\":True}" "$CG"'
+printf 'CLINE_MODEL=deepseek-flash\n' > "$T/state/clinedeepseek/config.env"; chmod 600 "$T/state/clinedeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up clinedeepseek 2>&1)"; rc=$?
+check_sh "CLINE_MODEL picks the model" '[ $rc -eq 0 ] && python3 -c "
+import json,sys; assert json.load(open(sys.argv[1]))[\"providers\"][\"deepseek\"][\"settings\"][\"model\"]==\"deepseek-flash\"" "$CP"'
+printf 'CLINE_MODEL=x"y\n' > "$T/state/clinedeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up clinedeepseek 2>&1)"; rc=$?
+check_sh "  ...and a model id that could break the JSON is refused" '[ $rc -ne 0 ] && grep -q "invalid CLINE_MODEL" <<<"$out"'
+rm -f "$T/state/clinedeepseek/config.env"
+printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
+out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
+check_sh "bake includes clinedeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,clinedeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -qx "npm install -g --no-fund --no-audit cline" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.cline/data/settings/providers.json" ]'
+rm -f "$PD"/*.sh
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]
