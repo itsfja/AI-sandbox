@@ -1075,15 +1075,25 @@ wait_for_ip() {
 # Tool caches are never work, so repos under node_modules, .cache or .tmp
 # are skipped: the Codex VS Code extension, for one, keeps a local-only
 # plugin repo in ~/.codex/.tmp/plugins, which would stop every rebuild.
+# The scan runs as root, and Git refuses a repo another user owns
+# ("detected dubious ownership") unless safe.directory allows it: with
+# that error discarded, such a repo looked clean. Git honours -c
+# safe.directory from 2.38 (Debian 12 has 2.39). A repo git still cannot
+# read is a finding, never a pass, since nothing in it was checked.
 sandbox_work_findings() {   # echoes findings for a running CT; empty = clean
   ct_running || return 0
   ct_run bash -c '
     command -v git >/dev/null 2>&1 || exit 0
+    git() { command git -c safe.directory="*" "$@"; }
     find /root /home -maxdepth 4 \( -name node_modules -o -name .cache -o -name .tmp \) -prune \
       -o -type d -name .git -print 2>/dev/null |
     while IFS= read -r g; do
       repo="${g%/.git}"
       cd "$repo" 2>/dev/null || continue
+      if ! git status --porcelain >/dev/null 2>&1; then
+        printf "  %s: git cannot read it, so it was not checked\n" "$repo"
+        continue
+      fi
       dirty="$(git status --porcelain 2>/dev/null | grep -cv "^??")"
       new="$(git status --porcelain 2>/dev/null | grep "^??" |
         grep -cvE "(\.pytest_cache|__pycache__|node_modules|\.venv|\.mypy_cache|\.ruff_cache|/dist/|/build/|\.DS_Store)")"
