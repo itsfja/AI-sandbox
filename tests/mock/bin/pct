@@ -111,7 +111,9 @@ case "$cmd" in
         done ;;
       chmod) chmod "$2" "$T/ct/$id$3" ;;
       test)  [ "$2" = -e ] && [ -e "$T/ct/$id$3" ] ;;
-      cat)   cat "$T/ct/$id$2" ;;
+      cat)   # MOCK_RESOLV=<lines>: the CT's /etc/resolv.conf
+        if [ "$2" = /etc/resolv.conf ] && [ -n "${MOCK_RESOLV:-}" ]; then printf '%s\n' "$MOCK_RESOLV"
+        else cat "$T/ct/$id$2"; fi ;;
       sh)
         case "$3" in
           *'cat > "$1"'*)   # ct_push_file: sh -c SCRIPT sh DEST MODE < src

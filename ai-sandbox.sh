@@ -278,6 +278,7 @@ apply_defaults() {
   EGRESS_POLICY="${EGRESS_POLICY:-lan-block}"     # lan-block | strict | off
   EGRESS_ALLOW="${EGRESS_ALLOW:-}"     # optional comma-separated IP[/CIDR][:PORT[/udp]] allowed outbound
   EGRESS_DENY="${EGRESS_DENY:-}"       # extra CIDRs lan-block drops: your site's PUBLIC IPv6 range(s)
+  EGRESS_DNS="${EGRESS_DNS:-}"         # resolver IP(s) that alone get port 53; empty = any address
   MODE="${MODE:-auto}"                 # auto | clone | rebuild - how sessions are built (see spawn_mode)
   TOPUP="${TOPUP:-off}"                # on = re-run the agent's CLI installer on a clone at spawn
   DEEPSEEK_KEY_CHECK="${DEEPSEEK_KEY_CHECK:-on}"  # on = ask DeepSeek at spawn whether it accepts DEEPSEEK_API_KEY
@@ -1449,6 +1450,10 @@ validate_hardening_config() {
     done
     IFS="$saved_ifs"
   done
+  while IFS= read -r entry; do
+    [[ "$entry" != */* ]] && validate_cidr_or_ip "$entry" \
+      || die "invalid entry '$entry' in EGRESS_DNS (expected a resolver's IP address, e.g. 192.168.3.1)"
+  done < <(csv_entries "$EGRESS_DNS")
 }
 
 csv_entries() {   # $1 = comma-separated list; prints one trimmed entry per line
@@ -1498,6 +1503,32 @@ warn_public_ipv6() {
   echo "    EGRESS_DENY=${suggest:-<your ISP-delegated IPv6 prefix>}"
 }
 
+# DNS is port 53, TCP and UDP. Without EGRESS_DNS it is open to every
+# address: under strict, a way out for more than lookups. With EGRESS_DNS,
+# a sandbox whose resolv.conf names another resolver can look nothing up,
+# so say so before provisioning needs it. Both are said again after
+# "sandbox ready".
+egress_dns_unlisted() {   # echoes the sandbox's resolvers EGRESS_DNS does not list
+  local ns
+  while read -r ns; do
+    case "$ns" in 127.*|::1) continue ;; esac   # a local stub forwards elsewhere
+    grep -qixF -- "$ns" <<<"$(csv_entries "$EGRESS_DNS")" || printf ' %s' "$ns"
+  done < <(ct_run cat /etc/resolv.conf 2>/dev/null | awk '$1 == "nameserver" {print $2}')
+}
+warn_egress_dns() {
+  firewall_active || return 0
+  if [ -z "$EGRESS_DNS" ]; then
+    [ "$EGRESS_POLICY" = strict ] || return 0
+    key_warning "EGRESS_POLICY=strict still lets the $AGENT sandbox reach port 53 (TCP and UDP) on ANY address, a way out for more than DNS lookups: set EGRESS_DNS to your resolver(s) in ${STATE_DIR}/config.env"
+    return 0
+  fi
+  local missing
+  missing="$(egress_dns_unlisted)"
+  # DHCP may still be writing resolv.conf just after the address came up
+  [ -z "$missing" ] || { sleep 3; missing="$(egress_dns_unlisted)"; }
+  [ -z "$missing" ] || key_warning "the $AGENT sandbox looks names up through${missing}, which EGRESS_DNS (${EGRESS_DNS}) does not list, so the firewall drops those lookups: add the address(es) to EGRESS_DNS in ${STATE_DIR}/config.env"
+}
+
 warn_datacenter_firewall() {
   firewall_active || return 0
   datacenter_firewall_enabled && return 0
@@ -1519,9 +1550,18 @@ policy_out: ${policy_out}
 [RULES]
 IN ACCEPT -p tcp -dport 22 -log nolog # sandbox SSH
 OUT ACCEPT -p udp -sport 68 -dport 67 -log nolog # DHCP client
-OUT ACCEPT -p udp -dport 53 -log nolog # DNS (UDP)
-OUT ACCEPT -p tcp -dport 53 -log nolog # DNS (TCP)
 EOF
+  local dns
+  if [ -n "$EGRESS_DNS" ]; then
+    while IFS= read -r dns; do
+      validate_cidr_or_ip "$dns" || continue   # validated already; never pass anything else
+      printf 'OUT ACCEPT -dest %s -p udp -dport 53 -log nolog # DNS (UDP), EGRESS_DNS\n' "$dns"
+      printf 'OUT ACCEPT -dest %s -p tcp -dport 53 -log nolog # DNS (TCP), EGRESS_DNS\n' "$dns"
+    done < <(csv_entries "$EGRESS_DNS")
+  else
+    echo 'OUT ACCEPT -p udp -dport 53 -log nolog # DNS (UDP)'
+    echo 'OUT ACCEPT -p tcp -dport 53 -log nolog # DNS (TCP)'
+  fi
   local allow a p pr
   while IFS= read -r allow; do
     read -r a p pr < <(parse_allow_entry "$allow") || continue   # validated already; never pass anything else
@@ -1547,6 +1587,9 @@ OUT DROP -dest 169.254.0.0/16 -log nolog # block link-local / metadata
 OUT DROP -dest 100.64.0.0/10 -log nolog # block CGNAT
 OUT DROP -dest fc00::/7 -log nolog # block IPv6 ULA
 OUT DROP -dest fe80::/10 -log nolog # block IPv6 link-local
+OUT DROP -dest 224.0.0.0/4 -log nolog # block LAN multicast (mDNS, SSDP, LLMNR)
+OUT DROP -dest 255.255.255.255 -log nolog # block LAN broadcast (after the DHCP client rule)
+OUT DROP -dest ff00::/8 -p udp -log nolog # block IPv6 multicast (mDNS, SSDP, LLMNR); UDP only, as neighbour discovery is ICMPv6
 EOF
   fi
 }
@@ -2408,6 +2451,7 @@ cmd_up() {
 
   # fresh host key per rebuild: drop the stale host-side entry now
   purge_known_hosts "$ip"
+  warn_egress_dns
 
   provision_and_report
   trap - EXIT
@@ -2645,6 +2689,7 @@ cmd_hook() {
       local ip
       ip="$(wait_for_ip)" || die "post-start: no IP (check ${BRIDGE}/DHCP)"
       purge_known_hosts "$ip"
+      warn_egress_dns
       provision_and_report
       trap - EXIT
       print_hardening_summary
