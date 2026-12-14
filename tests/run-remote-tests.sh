@@ -413,6 +413,82 @@ EOF
   check_sh "desktop rejects invalid --pve-host (#63)" '[ $rc -ne 0 ] && grep -q "PVE_HOST must look like" <<<"$out"'
 fi
 
+echo "== wave 5: vscode-connect.sh validation (#75), ~/.ssh/config prepend & ai-sandbox-desktop.sh hardening (#75/#76)"
+fresh
+VSC="$(dirname "$SRC")/vscode-connect.sh"
+if [ -f "$VSC" ]; then
+  mkdir -p "$T/vbin"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$T/vbin/ssh"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$T/vbin/code"
+  chmod +x "$T/vbin/ssh" "$T/vbin/code"
+  out="$(PATH="$T/vbin:$PATH" HOME="$T/home" PVE_HOST="root@192.168.3.188" SSH_ALIAS=$'a\nProxyCommand evil' bash "$VSC" mistral 2>&1)"; rc=$?
+  check_sh "vscode-connect.sh rejects newline SSH_ALIAS injection (#75)" '[ $rc -ne 0 ] && grep -q "invalid SSH_ALIAS" <<<"$out"'
+  out="$(PATH="$T/vbin:$PATH" HOME="$T/home" PVE_HOST="root@192.168.3.188" SSH_ALIAS="../escape" bash "$VSC" mistral 2>&1)"; rc=$?
+  check_sh "vscode-connect.sh rejects path-traversal SSH_ALIAS (#75)" '[ $rc -ne 0 ] && grep -q "invalid SSH_ALIAS" <<<"$out"'
+  out="$(PATH="$T/vbin:$PATH" HOME="$T/home" PVE_HOST="root@192.168.3.188" PVE_SCRIPT="/root/x;id" bash "$VSC" mistral 2>&1)"; rc=$?
+  check_sh "vscode-connect.sh rejects shell metacharacters in PVE_SCRIPT (#75)" '[ $rc -ne 0 ] && grep -q "invalid PVE_SCRIPT" <<<"$out"'
+  out="$(PATH="$T/vbin:$PATH" HOME="$T/home" PVE_HOST="root@192.168.3.188" PVE_KEY="/root/k;id" bash "$VSC" mistral 2>&1)"; rc=$?
+  check_sh "vscode-connect.sh rejects shell metacharacters in PVE_KEY (#75)" '[ $rc -ne 0 ] && grep -q "invalid PVE_KEY" <<<"$out"'
+fi
+DSK="$(dirname "$SRC")/ai-sandbox-desktop.sh"
+if [ -f "$DSK" ]; then
+  mkdir -p "$T/dbin" "$T/dhome/.ssh" "$T/dhome/.ai-sandbox"
+  : > "$T/dhome/.ssh/ai-sandbox-pve"
+  printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeDesktopKeyForTestsOnly000000000000000 desktop\n' > "$T/dhome/.ssh/ai-sandbox-pve.pub"
+  # Trailing whitespace in desktop.env must be trimmed (#76)
+  printf 'PVE_HOST=root@192.168.3.188   \nPVE_KEY=%s/dhome/.ssh/ai-sandbox-pve  \nPVE_DIR=/root \n' "$T" > "$T/dhome/.ai-sandbox/desktop.env"
+  # Seed ~/.ssh/config with an earlier Host * and a legacy Host ai-sandbox-claude followed by Match (#75/#76)
+  cat > "$T/dhome/.ssh/config" <<'EOF'
+Host *
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+
+Host ai-sandbox-claude
+    HostName 10.0.0.1
+
+Match host keepme.example
+    User alice
+EOF
+  cat > "$T/dbin/ssh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$T/dssh.log"
+args=("\$@")
+for ((i=0; i<\${#args[@]}; i++)); do
+  if [ "\${args[\$i]}" = "--" ]; then
+    target="\${args[\$((i+1))]:-}"
+    cmd="\${args[\$((i+2))]:-}"
+    case "\$target" in
+      ai-sandbox-*) exit 0 ;;
+      root@192.168.3.188)
+        case "\$cmd" in
+          "sshinfo claude")
+            echo "Warning: Permanently added '192.168.3.188' to known hosts." >&2
+            printf 'ip=192.168.3.77\nhostkey=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeSandboxHostKeyForTests00000000000000\nuserkey=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeSandboxUserKeyForTests00000000000000\n'
+            exit 0 ;;
+          "key claude")
+            echo "Warning: Permanently added '192.168.3.188' to known hosts." >&2
+            printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nfake-sandbox-key\n-----END OPENSSH PRIVATE KEY-----\n'
+            exit 0 ;;
+          *) exit 0 ;;
+        esac ;;
+    esac
+  fi
+done
+exit 0
+EOF
+  cat > "$T/dbin/code" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$T/dcode.log"
+exit 0
+EOF
+  chmod +x "$T/dbin/ssh" "$T/dbin/code"
+  : > "$T/dssh.log"; : > "$T/dcode.log"
+  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" connect claude "/root/my work" 2>&1)"; rc=$?
+  check_sh "desktop connect trims trailing whitespace in desktop.env, isolates stderr from private key, prepends managed block before Host *, preserves Match, and encodes spaces in folder URI (#75/#76)" '[ $rc -eq 0 ] && ! grep -q "Permanently added" "$T/dhome/.ssh/ai-sandbox" && head -n 1 "$T/dhome/.ssh/config" | grep -q "^# BEGIN ai-sandbox-claude" && grep -q "^Match host keepme.example" "$T/dhome/.ssh/config" && ! grep -q "10.0.0.1" "$T/dhome/.ssh/config" && grep -q "vscode-remote://ssh-remote+ai-sandbox-claude/root/my%20work" "$T/dcode.log"'
+  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" ssh claude 2>&1)"; rc=$?
+  check_sh "desktop ssh with zero extra args works cleanly under set -u (#76)" '[ $rc -eq 0 ] && grep -q -- "-- ai-sandbox-claude$" "$T/dssh.log"'
+fi
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

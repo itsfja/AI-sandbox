@@ -16,7 +16,10 @@ into implementation waves aligned with this repository's focused-PR workflow.
 | **Wave 1 (P0)** | Correctness & high-impact security fixes | [#48](https://github.com/itsfja/AI-sandbox/issues/48), [#49](https://github.com/itsfja/AI-sandbox/issues/49), [#50](https://github.com/itsfja/AI-sandbox/issues/50), [#51](https://github.com/itsfja/AI-sandbox/issues/51) | Done ([#65](https://github.com/itsfja/AI-sandbox/pull/65)–[#68](https://github.com/itsfja/AI-sandbox/pull/68)) |
 | **Wave 2 (P1)** | Credential, guard & drop-in hardening | [#52](https://github.com/itsfja/AI-sandbox/issues/52), [#53](https://github.com/itsfja/AI-sandbox/issues/53), [#54](https://github.com/itsfja/AI-sandbox/issues/54), [#55](https://github.com/itsfja/AI-sandbox/issues/55), [#56](https://github.com/itsfja/AI-sandbox/issues/56) | Done ([#70](https://github.com/itsfja/AI-sandbox/pull/70)) |
 | **Wave 3 (P2)** | Validation, desktop hygiene, UX & docs | [#57](https://github.com/itsfja/AI-sandbox/issues/57), [#58](https://github.com/itsfja/AI-sandbox/issues/58), [#59](https://github.com/itsfja/AI-sandbox/issues/59), [#60](https://github.com/itsfja/AI-sandbox/issues/60), [#61](https://github.com/itsfja/AI-sandbox/issues/61), [#64](https://github.com/itsfja/AI-sandbox/issues/64) | Done ([#71](https://github.com/itsfja/AI-sandbox/pull/71)) |
-| **Wave 4 (P3)** | Architecture decoupling & platform parity | [#62](https://github.com/itsfja/AI-sandbox/issues/62), [#63](https://github.com/itsfja/AI-sandbox/issues/63) | In PR (`fix/wave-4`) |
+| **Wave 4 (P3)** | Architecture decoupling & platform parity | [#62](https://github.com/itsfja/AI-sandbox/issues/62), [#63](https://github.com/itsfja/AI-sandbox/issues/63) | Done ([#72](https://github.com/itsfja/AI-sandbox/pull/72)) |
+| **Wave 5 (P0)** | Trust boundaries, desktop & `geminiproxy` P0 fixes | [#74](https://github.com/itsfja/AI-sandbox/issues/74), [#75](https://github.com/itsfja/AI-sandbox/issues/75), [#76](https://github.com/itsfja/AI-sandbox/issues/76), [#77](https://github.com/itsfja/AI-sandbox/issues/77), [#78](https://github.com/itsfja/AI-sandbox/issues/78) | In PR (`fix/wave-5`) |
+| **Wave 6 (P1)** | Firewall, remote dispatcher, locking & bake hardening | [#79](https://github.com/itsfja/AI-sandbox/issues/79), [#80](https://github.com/itsfja/AI-sandbox/issues/80), [#81](https://github.com/itsfja/AI-sandbox/issues/81), [#82](https://github.com/itsfja/AI-sandbox/issues/82), [#83](https://github.com/itsfja/AI-sandbox/issues/83) | Next |
+| **Wave 7 (P2/P3)** | CI/testing, docs/governance & in-CT isolation | [#84](https://github.com/itsfja/AI-sandbox/issues/84), [#85](https://github.com/itsfja/AI-sandbox/issues/85), [#86](https://github.com/itsfja/AI-sandbox/issues/86) | Planned |
 
 ---
 
@@ -39,8 +42,21 @@ into implementation waves aligned with this repository's focused-PR workflow.
 | [#60](https://github.com/itsfja/AI-sandbox/issues/60) | P2 | Security / Bug | S | `ai-sandbox.ps1`, `vscode-connect.sh`, `vscode-connect.ps1`, `ai-sandbox-remote.sh` | Done ([#71](https://github.com/itsfja/AI-sandbox/pull/71)) | Missing `--` before `PVE_HOST`, unvalidated `PVE_HOST` on non-`init` verbs, private-key `icacls` timing/silenced errors, tab-delimited `authorized_keys` gap, and narrow block stripping in `vscode-connect.sh`. |
 | [#61](https://github.com/itsfja/AI-sandbox/issues/61) | P2 | Usability / Bug | XS | `ai-sandbox.sh`, `tests/run-tests.sh` | Done ([#71](https://github.com/itsfja/AI-sandbox/pull/71)) | `%-10s` misaligns 8 of 14 agents in `status`/`agents`; `cmd_up`/`cmd_down`/`cmd_purge` check `EUID` after `lock_or_die` (or omit it). |
 | [#64](https://github.com/itsfja/AI-sandbox/issues/64) | P2 | Documentation | S | `README.md`, `cheatsheet.md`, `ai-sandbox.sh` | Done ([#71](https://github.com/itsfja/AI-sandbox/pull/71)) | Fix `vibedeepseek` omission, stale future-tense text, "five functions" comment, `cheatsheet.md` `status` columns, and add a Table of Contents to `README.md`. |
-| [#62](https://github.com/itsfja/AI-sandbox/issues/62) | P3 | Coding Style | M | `ai-sandbox.sh`, `ai-sandbox-remote.sh`, `ai-sandbox.ps1`, `examples/profiles/*.sh` | In PR (`fix/wave-4`) | Decouple duplicated `BUILTIN_AGENTS`, hardcoded `$SecretNames`, repeated Node 22 installer snippets, and hand-assembled JSON/TOML loops. |
-| [#63](https://github.com/itsfja/AI-sandbox/issues/63) | P3 | Usability | L | `ai-sandbox-desktop.sh`, `ai-sandbox.ps1`, `ai-sandbox.sh`, `tests/run-tests.sh` | In PR (`fix/wave-4`) | Add Linux/macOS desktop controller parity with `ai-sandbox.ps1`, forward remote commands in `ai-sandbox.ps1 ssh <agent> [cmd]`, and support configurable `LOCK_DIR` overrides. |
+| [#62](https://github.com/itsfja/AI-sandbox/issues/62) | P3 | Coding Style | M | `ai-sandbox.sh`, `ai-sandbox-remote.sh`, `ai-sandbox.ps1`, `examples/profiles/*.sh` | Done ([#72](https://github.com/itsfja/AI-sandbox/pull/72)) | Decouple duplicated `BUILTIN_AGENTS`, hardcoded `$SecretNames`, repeated Node 22 installer snippets, and hand-assembled JSON/TOML loops. |
+| [#63](https://github.com/itsfja/AI-sandbox/issues/63) | P3 | Usability | L | `ai-sandbox-desktop.sh`, `ai-sandbox.ps1`, `ai-sandbox.sh`, `tests/run-tests.sh` | Done ([#72](https://github.com/itsfja/AI-sandbox/pull/72)) | Add Linux/macOS desktop controller parity with `ai-sandbox.ps1`, forward remote commands in `ai-sandbox.ps1 ssh <agent> [cmd]`, and support configurable `LOCK_DIR` overrides. |
+| [#74](https://github.com/itsfja/AI-sandbox/issues/74) | P0 | Security / Bug | M | `ai-sandbox.sh`, `tests/run-tests.sh` | In PR (`fix/wave-5`) | Validate `sandbox_ip()` via host-side lookup, scrub/exclude secrets before `vzdump` rescue archives, and enforce `guard_ct()` before `work_guard`/`pct stop` in `down`/`purge`/CT verbs. |
+| [#75](https://github.com/itsfja/AI-sandbox/issues/75) | P0 | Security / Bug | M | `vscode-connect.sh`, `vscode-connect.ps1`, `ai-sandbox-desktop.sh`, `ai-sandbox.ps1` | In PR (`fix/wave-5`) | Strictly validate `SSH_ALIAS`/`PVE_SCRIPT`/`PVE_KEY`/`PVE_HOST`, write keys atomically, and prepend managed `~/.ssh/config` blocks across all 4 desktop scripts (first-match-wins). |
+| [#76](https://github.com/itsfja/AI-sandbox/issues/76) | P0 | Effectiveness / Bug | S | `ai-sandbox-desktop.sh`, `tests/run-remote-tests.sh` | In PR (`fix/wave-5`) | Fix stock macOS Bash 3.2 `set -u` empty-array crashes, remove `2>&1` private-key corruption, fix `read_settings` trailing whitespace, `awk` `Match`/case handling, and `init` edge cases. |
+| [#77](https://github.com/itsfja/AI-sandbox/issues/77) | P0 | Security / Bug | M | `ai-sandbox.ps1`, `vscode-connect.ps1` | In PR (`fix/wave-5`) | Fix `[CmdletBinding()]` `ssh` arg hijacking, SID-based `Lock-KeyFile` stripping explicit ACEs, `Invoke-SshWithInput` `IOException`/quoting, PS 5.1 `agents --meta` stderr crash, UTF-8 settings, and `\z` regexes. |
+| [#78](https://github.com/itsfja/AI-sandbox/issues/78) | P0 | Security / Bug | M | `examples/profiles/geminiproxy.sh`, `tests/test-gemini-proxy.mjs` | In PR (`fix/wave-5`) | Fix cross-provider API key leak, top-level async daemon crashes, fail-open `PROXY_TOKEN`, redirect SSRF, unbounded upstream/SSE/tool buffers, 413 delivery, and `/healthz` fail-closed. |
+| [#79](https://github.com/itsfja/AI-sandbox/issues/79) | P1 | Security | M | `ai-sandbox.sh`, `tests/run-tests.sh` | Open | Remove unscoped UDP 68->67 bypass, order `lan-block` ahead of unscoped DNS, close IPv6/special-range gaps, and fail closed / sync `pve-firewall` enforcement. |
+| [#80](https://github.com/itsfja/AI-sandbox/issues/80) | P1 | Security | M | `ai-sandbox-remote.sh`, `tests/run-remote-tests.sh` | Open | Enforce `require_root_safe` in `install-script`/`config_value`/`remote_secret`/`remote_key`, bound `remote_secret` stdin & file size, add `flock`+rollback to `remote_profile`/`rewrite_auth_keys`, tighten `restricted_re`. |
+| [#81](https://github.com/itsfja/AI-sandbox/issues/81) | P1 | Security / Bug | S | `ai-sandbox.sh`, `tests/run-tests.sh` | Open | Verify ancestor PID in `hook_lock()` before passthrough; move default `LOCK_DIR` to root-only `0700` `/run/ai-sandbox`, validate `GUARD_STAMP`, and defer `SHARED_LOCK`. |
+| [#82](https://github.com/itsfja/AI-sandbox/issues/82) | P1 | Effectiveness / Bug | M | `ai-sandbox.sh`, `examples/profiles/copilotdeepseek.sh`, `tests/run-tests.sh` | Open | Fix `require_root_safe` `0002`–`0007` bypass, CSV globbing, work-guard fail-open/`.git/config`, `golden_leak_check`/`golden_strip_script` (preserve `/root/.cache/copilot`), Mistral `.env` synthesis, `clobber_disk`, atomic host writes. |
+| [#83](https://github.com/itsfja/AI-sandbox/issues/83) | P1 | Security / Bug | S | `ai-sandbox.sh`, `examples/profiles/{codexdeepseek,geminiproxy,opencode,copilotdeepseek,goosedeepseek}.sh` | Open | Enforce `--proto '=https' --tlsv1.2` + same-FS locked auto-update, harden `codexdeepseek` host curl + pre-push `jq`, share `10#`-safe egress helper, and reject leading-zero token counts. |
+| [#84](https://github.com/itsfja/AI-sandbox/issues/84) | P2 | Testing / CI | M | `.github/workflows/tests.yml`, `tests/*` | Open | Pin CI actions & `PSScriptAnalyzer`, harden `pct`/`vzdump`/`curl` mocks, fix test `/tmp` leaks, and add `pwsh`/desktop/`vscode-connect`/`geminiproxy` tests. |
+| [#85](https://github.com/itsfja/AI-sandbox/issues/85) | P2 | Documentation | S | `README.md`, `cheatsheet.md`, `.gitattributes`, `SECURITY.md` | Open | Reconcile post-Wave-4 & `geminiproxy` docs, document threat-model caveats, enforce LF on mocks/`.mjs`, add `SECURITY.md`/`dependabot.yml`, and publish versioned tags. |
+| [#86](https://github.com/itsfja/AI-sandbox/issues/86) | P3 | Architecture / Security | L | `ai-sandbox.sh`, `examples/profiles/geminiproxy.sh` | Open | Run AI agents as a non-root in-CT user (enforcing Layer-1 policies & `geminiproxy` key isolation), add `pids.max` cap, and support per-agent SSH keys + pinned `export` `known_hosts`. |
 
 *Effort key:* **XS** (< 30 min), **S** (1–2 hours), **M** (half day), **L** (1–2 days).
 
@@ -117,22 +133,67 @@ Clean up sharp edges, align cross-component validation, and sync documentation.
 
 ---
 
-### Wave 4 — P3: Maintainability & Cross-Platform Parity
+### Wave 4 — P3: Maintainability & Cross-Platform Parity *(Done)*
 
-Longer-term structural improvements to keep the codebase clean as more agents are added.
+Completed on `main` via PR [#72](https://github.com/itsfja/AI-sandbox/pull/72):
 
 1. **Decouple duplicated agent metadata & helpers ([#62](https://github.com/itsfja/AI-sandbox/issues/62))**
    - Expose profile metadata (built-in vs. drop-in, default secret variable name) from `ai-sandbox.sh` so `ai-sandbox-remote.sh` and `ai-sandbox.ps1` no longer maintain parallel hardcoded lists.
-   - Provide shared helpers in `ai-sandbox.sh` for repeated profile patterns (e.g., Node 22 installation, key validation, JSON/file pushing).
+   - Provide shared helpers in `ai-sandbox.sh` for repeated profile patterns (`require_api_key`, `install_node22_snippet`, `json_object`).
 
 2. **Linux/macOS desktop controller & developer ergonomics ([#63](https://github.com/itsfja/AI-sandbox/issues/63))**
-   - Add a restricted-key Bash desktop controller matching `ai-sandbox.ps1`.
+   - Add a restricted-key Bash desktop controller (`ai-sandbox-desktop.sh`) matching `ai-sandbox.ps1`.
    - Forward extra command arguments in `ai-sandbox.ps1 ssh <agent> [cmd...]`.
-   - Support a configurable `LOCK_DIR` for unprivileged local runs of `tests/run-tests.sh`.
+   - Support a configurable `LOCK_DIR` for isolated dry-run tests.
+
+---
+
+### Wave 5 — P0: Trust Boundaries, Desktop & `geminiproxy` Critical Fixes
+
+Close critical post-Wave-4 security and cross-platform breakage findings from the deep-dive audit:
+
+1. **Host trust boundaries & guard ordering ([#74](https://github.com/itsfja/AI-sandbox/issues/74))**
+   - Read container IP from the host (`lxc-info -n "$CTID" -iH` with strict validation via `validate_cidr_or_ip`) and guard `ssh-keygen -R` and `cmd_ssh` with `--`.
+   - Scrub/exclude injected credentials before `vzdump` rescue archives.
+   - Enforce `guard_ct()` before `work_guard`/`pct stop` in `cmd_down`, `cmd_purge`, `park_sandbox`, `cmd_hook pre-stop`, and CT-targeting verbs.
+
+2. **`vscode-connect.*` validation & `~/.ssh/config` first-match-wins pinning ([#75](https://github.com/itsfja/AI-sandbox/issues/75))**
+   - Validate `SSH_ALIAS`, `PVE_SCRIPT`, `PVE_KEY`, and `PVE_HOST`, add `--` to `probe()`/`Probe`, and write private keys/config/known_hosts atomically under `umask 077`.
+   - Prepend managed `# BEGIN ai-sandbox-<agent>` blocks to the top of `~/.ssh/config` across all four desktop scripts so earlier `Host *` stanzas cannot override host-key pinning.
+
+3. **`ai-sandbox-desktop.sh` macOS Bash 3.2 & key corruption fixes ([#76](https://github.com/itsfja/AI-sandbox/issues/76))**
+   - Fix Bash 3.2 `set -u` empty-array crashes and remove `2>&1` private-key merge in `update_sandbox_entry()`.
+   - Fix `read_settings` trailing whitespace, `..` checks, `awk` `Match`/case handling, quoted SSH config paths, `init` edge cases, and folder URI encoding.
+
+4. **`ai-sandbox.ps1` `ssh` arg forwarding, `Lock-KeyFile` SID/ACE & PS 5.1 fixes ([#77](https://github.com/itsfja/AI-sandbox/issues/77))**
+   - Parse `$args` manually (drop `[CmdletBinding()]`) so `ssh <agent> [cmd...]` never hijacks flags (`-d`, `-v`, `-c`, `-f`, `-n`, `-p`).
+   - Use current-user SID + clean `.NET` `FileSecurity` in `Lock-KeyFile` (and `vscode-connect.ps1`), fix `Invoke-SshWithInput` `IOException`/quoting, wrap `agents --meta` for PS 5.1 stderr, save UTF-8 settings, use `\z` regexes, and honor `-Soft`.
+
+5. **`geminiproxy.sh` crash, key-leak & proxy hardening ([#78](https://github.com/itsfja/AI-sandbox/issues/78))**
+   - Select upstream API key strictly by target provider (no cross-provider fallback; warn on key over plaintext `http://`).
+   - Wrap `http.createServer` in top-level `try/catch`, validate URLs/bodies/types/recursion/`__proto__`, fail closed on empty `PROXY_TOKEN`, disable `fetch()` redirects, bound upstream/SSE/tool buffers, cancel reader on close, fix 413 delivery, and fail closed on `/healthz`.
+
+---
+
+### Wave 6 — P1: Firewall, Remote Dispatcher, Locking & Bake Hardening
+
+1. **Firewall egress & enforcement ([#79](https://github.com/itsfja/AI-sandbox/issues/79))** — Remove unscoped UDP 68->67 bypass, order `lan-block` ahead of default port 53, close IPv6/special-range gaps, and verify/sync `pve-firewall`.
+2. **`ai-sandbox-remote.sh` hardening ([#80](https://github.com/itsfja/AI-sandbox/issues/80))** — Add `require_root_safe` across `install-script`/`config_value`/`remote_secret`/`remote_key`, bound `remote_secret` reads & file size, add `flock`+rollback traps, tighten `restricted_re`, and lock down `--remote` env overrides.
+3. **`hook_lock()` & `LOCK_DIR` hardening ([#81](https://github.com/itsfja/AI-sandbox/issues/81))** — Check ancestor PID in `hook_lock()`, move default `LOCK_DIR` to root-only `0700` `/run/ai-sandbox`, validate `GUARD_STAMP`, and defer `SHARED_LOCK`.
+4. **Host correctness & bake gaps ([#82](https://github.com/itsfja/AI-sandbox/issues/82))** — Fix `require_root_safe` `0002`–`0007` bug, CSV globbing, work-guard fail-open/`.git/config`, `golden_leak_check`/`golden_strip_script` (preserve `/root/.cache/copilot`), Mistral `.env` synthesis, `clobber_disk`, and atomic host writes.
+5. **Supply-chain fetches & shared profile validation ([#83](https://github.com/itsfja/AI-sandbox/issues/83))** — Enforce `--proto '=https' --tlsv1.2` + same-FS locked auto-update, harden `codexdeepseek` host curl, share `10#`-safe egress helper, and reject leading-zero token counts.
+
+---
+
+### Wave 7 — P2/P3: CI/Testing, Docs/Governance & In-CT Isolation
+
+1. **CI supply chain, mock fidelity & test coverage ([#84](https://github.com/itsfja/AI-sandbox/issues/84))** — Pin CI actions & `PSScriptAnalyzer`, harden `pct`/`vzdump`/`curl` mocks, clean test `/tmp` dirs, and add `pwsh`/desktop/`vscode-connect`/`geminiproxy` tests.
+2. **Documentation sync & repo governance ([#85](https://github.com/itsfja/AI-sandbox/issues/85))** — Sync `README.md`/`cheatsheet.md`, document threat-model caveats, enforce LF on mocks/`.mjs`, add `SECURITY.md`/`dependabot.yml`, and publish versioned tags.
+3. **Non-root in-CT isolation & per-agent SSH keys ([#86](https://github.com/itsfja/AI-sandbox/issues/86))** — Run agents as a dedicated unprivileged in-CT user (enforcing Layer-1 policies & `geminiproxy` key isolation), add `pids.max` cap, and support per-agent SSH keys + pinned `export` `known_hosts`.
 
 ---
 
 ## Tracking Hygiene
 
-- Reference the corresponding issue (`Fixes #NN`) in each PR and keep CI green (`bash -n`, `shellcheck -S warning`, `tests/run-tests.sh`, `tests/run-remote-tests.sh`, and `PSScriptAnalyzer`).
+- Reference the corresponding issue (`Fixes #NN`) in each PR and keep CI green (`bash -n`, `shellcheck -S warning`, `tests/run-tests.sh`, `tests/run-remote-tests.sh`, `tests/test-gemini-proxy.mjs`, and `PSScriptAnalyzer`).
 - As waves complete, mark items done here or roll completed milestones into the [README Roadmap](README.md#roadmap).

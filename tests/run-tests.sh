@@ -1726,6 +1726,52 @@ G="$T/ct/1048/root/provision-base.sh"
 check_sh "bake with gemini + geminiproxy installs @google/gemini-cli once and never bakes credentials" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,geminiproxy,mistral,vibedeepseek$" "$T/state/golden/stamp" && [ "$(grep -c "@google/gemini-cli" "$G")" = 1 ] && [ "$(grep -c "^gemini --version$" "$G")" = 2 ] && [ ! -e "$T/ct/1048/etc/ai-sandbox-gemini-proxy/upstream.env" ] && [ ! -e "$T/ct/1048/root/.gemini/.env" ]'
 rm -f "$PD"/*.sh
 
+echo "== wave 5: host trust boundaries (#74) and geminiproxy cross-provider key isolation (#78)"
+fresh
+run "$S" up mistral >/dev/null 2>&1
+out="$(run MOCK_IP=$'192.168.3.77\tProxyCommand evil' "$S" ip mistral 2>&1)"; rc=$?
+check_sh "sandbox_ip rejects tab/directive-injected IP output (#74)" '[ $rc -eq 0 ] && [ -z "$out" ]'
+out="$(run MOCK_IP='not-an-ip' "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "sshinfo refuses invalid IP from sandbox_ip (#74)" '[ $rc -ne 0 ] && grep -q "no IP for the mistral sandbox" <<<"$out"'
+
+# #74: rescue_archive passes --exclude-path for injected credentials and SSH keys
+fresh
+WORK='  /root/proj: 0 modified, 0 new, 1 unpushed'
+DUMP="$T/bk/dump"; mkdir -p "$DUMP"
+printf 'dir: backup1\n\tpath %s/bk\n\tcontent backup\n' "$T" > "$T/storage.cfg"
+run "$S" up mistral >/dev/null 2>&1
+: > "$T/calls.log"
+out="$(run STORAGE_CFG="$T/storage.cfg" MOCK_DUMPDIR="$DUMP" MOCK_WORK="$WORK" FORCE=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "rescue_archive excludes profile credentials and SSH keys from vzdump (#74)" '[ $rc -eq 0 ] && grep -q -- "--exclude-path /root/.vibe/.env" "$T/calls.log" && grep -q -- "--exclude-path /root/.ssh/authorized_keys" "$T/calls.log" && grep -q -- "--exclude-path /etc/ssh/ssh_host_\*" "$T/calls.log"'
+
+# #74: cmd_down and cmd_purge call guard_ct BEFORE attaching to or stopping a foreign CT
+fresh
+mkdir -p "$T/conf" "$T/run"
+printf 'hostname: prod-db\ntags: production\n' > "$T/conf/1051.conf"
+: > "$T/run/1051"
+: > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" down mistral 2>&1)"; rc=$?
+check_sh "down refuses foreign CT before work_guard or pct stop (#74)" '[ $rc -ne 0 ] && grep -q "refusing to touch CT 1051" <<<"$out" && [ -e "$T/run/1051" ] && calls_lack "^pct stop 1051" && calls_lack "^lxc-attach -n 1051"'
+: > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" purge mistral 2>&1)"; rc=$?
+check_sh "purge refuses foreign CT before work_guard or pct stop (#74)" '[ $rc -ne 0 ] && grep -q "refusing to touch CT 1051" <<<"$out" && [ -e "$T/run/1051" ] && calls_lack "^pct stop 1051" && calls_lack "^lxc-attach -n 1051"'
+
+# #78: geminiproxy never leaks DEEPSEEK_API_KEY to custom URLs or OPENAI_API_KEY to DeepSeek
+fresh
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+dropin geminiproxy < "$(cd "$HERE/../.." && pwd)/examples/profiles/geminiproxy.sh"
+mkdir -p "$T/state/geminiproxy"
+printf 'DEEPSEEK_API_KEY=sk-ds-secret\nOPENAI_API_KEY=sk-oai-secret\n' > "$T/state/geminiproxy/secrets.env"; chmod 600 "$T/state/geminiproxy/secrets.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up geminiproxy 2>&1)"; rc=$?
+# shellcheck disable=SC2034
+GU="$T/ct/1065/etc/ai-sandbox-gemini-proxy/upstream.env"
+check_sh "geminiproxy default DeepSeek endpoint uses DEEPSEEK_API_KEY even when OPENAI_API_KEY is present (#78)" '[ $rc -eq 0 ] && grep -qx "UPSTREAM_API_KEY=sk-ds-secret" "$GU"'
+printf 'DEEPSEEK_API_KEY=sk-ds-secret\n' > "$T/state/geminiproxy/secrets.env"
+printf 'GEMINI_OPENAI_BASE_URL=http://192.168.3.50:8080/v1\nGEMINI_MODEL=qwen3-coder\n' > "$T/state/geminiproxy/config.env"; chmod 600 "$T/state/geminiproxy/config.env"
+out="$(run EGRESS_ALLOW=192.168.3.50:8080 FORCE=1 RESCUE=0 "$S" up geminiproxy 2>&1)"; rc=$?
+check_sh "geminiproxy custom endpoint never falls back to leaking DEEPSEEK_API_KEY (#78)" '[ $rc -eq 0 ] && grep -qx "UPSTREAM_API_KEY=" "$GU"'
+rm -f "$PD"/*.sh
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

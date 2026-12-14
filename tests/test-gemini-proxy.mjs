@@ -433,6 +433,102 @@ try {
     assert.equal(j.error.status, 'RESOURCE_EXHAUSTED');
     assert.equal(j.error.message, 'Rate limit exceeded');
   });
+
+  await test('malformed percent-encoding returns 400 and does not crash daemon (#78)', async () => {
+    const r = await fetch(`${baseUrl}/v1beta/models/gemini%ZZ:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': PROXY_TOKEN },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
+    });
+    assert.equal(r.status, 400);
+    const h = await fetch(`${baseUrl}/healthz`);
+    assert.equal(h.status, 200);
+  });
+
+  await test('non-object JSON body (null) returns 400 and does not crash daemon (#78)', async () => {
+    const r = await fetch(`${baseUrl}/v1beta/models/deepseek-v4-pro:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': PROXY_TOKEN },
+      body: 'null',
+    });
+    assert.equal(r.status, 400);
+    const h = await fetch(`${baseUrl}/healthz`);
+    assert.equal(h.status, 200);
+  });
+
+  await test('primitive tool parameters, non-string mimeType, and __proto__ keys are handled safely (#78)', async () => {
+    upstreamHandler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'cmpl-safe',
+        model: 'deepseek-v4-pro',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      }));
+    };
+    const r = await fetch(`${baseUrl}/v1beta/models/deepseek-v4-pro:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': PROXY_TOKEN },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 123, data: 'abc' } }] }],
+        tools: [{
+          functionDeclarations: [
+            { name: 'bad_params', parameters: true },
+            { name: 'proto_test', parameters: JSON.parse('{"type":"OBJECT","properties":{"__proto__":{"type":"STRING"},"ok":{"type":"STRING"}}}') },
+          ],
+        }],
+      }),
+    });
+    assert.equal(r.status, 200);
+    assert.deepEqual(lastUpstreamReq.body.tools[0].function.parameters, { type: 'object', properties: {} });
+    assert.equal(Object.hasOwn(lastUpstreamReq.body.tools[1].function.parameters.properties, '__proto__'), false);
+    assert.deepEqual(lastUpstreamReq.body.tools[1].function.parameters.properties.ok, { type: 'string' });
+  });
+
+  await test('deeply nested tool schema (>32 levels) returns 400 without stack overflow (#78)', async () => {
+    let deep = { type: 'STRING' };
+    for (let i = 0; i < 40; i++) deep = { type: 'OBJECT', properties: { a: deep } };
+    const r = await fetch(`${baseUrl}/v1beta/models/deepseek-v4-pro:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': PROXY_TOKEN },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+        tools: [{ functionDeclarations: [{ name: 'deep', parameters: deep }] }],
+      }),
+    });
+    assert.equal(r.status, 400);
+  });
+
+  await test('upstream HTTP 307 redirect is rejected (no redirect SSRF) (#78)', async () => {
+    upstreamHandler = (_req, res) => {
+      res.writeHead(307, { location: `http://127.0.0.1:${proxyPort}/healthz` });
+      res.end();
+    };
+    const r = await fetch(`${baseUrl}/v1beta/models/deepseek-v4-pro:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': PROXY_TOKEN },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
+    });
+    assert.equal(r.status, 502);
+  });
+
+  await test('empty PROXY_TOKEN fails closed on startup (#78)', async () => {
+    const failPort = await getFreePort();
+    const exitCode = await new Promise((resolve) => {
+      const p = spawn(process.execPath, [proxyPath], {
+        env: {
+          ...process.env,
+          PROXY_HOST: '127.0.0.1',
+          PROXY_PORT: String(failPort),
+          PROXY_TOKEN: '',
+          UPSTREAM_BASE_URL: `http://127.0.0.1:${upstreamPort}/v1`,
+          UPSTREAM_MODEL: 'deepseek-v4-pro',
+        },
+        stdio: 'ignore',
+      });
+      p.on('exit', (code) => resolve(code));
+    });
+    assert.notEqual(exitCode, 0);
+  });
 } finally {
   proxyProc.kill('SIGTERM');
   upstreamServer.close();

@@ -1,11 +1,26 @@
 #!/usr/bin/env bash
-# Mock lxc-info: only `lxc-info -n <id> -sH`. RUNNING while $MOCK_T/run/<id>
-# (or mid-Stop, $MOCK_T/stopping/<id>) exists, STOPPED when configured,
-# else "doesn't exist" like a CT lxc has never started.
+# Mock lxc-info: supports `lxc-info -n <id> -sH` (state) and `-iH` (host-side IP).
+# RUNNING while $MOCK_T/run/<id> (or mid-Stop, $MOCK_T/stopping/<id>) exists,
+# STOPPED when configured, else "doesn't exist" like a CT lxc has never started.
 T="${MOCK_T:?}"
 echo "lxc-info $*" >> "$T/calls.log"
-id=""
-while [ $# -gt 0 ]; do case "$1" in -n) id="$2"; shift 2 ;; *) shift ;; esac; done
+id="" mode="state"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n) id="$2"; shift 2 ;;
+    -iH|-i) mode="ip"; shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$mode" = ip ]; then
+  [ -e "$T/run/$id" ] || exit 0
+  if [ "${MOCK_IP+set}" = set ]; then
+    [ -z "$MOCK_IP" ] || printf '%s\n' "$MOCK_IP"
+  else
+    echo "192.168.3.77"
+  fi
+  exit 0
+fi
 if [ -e "$T/run/$id" ] || [ -e "$T/stopping/$id" ]; then echo RUNNING
 elif [ -e "$T/conf/$id.conf" ]; then echo STOPPED
 else echo "$id doesn't exist" >&2; exit 1

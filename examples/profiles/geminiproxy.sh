@@ -136,16 +136,20 @@ const SMALL_MODEL = process.env.UPSTREAM_SMALL_MODEL || DEFAULT_MODEL;
 const TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || '300000');
 const STREAM_USAGE = (process.env.UPSTREAM_STREAM_USAGE || 'on') !== 'off';
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
+const MAX_UPSTREAM_BYTES = 20 * 1024 * 1024;
+const MAX_SSE_LINE_BYTES = 4 * 1024 * 1024;
+const MAX_TOOL_CALLS = 128;
+const MAX_TOOL_ARGS_BYTES = 2 * 1024 * 1024;
+const MAX_SCHEMA_DEPTH = 32;
 
-if (!UPSTREAM_BASE || !DEFAULT_MODEL) {
-  console.error('gemini-openai-proxy: UPSTREAM_BASE_URL and UPSTREAM_MODEL are required');
+if (!UPSTREAM_BASE || !DEFAULT_MODEL || !PROXY_TOKEN) {
+  console.error('gemini-openai-proxy: UPSTREAM_BASE_URL, UPSTREAM_MODEL, and PROXY_TOKEN are required');
   process.exit(1);
 }
 
-const TOKEN_DIGEST = PROXY_TOKEN ? crypto.createHash('sha256').update(PROXY_TOKEN).digest() : null;
+const TOKEN_DIGEST = crypto.createHash('sha256').update(PROXY_TOKEN).digest();
 
 function tokenValid(req, url) {
-  if (!TOKEN_DIGEST) return true;
   let got = req.headers['x-goog-api-key'];
   if (Array.isArray(got)) got = got[0];
   if (!got) {
@@ -157,14 +161,21 @@ function tokenValid(req, url) {
   return crypto.timingSafeEqual(crypto.createHash('sha256').update(String(got)).digest(), TOKEN_DIGEST);
 }
 
+function httpError(statusCode, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
 function geminiError(code, message) {
   const map = { 400: 'INVALID_ARGUMENT', 401: 'UNAUTHENTICATED', 403: 'PERMISSION_DENIED', 404: 'NOT_FOUND', 413: 'INVALID_ARGUMENT', 429: 'RESOURCE_EXHAUSTED', 503: 'UNAVAILABLE', 504: 'DEADLINE_EXCEEDED' };
   return { error: { code, message: String(message || 'Upstream error'), status: map[code] || 'INTERNAL' } };
 }
 
-function sendJson(res, status, obj) {
+function sendJson(res, status, obj, extraHeaders = {}) {
+  if (res.writableEnded || res.destroyed) return;
   const buf = Buffer.from(JSON.stringify(obj));
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': buf.length });
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': buf.length, ...extraHeaders });
   res.end(buf);
 }
 
@@ -172,27 +183,61 @@ function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
     req.on('data', (c) => {
+      if (settled) return;
       total += c.length;
       if (total > MAX_BODY_BYTES) {
-        const err = new Error('Request body too large');
-        err.statusCode = 413;
-        req.destroy();
-        reject(err);
+        settled = true;
+        chunks.length = 0;
+        req.resume();
+        reject(httpError(413, 'Request body too large'));
         return;
       }
       chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (!settled) { settled = true; resolve(Buffer.concat(chunks).toString('utf8')); }
+    });
+    req.on('error', (err) => {
+      if (!settled) { settled = true; reject(err); }
+    });
   });
+}
+
+async function readUpstreamText(upstream, maxBytes) {
+  const reader = upstream.body?.getReader();
+  if (!reader) return '';
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw httpError(502, 'Upstream response too large');
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 // Route Google/Gemini built-in model names and internal utility aliases to the
 // configured primary or small upstream model; pass explicit 3rd-party model IDs
 // through unchanged so `gemini -m <model>` works directly.
 function resolveModel(raw) {
-  const name = decodeURIComponent(String(raw || '')).replace(/^models\//, '');
+  let decoded;
+  try {
+    decoded = decodeURIComponent(String(raw || ''));
+  } catch {
+    throw httpError(400, 'Malformed model path encoding');
+  }
+  const name = decoded.replace(/^models\//, '');
   if (!name) return DEFAULT_MODEL;
   if (/^(gemini-|gemma-|auto$|auto-|pro$|flash$|flash-lite$)/i.test(name)) {
     if (/(flash|lite)/i.test(name) && !/pro/i.test(name)) return SMALL_MODEL;
@@ -203,20 +248,24 @@ function resolveModel(raw) {
 
 // Normalize Gemini's OpenAPI-subset schema (e.g. uppercase TYPE enums, nullable)
 // into standard JSON Schema accepted by OpenAI-compatible endpoints.
-function normalizeSchema(schema) {
-  if (Array.isArray(schema)) return schema.map(normalizeSchema);
+function normalizeSchema(schema, depth = 0) {
+  if (depth > MAX_SCHEMA_DEPTH) throw httpError(400, 'Tool schema nesting depth exceeded');
+  if (Array.isArray(schema)) return schema.map((item) => normalizeSchema(item, depth + 1));
   if (!schema || typeof schema !== 'object') return schema;
   const out = {};
   for (const [k, v] of Object.entries(schema)) {
-    if (k === 'nullable' || k === 'propertyOrdering') continue;
+    if (k === 'nullable' || k === 'propertyOrdering' || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
     if (k === 'type' && typeof v === 'string') {
       out.type = v.toLowerCase();
-    } else if (k === 'properties' && v && typeof v === 'object') {
+    } else if (k === 'properties' && v && typeof v === 'object' && !Array.isArray(v)) {
       const props = {};
-      for (const [pk, pv] of Object.entries(v)) props[pk] = normalizeSchema(pv);
+      for (const [pk, pv] of Object.entries(v)) {
+        if (pk === '__proto__' || pk === 'constructor' || pk === 'prototype') continue;
+        props[pk] = normalizeSchema(pv, depth + 1);
+      }
       out.properties = props;
     } else {
-      out[k] = normalizeSchema(v);
+      out[k] = normalizeSchema(v, depth + 1);
     }
   }
   return out;
@@ -271,6 +320,9 @@ function mapUsage(u) {
 }
 
 function buildOpenAIRequest(body, model, stream) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw httpError(400, 'Request body must be a JSON object');
+  }
   const messages = [];
   const sys = body.systemInstruction || body.system_instruction;
   let sysText = '';
@@ -278,7 +330,8 @@ function buildOpenAIRequest(body, model, stream) {
     sysText = typeof sys === 'string' ? sys : extractText(sys.parts);
   }
 
-  const cfg = body.generationConfig || body.generation_config || {};
+  const rawCfg = body.generationConfig || body.generation_config;
+  const cfg = rawCfg && typeof rawCfg === 'object' && !Array.isArray(rawCfg) ? rawCfg : {};
   const wantJson = cfg.responseMimeType === 'application/json' || cfg.response_mime_type === 'application/json';
   if (wantJson) {
     const schema = cfg.responseJsonSchema || cfg.responseSchema || cfg.response_schema;
@@ -350,8 +403,8 @@ function buildOpenAIRequest(body, model, stream) {
         contentParts.push({ type: 'text', text: p.text });
       } else if (p.inlineData || p.inline_data) {
         const d = p.inlineData || p.inline_data;
-        const mime = d.mimeType || d.mime_type || 'application/octet-stream';
-        if (mime.startsWith('image/') && d.data) {
+        const mime = String(d?.mimeType || d?.mime_type || 'application/octet-stream');
+        if (mime.startsWith('image/') && typeof d?.data === 'string' && d.data) {
           hasImage = true;
           contentParts.push({ type: 'image_url', image_url: { url: `data:${mime};base64,${d.data}` } });
         } else {
@@ -385,7 +438,10 @@ function buildOpenAIRequest(body, model, stream) {
     for (const fn of decls) {
       if (!fn?.name) continue;
       const rawParams = fn.parametersJsonSchema || fn.parameters;
-      const params = rawParams ? normalizeSchema(rawParams) : { type: 'object', properties: {} };
+      const normalized = rawParams ? normalizeSchema(rawParams) : null;
+      const params = normalized && typeof normalized === 'object' && !Array.isArray(normalized)
+        ? normalized
+        : { type: 'object', properties: {} };
       if (!params.type) params.type = 'object';
       if (params.type === 'object' && !params.properties) params.properties = {};
       tools.push({
@@ -454,7 +510,8 @@ async function handleGenerate(req, res, url, rawModel, stream) {
   try {
     body = JSON.parse(await readBody(req) || '{}');
   } catch (err) {
-    return sendJson(res, err.statusCode || 400, geminiError(err.statusCode || 400, err.message));
+    const code = err.statusCode || 400;
+    return sendJson(res, code, geminiError(code, err.message), code === 413 ? { connection: 'close' } : {});
   }
 
   const upstreamModel = resolveModel(rawModel);
@@ -472,6 +529,7 @@ async function handleGenerate(req, res, url, rawModel, stream) {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
+      redirect: 'error',
       signal: ac.signal,
     });
   } catch (err) {
@@ -481,9 +539,9 @@ async function handleGenerate(req, res, url, rawModel, stream) {
   }
 
   if (!upstream.ok) {
-    clearTimeout(timer);
     let errText = '';
-    try { errText = await upstream.text(); } catch {}
+    try { errText = await readUpstreamText(upstream, MAX_UPSTREAM_BYTES); } catch {}
+    clearTimeout(timer);
     let msg = errText || upstream.statusText;
     try {
       const parsed = JSON.parse(errText);
@@ -494,7 +552,8 @@ async function handleGenerate(req, res, url, rawModel, stream) {
 
   if (!stream) {
     try {
-      const data = await upstream.json();
+      const rawText = await readUpstreamText(upstream, MAX_UPSTREAM_BYTES);
+      const data = JSON.parse(rawText);
       clearTimeout(timer);
       return sendJson(res, 200, openAIResponseToGemini(data, upstreamModel));
     } catch (err) {
@@ -505,6 +564,7 @@ async function handleGenerate(req, res, url, rawModel, stream) {
 
   const sse = (url.searchParams.get('alt') || '').toLowerCase() === 'sse';
   const emit = (chunkObj) => {
+    if (res.writableEnded || res.destroyed) return;
     if (sse) {
       res.write(`data: ${JSON.stringify(chunkObj)}\r\n\r\n`);
     } else {
@@ -513,6 +573,12 @@ async function handleGenerate(req, res, url, rawModel, stream) {
     }
   };
   let emitCount = 0;
+
+  if (res.writableEnded || res.destroyed) {
+    clearTimeout(timer);
+    await upstream.body?.cancel().catch(() => {});
+    return;
+  }
 
   res.writeHead(200, sse
     ? { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', 'connection': 'keep-alive' }
@@ -554,6 +620,60 @@ async function handleGenerate(req, res, url, rawModel, stream) {
     pendingFinish = null;
   };
 
+  const processLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.startsWith('data:')) return;
+    const dataStr = trimmed.slice(5).trim();
+    if (!dataStr || dataStr === '[DONE]') {
+      if (!finished) flushFinish(pendingFinish || 'stop', lastUsage);
+      return;
+    }
+    let evt;
+    try { evt = JSON.parse(dataStr); } catch { return; }
+    if (evt.model) modelVersion = evt.model;
+    if (evt.usage) lastUsage = evt.usage;
+
+    const choice = evt.choices?.[0];
+    if (!choice) {
+      if (evt.usage && finished) {
+        emit({ candidates: [], usageMetadata: mapUsage(evt.usage), modelVersion });
+      }
+      return;
+    }
+    const delta = choice.delta || {};
+    const reasoning = delta.reasoning_content ?? delta.reasoning;
+    if (typeof reasoning === 'string' && reasoning.length) {
+      emit({ candidates: [{ content: { role: 'model', parts: [{ text: reasoning, thought: true }] }, index: 0 }], modelVersion });
+    }
+    if (typeof delta.content === 'string' && delta.content.length) {
+      emit({ candidates: [{ content: { role: 'model', parts: [{ text: delta.content }] }, index: 0 }], modelVersion });
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx = typeof tc.index === 'number' ? tc.index : 0;
+        let entry = toolAcc.get(idx);
+        if (!entry) {
+          if (toolAcc.size >= MAX_TOOL_CALLS) throw new Error('Too many tool calls in upstream stream');
+          entry = { id: '', name: '', args: '' };
+          toolAcc.set(idx, entry);
+        }
+        if (tc.id) entry.id = String(tc.id);
+        if (tc.function?.name) {
+          entry.name += String(tc.function.name);
+          if (entry.name.length > 1024) throw new Error('Tool name too large in upstream stream');
+        }
+        if (typeof tc.function?.arguments === 'string') {
+          entry.args += tc.function.arguments;
+          if (entry.args.length > MAX_TOOL_ARGS_BYTES) throw new Error('Tool arguments too large in upstream stream');
+        }
+      }
+    }
+    if (choice.finish_reason) {
+      pendingFinish = choice.finish_reason;
+      flushFinish(choice.finish_reason, evt.usage || lastUsage);
+    }
+  };
+
   const reader = upstream.body?.getReader();
   const decoder = new TextDecoder();
   let buf = '';
@@ -563,55 +683,13 @@ async function handleGenerate(req, res, url, rawModel, stream) {
       const { value, done } = await reader.read();
       if (done) break;
       buf += decoder.decode(value, { stream: true });
+      if (buf.length > MAX_SSE_LINE_BYTES) throw new Error('Upstream SSE line too large');
       const lines = buf.split(/\r?\n/);
       buf = lines.pop() || '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data:')) continue;
-        const dataStr = trimmed.slice(5).trim();
-        if (!dataStr || dataStr === '[DONE]') {
-          if (!finished) flushFinish(pendingFinish || 'stop', lastUsage);
-          continue;
-        }
-        let evt;
-        try { evt = JSON.parse(dataStr); } catch { continue; }
-        if (evt.model) modelVersion = evt.model;
-        if (evt.usage) lastUsage = evt.usage;
-
-        const choice = evt.choices?.[0];
-        if (!choice) {
-          if (evt.usage && finished) {
-            emit({ candidates: [], usageMetadata: mapUsage(evt.usage), modelVersion });
-          }
-          continue;
-        }
-        const delta = choice.delta || {};
-        const reasoning = delta.reasoning_content ?? delta.reasoning;
-        if (typeof reasoning === 'string' && reasoning.length) {
-          emit({ candidates: [{ content: { role: 'model', parts: [{ text: reasoning, thought: true }] }, index: 0 }], modelVersion });
-        }
-        if (typeof delta.content === 'string' && delta.content.length) {
-          emit({ candidates: [{ content: { role: 'model', parts: [{ text: delta.content }] }, index: 0 }], modelVersion });
-        }
-        if (Array.isArray(delta.tool_calls)) {
-          for (const tc of delta.tool_calls) {
-            const idx = typeof tc.index === 'number' ? tc.index : 0;
-            let entry = toolAcc.get(idx);
-            if (!entry) {
-              entry = { id: '', name: '', args: '' };
-              toolAcc.set(idx, entry);
-            }
-            if (tc.id) entry.id = tc.id;
-            if (tc.function?.name) entry.name += tc.function.name;
-            if (typeof tc.function?.arguments === 'string') entry.args += tc.function.arguments;
-          }
-        }
-        if (choice.finish_reason) {
-          pendingFinish = choice.finish_reason;
-          flushFinish(choice.finish_reason, evt.usage || lastUsage);
-        }
-      }
+      for (const line of lines) processLine(line);
     }
+    buf += decoder.decode();
+    if (buf.trim()) processLine(buf);
     if (!finished) flushFinish(pendingFinish || 'stop', lastUsage);
   } catch (err) {
     if (!finished) {
@@ -619,8 +697,11 @@ async function handleGenerate(req, res, url, rawModel, stream) {
     }
   } finally {
     clearTimeout(timer);
-    if (!sse) res.write(']');
-    res.end();
+    if (reader) await reader.cancel().catch(() => {});
+    if (!res.writableEnded && !res.destroyed) {
+      if (!sse) res.write(']');
+      res.end();
+    }
   }
 }
 
@@ -629,51 +710,69 @@ async function handleCountTokens(req, res) {
   try {
     raw = await readBody(req);
   } catch (err) {
-    return sendJson(res, err.statusCode || 400, geminiError(err.statusCode || 400, err.message));
+    const code = err.statusCode || 400;
+    return sendJson(res, code, geminiError(code, err.message), code === 413 ? { connection: 'close' } : {});
   }
   const est = Math.max(1, Math.ceil(raw.length / 4));
   return sendJson(res, 200, { totalTokens: est });
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
-  if (req.method === 'GET' && url.pathname === '/healthz') {
-    return sendJson(res, 200, { ok: true, model: DEFAULT_MODEL, smallModel: SMALL_MODEL });
-  }
-  if (!tokenValid(req, url)) {
-    return sendJson(res, 401, geminiError(401, 'Invalid or missing proxy API key'));
-  }
+  try {
+    let url;
+    try {
+      url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
+    } catch {
+      return sendJson(res, 400, geminiError(400, 'Malformed request URL'));
+    }
+    if (req.method === 'GET' && url.pathname === '/healthz') {
+      return sendJson(res, 200, { ok: true, model: DEFAULT_MODEL, smallModel: SMALL_MODEL });
+    }
+    if (!tokenValid(req, url)) {
+      return sendJson(res, 401, geminiError(401, 'Invalid or missing proxy API key'));
+    }
 
-  const m = url.pathname.match(/^\/v1(?:beta)?\/models\/(.+?):(generateContent|streamGenerateContent|countTokens)$/);
-  if (req.method === 'POST' && m) {
-    const [, modelPath, action] = m;
-    if (action === 'countTokens') return handleCountTokens(req, res);
-    return handleGenerate(req, res, url, modelPath, action === 'streamGenerateContent');
-  }
+    const m = url.pathname.match(/^\/v1(?:beta)?\/models\/(.+?):(generateContent|streamGenerateContent|countTokens)$/);
+    if (req.method === 'POST' && m) {
+      const [, modelPath, action] = m;
+      if (action === 'countTokens') return await handleCountTokens(req, res);
+      return await handleGenerate(req, res, url, modelPath, action === 'streamGenerateContent');
+    }
 
-  if (req.method === 'GET' && /^\/v1(?:beta)?\/models\/?$/.test(url.pathname)) {
-    const names = [...new Set([DEFAULT_MODEL, SMALL_MODEL])];
-    return sendJson(res, 200, {
-      models: names.map((n) => ({
+    if (req.method === 'GET' && /^\/v1(?:beta)?\/models\/?$/.test(url.pathname)) {
+      const names = [...new Set([DEFAULT_MODEL, SMALL_MODEL])];
+      return sendJson(res, 200, {
+        models: names.map((n) => ({
+          name: `models/${n}`,
+          displayName: n,
+          supportedGenerationMethods: ['generateContent', 'streamGenerateContent', 'countTokens'],
+        })),
+      });
+    }
+
+    const single = url.pathname.match(/^\/v1(?:beta)?\/models\/(.+)$/);
+    if (req.method === 'GET' && single) {
+      const n = resolveModel(single[1]);
+      return sendJson(res, 200, {
         name: `models/${n}`,
         displayName: n,
         supportedGenerationMethods: ['generateContent', 'streamGenerateContent', 'countTokens'],
-      })),
-    });
-  }
+      });
+    }
 
-  const single = url.pathname.match(/^\/v1(?:beta)?\/models\/(.+)$/);
-  if (req.method === 'GET' && single) {
-    const n = resolveModel(single[1]);
-    return sendJson(res, 200, {
-      name: `models/${n}`,
-      displayName: n,
-      supportedGenerationMethods: ['generateContent', 'streamGenerateContent', 'countTokens'],
-    });
+    return sendJson(res, 404, geminiError(404, `Unsupported route: ${req.method} ${url.pathname}`));
+  } catch (err) {
+    const code = err?.statusCode || 500;
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+      sendJson(res, code, geminiError(code, err?.message || 'Internal proxy error'));
+    } else if (!res.writableEnded && !res.destroyed) {
+      res.end();
+    }
   }
-
-  return sendJson(res, 404, geminiError(404, `Unsupported route: ${req.method} ${url.pathname}`));
 });
+
+server.headersTimeout = 30000;
+server.keepAliveTimeout = 60000;
 
 server.listen(PORT, HOST, () => {
   console.log(`gemini-openai-proxy listening on http://${HOST}:${PORT} -> ${UPSTREAM_BASE} (model=${DEFAULT_MODEL}, small=${SMALL_MODEL})`);
@@ -681,15 +780,16 @@ server.listen(PORT, HOST, () => {
 PROXY_EOF
 }
 
-# secrets.env holds OPENAI_API_KEY=<key> or DEEPSEEK_API_KEY=<key> (parsed,
-# never executed). For a keyless local LAN server (custom GEMINI_OPENAI_BASE_URL
-# pointing off DeepSeek), an empty secrets.env is accepted.
+# secrets.env holds DEEPSEEK_API_KEY=<key> for the default DeepSeek endpoint, or
+# OPENAI_API_KEY=<key> when GEMINI_OPENAI_BASE_URL points at a custom provider
+# (parsed, never executed). For a keyless local LAN server (custom
+# GEMINI_OPENAI_BASE_URL pointing off DeepSeek), an empty secrets.env is accepted.
 #
 # Upstream credentials go only into /etc/ai-sandbox-gemini-proxy/upstream.env
 # (mode 600, loaded by the systemd service). Gemini CLI gets only a per-spawn
 # random token for http://127.0.0.1:<port> in /root/.gemini/.env.
 profile_geminiproxy_credentials() {
-  local base host port_url is_deepseek=0 key oai ds model small proxy_port timeout_ms stream_usage token
+  local base host port_url is_deepseek=0 key model small proxy_port timeout_ms stream_usage token
   base="${GEMINI_OPENAI_BASE_URL:-https://api.deepseek.com/v1}"
   base="${base%/}"
   # plain http(s)://host[:port][/path], so it can never break out of env/JSON
@@ -709,13 +809,17 @@ profile_geminiproxy_credentials() {
   esac
   [[ "$base" =~ ^https://api\.deepseek\.com(/|$) ]] && is_deepseek=1
 
-  oai="$(secrets_get OPENAI_API_KEY "$SECRETS_FILE")"
-  ds="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
-  key="${oai:-$ds}"
+  # Select key strictly by target provider so keys are never leaked across providers
+  if [ "$is_deepseek" -eq 1 ]; then
+    key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
+    [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
+  else
+    key="$(secrets_get OPENAI_API_KEY "$SECRETS_FILE")"
+  fi
   [ -z "$key" ] || [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] \
     || die "API key in $SECRETS_FILE has characters a key never contains"
-  if [ "$is_deepseek" -eq 1 ] && [ -z "$key" ]; then
-    die "no DEEPSEEK_API_KEY (or OPENAI_API_KEY) line in $SECRETS_FILE"
+  if [ -n "$key" ] && [[ "$base" == http://* ]]; then
+    echo "warning: sending OPENAI_API_KEY over plaintext HTTP ($base); use https:// for remote endpoints" >&2
   fi
 
   if [ "$is_deepseek" -eq 1 ]; then
@@ -748,6 +852,7 @@ profile_geminiproxy_credentials() {
   profile_geminiproxy_egress_note "$host" "$port_url"
 
   token="ai-sandbox-$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+  [[ "$token" =~ ^ai-sandbox-[0-9a-f]{48}$ ]] || die "failed to generate proxy token"
 
   profile_geminiproxy_proxy_source \
     | ct_push_stdin /usr/local/lib/ai-sandbox/gemini-openai-proxy.mjs 755 || return 1
@@ -777,6 +882,8 @@ ExecStart=/usr/bin/env node /usr/local/lib/ai-sandbox/gemini-openai-proxy.mjs
 Restart=on-failure
 RestartSec=1
 NoNewPrivileges=yes
+MemoryMax=512M
+TasksMax=64
 
 [Install]
 WantedBy=multi-user.target
@@ -801,15 +908,18 @@ EOF
     touch /etc/environment
     grep -v "^GOOGLE_GEMINI_BASE_URL=" /etc/environment > /etc/environment.tmp || true
     printf "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:%s\n" "$port" >> /etc/environment.tmp
+    chmod 644 /etc/environment.tmp
     mv /etc/environment.tmp /etc/environment
     systemctl daemon-reload
-    systemctl enable --now ai-sandbox-gemini-proxy.service
+    systemctl enable ai-sandbox-gemini-proxy.service
     systemctl restart ai-sandbox-gemini-proxy.service
     for _ in 1 2 3 4 5 6 7 8 9 10; do
       curl -fsS "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1 && exit 0
       sleep 0.2
     done
-    echo "warning: ai-sandbox-gemini-proxy did not answer /healthz within 2s" >&2
+    echo "error: ai-sandbox-gemini-proxy did not answer /healthz within 2s" >&2
+    journalctl -u ai-sandbox-gemini-proxy.service -n 20 --no-pager >&2 || true
+    exit 1
   ' bash "$proxy_port" || return 1
 
   echo "credentials injected (host: $SECRETS_FILE -> CT: /etc/ai-sandbox-gemini-proxy/upstream.env; $model / $small via $base through 127.0.0.1:$proxy_port)"

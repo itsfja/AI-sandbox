@@ -1094,9 +1094,20 @@ ct_attach() {   # $1 = CTID, then the command; like `pct exec`, minus the Perl s
 ct_exists()  { [ -f "${PVE_LXC_DIR}/${CTID}.conf" ]; }
 ct_running() { ct_id_running "$CTID"; }
 
-sandbox_ip() {
-  ct_attach "$CTID" sh -c 'hostname -I 2>/dev/null | cut -d" " -f1' 2>/dev/null || true
+sandbox_ip_for() {   # $1 = vmid; validated bare IP (never raw untrusted guest output)
+  local vmid="$1" ip=""
+  # Prefer host-side netlink lookup so guest binaries are never trusted
+  ip="$(lxc-info -n "$vmid" -iH 2>/dev/null | head -n 1)" || true
+  if [ -z "$ip" ]; then
+    ip="$(ct_attach "$vmid" sh -c 'hostname -I 2>/dev/null | cut -d" " -f1' 2>/dev/null)" || true
+    [[ "$ip" != *$'\n'* ]] || return 0
+  fi
+  ip="${ip%$'\r'}"
+  [[ "$ip" != */* ]] && validate_cidr_or_ip "$ip" || return 0
+  printf '%s' "$ip"
 }
+
+sandbox_ip() { sandbox_ip_for "$CTID"; }
 
 # Block device of a volume: lvm/lvmthin from storage.cfg's vgname (instant),
 # anything else through pvesm (Perl, slow).
@@ -1249,10 +1260,21 @@ rescue_archive() {   # vzdump the CT to rescue storage before an approved teardo
     return 0
   }
   ct_exists || return 0
-  local storage out archive
+  local storage out archive p
+  local -a exclude_args=()
+  for p in \
+    /root/.ssh/authorized_keys '/etc/ssh/ssh_host_*' \
+    /root/.netrc /root/.git-credentials /root/.npmrc; do
+    exclude_args+=(--exclude-path "$p")
+  done
+  if declare -F "profile_${AGENT}_credential_paths" >/dev/null 2>&1; then
+    while IFS= read -r p; do
+      [ -n "$p" ] && exclude_args+=(--exclude-path "$p")
+    done < <("profile_${AGENT}_credential_paths")
+  fi
   storage="$(rescue_storage)" || return 1
-  echo "rescue: archiving CT $CTID to '$storage' before teardown ..."
-  if ! out="$(vzdump "$CTID" --mode stop --storage "$storage" --compress zstd 2>&1)"; then
+  echo "rescue: archiving CT $CTID to '$storage' before teardown (credentials excluded) ..."
+  if ! out="$(vzdump "$CTID" --mode stop --storage "$storage" --compress zstd "${exclude_args[@]}" 2>&1)"; then
     echo "$out" >&2
     echo "rescue: vzdump failed - nothing was destroyed" >&2
     return 1
@@ -1958,6 +1980,7 @@ clobber_disk() {
 # Stop-then-park: clobber the disk, destroy the CT, recreate a pristine
 # stopped stub (Start-able in the GUI, hook attached).
 park_sandbox() {
+  guard_ct
   ct_running && pct stop "$CTID"
   clobber_disk
   destroy_sandbox
@@ -2204,7 +2227,8 @@ print_ssh_line() {
 # stays fully on for every other host.
 purge_known_hosts() {   # $1 = sandbox IP
   [ -n "${1:-}" ] || return 0
-  ssh-keygen -R "$1" >/dev/null 2>&1 || true
+  [[ "$1" != */* ]] && validate_cidr_or_ip "$1" || return 0
+  ssh-keygen -R -- "$1" >/dev/null 2>&1 || true
 }
 
 # --------------------------- golden template (bake) --------------------------
@@ -2571,6 +2595,7 @@ cmd_up() {
 cmd_down() {
   [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
   lock_or_die
+  guard_ct
   validate_hardening_config
   work_guard down || die "work guard: refusing to park CT $CTID"
   park_sandbox
@@ -2581,6 +2606,7 @@ cmd_down() {
 cmd_purge() {
   [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
   lock_or_die
+  guard_ct
   work_guard purge || die "work guard: refusing to purge CT $CTID"
   ct_running && pct stop "$CTID"
   destroy_sandbox
@@ -2600,6 +2626,7 @@ cmd_export() {
   [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
   lock_or_die
   ct_running || die "sandbox not running; run 'up' first (export embeds the current IP)"
+  guard_ct
   [ -n "$SSH_KEY_FILE" ] || die "export needs the managed keypair; SSH_PUBKEY-override keys live outside this script"
   local ip mac hostip
   ip="$(sandbox_ip)"
@@ -2876,7 +2903,7 @@ cmd_status_all() {
     found=1
     state="stopped"; ct_id_running "$vmid" && state="running"
     ip=""
-    [ "$state" = "running" ] && ip="$(ct_attach "$vmid" sh -c 'hostname -I 2>/dev/null | cut -d" " -f1' 2>/dev/null || true)"
+    [ "$state" = "running" ] && ip="$(sandbox_ip_for "$vmid")"
     ready="-"
     if [ "$state" = "running" ]; then
       ready="NO"
@@ -2916,15 +2943,17 @@ cmd_agents() {   # [$1 = --meta]
 # (a key CHANGING under a live sandbox would still be refused).
 cmd_ssh() {   # "$@" = optional remote command
   ct_running || die "$AGENT sandbox not running; run '$0 up $AGENT' first"
+  guard_ct
   local ip keyargs=()
   ip="$(sandbox_ip)"
   [ -n "$ip" ] || die "no IP for the $AGENT sandbox (check ${BRIDGE}/DHCP)"
   [ -z "$SSH_PUBKEY" ] && keyargs=(-i "$SSH_KEY_FILE" -o IdentitiesOnly=yes)
-  exec ssh "${keyargs[@]}" -o StrictHostKeyChecking=accept-new "root@${ip}" "$@"
+  exec ssh "${keyargs[@]}" -o StrictHostKeyChecking=accept-new -- "root@${ip}" "$@"
 }
 
 cmd_shell() {
   ct_running || die "$AGENT sandbox not running; run '$0 up $AGENT' first"
+  guard_ct
   pct enter "$CTID"
 }
 
@@ -2936,6 +2965,7 @@ cmd_shell() {
 # userkey is left out with an SSH_PUBKEY override (no managed key).
 cmd_sshinfo() {
   ct_running || die "$AGENT sandbox not running; run '$0 up $AGENT' first"
+  guard_ct
   local ip hostkey re='^ssh-ed25519 [A-Za-z0-9+/]+=*( .*)?$'
   ip="$(sandbox_ip)"
   [ -n "$ip" ] || die "no IP for the $AGENT sandbox (check ${BRIDGE}/DHCP)"
