@@ -57,7 +57,7 @@ profile_qwencodedeepseek_verify() { echo "qwen --version"; }
 # adds DeepSeek's models as OpenAI-compatible providers and picks the
 # default.
 profile_qwencodedeepseek_credentials() {
-  local key model tmp id ids=() i
+  local key model id ids=() i
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
   [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
@@ -65,9 +65,8 @@ profile_qwencodedeepseek_credentials() {
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid QWEN_MODEL '$model' (expected a model id such as deepseek-flash)"
   ids=(deepseek-v4-pro deepseek-flash)
   case " ${ids[*]} " in *" $model "*) ;; *) ids+=("$model") ;; esac
-  tmp="$(mktemp)"
-  printf 'DEEPSEEK_API_KEY=%s\n' "$key" > "$tmp"
-  ct_push_file "$tmp" /root/.qwen/.env 600 || { rm -f "$tmp"; return 1; }
+  printf 'DEEPSEEK_API_KEY=%s\n' "$key" \
+    | ct_push_stdin /root/.qwen/.env 600 || return 1
   {
     echo "{"
     echo '  "modelProviders": {'
@@ -82,9 +81,7 @@ profile_qwencodedeepseek_credentials() {
     echo '  "security": { "auth": { "selectedType": "openai" } },'
     printf '  "model": { "name": "%s" }\n' "$model"
     echo "}"
-  } > "$tmp"
-  ct_push_file "$tmp" /root/.qwen/settings.json 600 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
+  } | ct_push_stdin /root/.qwen/settings.json 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.qwen/.env; $model via DeepSeek's OpenAI-compatible API)"
   if declare -F deepseek_key_check >/dev/null; then deepseek_key_check "$key"; fi
 }

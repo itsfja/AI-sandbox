@@ -54,7 +54,7 @@ profile_goosedeepseek_verify() { echo "goose --version"; }
 # custom provider, custom_providers/deepseek.json, names DeepSeek's API and
 # models and says which secret holds the key.
 profile_goosedeepseek_credentials() {
-  local key model ctx tmp id ids=() i
+  local key model ctx id ids=() i
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
   [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
@@ -64,9 +64,8 @@ profile_goosedeepseek_credentials() {
   [[ "$ctx" =~ ^[0-9]{1,9}$ ]] && [ "$ctx" -gt 0 ] || die "invalid DEEPSEEK_CONTEXT_TOKENS '$ctx' (expected a token count)"
   ids=(deepseek-v4-pro deepseek-flash)
   case " ${ids[*]} " in *" $model "*) ;; *) ids+=("$model") ;; esac
-  tmp="$(mktemp)"
-  printf 'DEEPSEEK_API_KEY: %s\n' "$key" > "$tmp"
-  ct_push_file "$tmp" /root/.config/goose/secrets.yaml 600 || { rm -f "$tmp"; return 1; }
+  printf 'DEEPSEEK_API_KEY: %s\n' "$key" \
+    | ct_push_stdin /root/.config/goose/secrets.yaml 600 || return 1
   {
     echo "{"
     echo '  "name": "deepseek",'
@@ -84,11 +83,13 @@ profile_goosedeepseek_credentials() {
     echo '  "supports_streaming": true,'
     echo '  "preserves_thinking": true'
     echo "}"
-  } > "$tmp"
-  ct_push_file "$tmp" /root/.config/goose/custom_providers/deepseek.json 644 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
+  } | ct_push_stdin /root/.config/goose/custom_providers/deepseek.json 644 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.config/goose/secrets.yaml; $model via a DeepSeek custom provider)"
   if declare -F deepseek_key_check >/dev/null; then deepseek_key_check "$key"; fi
+  # GOOSE_PROVIDER / GOOSE_DISABLE_KEYRING live in config.yaml, which the
+  # policy step writes; with AGENT_HARDEN=off it never runs, so write the
+  # functional settings here (same pattern as profile_mistral_config).
+  [ "$AGENT_HARDEN" = on ] || profile_goosedeepseek_config
 }
 
 profile_goosedeepseek_credential_paths() { echo /root/.config/goose/secrets.yaml; }
@@ -99,9 +100,9 @@ profile_goosedeepseek_credentials_hint() {
 }
 
 # /root/.config/goose/config.yaml (mode 600): DeepSeek as the provider, the
-# file-based secret store, and the defaults below. Goose has no settings a
-# user cannot change, so these are defaults, not locks.
-#   always              no telemetry
+# file-based secret store, and (when AGENT_HARDEN=on) the defaults below.
+# Goose has no settings a user cannot change, so these are defaults, not locks.
+#   always (hardened)   no telemetry
 #   AGENT_AUTO_APPROVE  GOOSE_MODE smart_approve: in a session Goose asks
 #                       before actions that change things, and a one-off
 #                       `goose run` refuses them (Goose needs a terminal to
@@ -111,27 +112,30 @@ profile_goosedeepseek_credentials_hint() {
 #                       Goose's other default extensions stay as they are
 #   AGENT_CONNECTORS    nothing to turn off: Goose's gateways to chat
 #                       platforms need setting up by hand
-profile_goosedeepseek_policy() {
-  local tmp model mode=smart_approve
+profile_goosedeepseek_config() {
+  local model mode=smart_approve
   model="${GOOSE_MODEL:-deepseek-v4-pro}"
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid GOOSE_MODEL '$model' (expected a model id such as deepseek-flash)"
   [ "$AGENT_AUTO_APPROVE" = on ] && mode=auto
-  tmp="$(mktemp)"
   {
     echo "GOOSE_PROVIDER: deepseek"
     echo "GOOSE_MODEL: $model"
     echo "GOOSE_DISABLE_KEYRING: true"
-    echo "GOOSE_TELEMETRY_ENABLED: false"
-    echo "GOOSE_MODE: $mode"
-    if [ "$AGENT_MCP" != on ]; then
-      echo "extensions:"
-      echo "  extensionmanager:"
-      echo "    enabled: false"
-      echo "    type: platform"
-      echo "    name: extensionmanager"
+    if [ "$AGENT_HARDEN" = on ]; then
+      echo "GOOSE_TELEMETRY_ENABLED: false"
+      echo "GOOSE_MODE: $mode"
+      if [ "$AGENT_MCP" != on ]; then
+        echo "extensions:"
+        echo "  extensionmanager:"
+        echo "    enabled: false"
+        echo "    type: platform"
+        echo "    name: extensionmanager"
+      fi
     fi
-  } > "$tmp"
-  ct_push_file "$tmp" /root/.config/goose/config.yaml 600 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
+  } | ct_push_stdin /root/.config/goose/config.yaml 600 || return 1
+}
+
+profile_goosedeepseek_policy() {
+  profile_goosedeepseek_config || return 1
   echo "hardening: injected /root/.config/goose/config.yaml (defaults a user can change)"
 }

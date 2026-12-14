@@ -61,7 +61,7 @@ profile_copilotdeepseek_verify() { echo "copilot --version"; }
 # OpenAI-compatible provider (chat completions) with its two models, and
 # /root/.copilot/settings.json makes the chosen one the default.
 profile_copilotdeepseek_credentials() {
-  local key model ctx out tmp id ids=() i
+  local key model ctx out id ids=() i
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
   [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
@@ -74,7 +74,6 @@ profile_copilotdeepseek_credentials() {
   [ "$out" -lt "$ctx" ] || die "DEEPSEEK_MAX_OUTPUT_TOKENS ($out) must be below DEEPSEEK_CONTEXT_TOKENS ($ctx)"
   ids=(deepseek-v4-pro deepseek-flash)
   case " ${ids[*]} " in *" $model "*) ;; *) ids+=("$model") ;; esac
-  tmp="$(mktemp)"
   {
     echo "{"
     echo '  "providers": ['
@@ -90,11 +89,9 @@ profile_copilotdeepseek_credentials() {
     done
     echo '  ]'
     echo "}"
-  } > "$tmp"
-  ct_push_file "$tmp" /root/.copilot/providers.json 600 || { rm -f "$tmp"; return 1; }
-  printf '{\n  "model": "deepseek/%s"\n}\n' "$model" > "$tmp"
-  ct_push_file "$tmp" /root/.copilot/settings.json 600 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
+  } | ct_push_stdin /root/.copilot/providers.json 600 || return 1
+  printf '{\n  "model": "deepseek/%s"\n}\n' "$model" \
+    | ct_push_stdin /root/.copilot/settings.json 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.copilot/providers.json; deepseek/$model via DeepSeek's OpenAI-compatible API)"
   if declare -F deepseek_key_check >/dev/null; then deepseek_key_check "$key"; fi
 }

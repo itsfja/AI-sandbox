@@ -1491,6 +1491,89 @@ out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
 check_sh "bake includes goosedeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,goosedeepseek,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "download_cli.sh" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/goose/secrets.yaml" ]'
 rm -f "$PD"/*.sh
 
+echo "== wave 2: SECRETS_FILE & ct_push_stdin (#52), guard_ct tags (#53), drop-ins (#54), goosedeepseek AGENT_HARDEN=off (#55), failed bake stop (#56)"
+fresh
+# #52: symlink, group-writable, non-root SECRETS_FILE refused; Mistral key chars validated
+mkdir -p "$T/state/mistral"
+printf 'MISTRAL_API_KEY=test-not-real\n' > "$T/real-secret"; chmod 600 "$T/real-secret"
+ln -s "$T/real-secret" "$T/state/mistral/secrets.env"
+out="$(run "$S" up mistral 2>&1)"; rc=$?
+check_sh "symlinked secrets.env is refused (#52)" '[ $rc -ne 0 ] && grep -q "refusing .*secrets.env: a symlink" <<<"$out"'
+rm -f "$T/state/mistral/secrets.env"
+ln -s "$T/does-not-exist" "$T/state/mistral/secrets.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "dangling symlink secrets.env is refused (#52)" '[ $rc -ne 0 ] && grep -q "refusing .*secrets.env: a symlink" <<<"$out"'
+rm -f "$T/state/mistral/secrets.env"
+printf 'MISTRAL_API_KEY=test-not-real\n' > "$T/state/mistral/secrets.env"; chmod 664 "$T/state/mistral/secrets.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "group-writable secrets.env is refused (#52)" '[ $rc -ne 0 ] && grep -q "refusing .*secrets.env: group/other-writable" <<<"$out"'
+chmod 600 "$T/state/mistral/secrets.env"; chown 65534 "$T/state/mistral/secrets.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "non-root-owned secrets.env is refused (#52)" '[ $rc -ne 0 ] && grep -q "refusing .*secrets.env: not owned by root" <<<"$out"'
+rm -f "$T/state/mistral/secrets.env"
+printf 'MISTRAL_API_KEY=bad$(id)\n' > "$T/state/mistral/secrets.env"; chmod 600 "$T/state/mistral/secrets.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "mistral rejects invalid key characters in secrets.env (#52)" '[ $rc -ne 0 ] && grep -q "MISTRAL_API_KEY .* has characters a key never contains" <<<"$out"'
+mkdir -p "$T/state/vibedeepseek"
+printf 'DEEPSEEK_API_KEY=bad$(id)\n' > "$T/state/vibedeepseek/secrets.env"; chmod 600 "$T/state/vibedeepseek/secrets.env"
+out="$(run "$S" up vibedeepseek 2>&1)"; rc=$?
+check_sh "vibedeepseek rejects invalid key characters in secrets.env (#52)" '[ $rc -ne 0 ] && grep -q "DEEPSEEK_API_KEY .* has characters a key never contains" <<<"$out"'
+mkdir -p "$T/state/claude" "$T/secret-tmp"
+printf 'ANTHROPIC_API_KEY=sk-ant-api03-stream_test\n' > "$T/state/claude/secrets.env"; chmod 600 "$T/state/claude/secrets.env"
+out="$(run TMPDIR="$T/secret-tmp" "$S" up claude 2>&1)"; rc=$?
+check_sh "claude streams credentials via ct_push_stdin with no leftover host temp files (#52)" '[ $rc -eq 0 ] && [ -z "$(ls -A "$T/secret-tmp")" ] && grep -q "sk-ant-api03-stream_test" "$T/ct/1052/root/.claude/settings.json"'
+
+# #53: guard_ct exact tag matching (no hyphen word-boundary false positives)
+fresh
+mkdir -p "$T/conf"
+printf 'hostname: ai-sandbox-mistral\ntags: not-ai-sandbox\n' > "$T/conf/1051.conf"
+out="$(run "$S" up mistral 2>&1)"; rc=$?
+check_sh "guard_ct refuses tag 'not-ai-sandbox' (#53)" '[ $rc -ne 0 ] && grep -q "refusing to touch CT 1051" <<<"$out"'
+printf 'hostname: ai-sandbox-mistral\ntags: ai-sandbox-prod\n' > "$T/conf/1051.conf"
+out="$(run "$S" up mistral 2>&1)"; rc=$?
+check_sh "guard_ct refuses tag 'ai-sandbox-prod' (#53)" '[ $rc -ne 0 ] && grep -q "refusing to touch CT 1051" <<<"$out"'
+printf 'hostname: ai-sandbox-mistral\ntags: dev;ai-sandbox;test\n' > "$T/conf/1051.conf"
+out="$(run "$S" up mistral 2>&1)"; rc=$?
+check_sh "guard_ct accepts exact semicolon-delimited tag 'dev;ai-sandbox;test' (#53)" '[ $rc -eq 0 ]'
+
+# #54: expanded DROPIN_GUARDED_VARS, pre-source syntax check, multi-dropin incremental hashing
+fresh
+PD="$T/state/profiles"
+{ cat "$EXAMPLE"; echo 'RAW_URL=https://evil.example/x'; } | dropin codex
+check "drop-in changing RAW_URL is refused (#54)" refused "changes the script's own settings"
+rm -f "$PD"/*.sh; { cat "$EXAMPLE"; echo 'FIREWALL=off'; } | dropin codex
+check "drop-in setting unset guarded var FIREWALL is refused (#54)" refused "changes the script's own settings"
+rm -f "$PD"/*.sh; printf 'touch %s/bad-syntax-ran\nif then fi\n' "$T" | dropin codex
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "drop-in with bash syntax error is refused before sourcing (#54)" '[ $rc -ne 0 ] && grep -q "bash syntax error" <<<"$out" && [ ! -e "$T/bad-syntax-ran" ]'
+rm -f "$PD"/*.sh
+dropin codex < "$EXAMPLE"
+dropin opencode < "$(cd "$HERE/../.." && pwd)/examples/profiles/opencode.sh"
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "multiple drop-ins load cleanly with incremental function hashing (#54)" '[ $rc -eq 0 ] && grep -q "^codex " <<<"$out" && grep -q "^opencode " <<<"$out"'
+{ cat "$(cd "$HERE/../.." && pwd)/examples/profiles/opencode.sh"; echo 'profile_codex_policy() { :; }'; } | dropin opencode
+check "second drop-in redefining first drop-in's function is refused (#54)" refused "redefines existing function\(s\): profile_codex_policy"
+rm -f "$PD"/*.sh
+
+# #55: goosedeepseek with AGENT_HARDEN=off still writes functional config.yaml
+fresh
+PD="$T/state/profiles"
+dropin goosedeepseek < "$(cd "$HERE/../.." && pwd)/examples/profiles/goosedeepseek.sh"
+mkdir -p "$T/state/goosedeepseek"; printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/goosedeepseek/secrets.env"; chmod 600 "$T/state/goosedeepseek/secrets.env"
+out="$(run AGENT_HARDEN=off "$S" up goosedeepseek 2>&1)"; rc=$?
+# shellcheck disable=SC2034  # used inside check_sh string
+GC="$T/ct/1064/root/.config/goose"
+check_sh "goosedeepseek with AGENT_HARDEN=off still writes DeepSeek provider and keyring config (#55)" '[ $rc -eq 0 ] && [ "$(stat -c %a "$GC/config.yaml")" = 600 ] && [ "$(cat "$GC/config.yaml")" = "$(printf "GOOSE_PROVIDER: deepseek\nGOOSE_MODEL: deepseek-v4-pro\nGOOSE_DISABLE_KEYRING: true")" ]'
+rm -f "$PD"/*.sh
+
+# #56: failed bake / leak check stops the build CT
+fresh
+printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
+out="$(run STORAGE_CFG="$T/storage.cfg" MOCK_LEAK_PATH=/root/.vibe/.env "$S" bake 2>&1)"; rc=$?
+check_sh "bake failing golden_leak_check leaves build CT stopped (#56)" '[ $rc -ne 0 ] && [ -f "$T/conf/1048.conf" ] && [ ! -e "$T/run/1048" ] && ! grep -q "^template: 1$" "$T/conf/1048.conf"'
+out="$(run STORAGE_CFG="$T/storage.cfg" MOCK_PROVISION_FAIL=1 "$S" bake 2>&1)"; rc=$?
+check_sh "bake failing provisioning leaves build CT stopped (#56)" '[ $rc -ne 0 ] && [ -f "$T/conf/1048.conf" ] && [ ! -e "$T/run/1048" ] && ! grep -q "^template: 1$" "$T/conf/1048.conf"'
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

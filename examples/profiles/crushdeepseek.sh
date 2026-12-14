@@ -59,13 +59,12 @@ profile_crushdeepseek_verify() { echo "crush --version"; }
 # and $(...) in config values, so the key and the model id are checked
 # first to hold neither.
 profile_crushdeepseek_credentials() {
-  local key model tmp
+  local key model
   key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
   [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
   [[ "$key" =~ ^[A-Za-z0-9_.-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
   model="${CRUSH_MODEL:-deepseek-v4-pro}"
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid CRUSH_MODEL '$model' (expected a model id such as deepseek-flash)"
-  tmp="$(mktemp)"
   {
     echo "{"
     echo '  "$schema": "https://charm.land/crush.json",'
@@ -75,9 +74,7 @@ profile_crushdeepseek_credentials() {
     echo '    "small": { "provider": "deepseek", "model": "deepseek-flash" }'
     echo '  }'
     echo "}"
-  } > "$tmp"
-  ct_push_file "$tmp" /root/.config/crush/crush.json 600 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
+  } | ct_push_stdin /root/.config/crush/crush.json 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.config/crush/crush.json; $model via the built-in DeepSeek provider)"
   if declare -F deepseek_key_check >/dev/null; then deepseek_key_check "$key"; fi
 }

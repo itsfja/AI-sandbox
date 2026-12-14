@@ -352,7 +352,7 @@ built-in ones.
 | `meta` | set `PROFILE_CTID`, `PROFILE_LABEL`, `PROFILE_VSCODE_EXT` |
 | `install` | print a bash snippet that installs the CLI (runs in the CT as root after the base toolchain; `/root/.local/bin` is on `PATH`) |
 | `verify` | print the command that proves the CLI works, e.g. `foo --version` |
-| `credentials` | push `$SECRETS_FILE` into the CT in the agent's native form (read values with `secrets_get NAME "$SECRETS_FILE"`; write with `ct_push_file <src> <dest> <mode>`, or pipe into `ct_run` so a key never lands on a command line) |
+| `credentials` | push `$SECRETS_FILE` into the CT in the agent's native form (read values with `secrets_get NAME "$SECRETS_FILE"`; stream directly with `ct_push_stdin <dest> <mode>` so credentials never touch host `/tmp`, use `ct_push_file <src> <dest> <mode>` for an existing file, or pipe into `ct_run` so a key never lands on a command line) |
 | `policy` | write the default-deny config from `AGENT_CONNECTORS`, `AGENT_MCP`, `AGENT_AUTO_APPROVE` (use `bool_word on\|off` → `true\|false`) |
 | `credential_paths` | print the in-CT path(s) `credentials` writes, one per line; `bake` refuses to template an image where any of them exists |
 | `credentials_hint` | *optional*: tell the user how to create `secrets.env` when it is missing |
@@ -437,20 +437,20 @@ Claude Code on DeepSeek, shipped here as a third example until it became
 the built-in `deepseek` agent, is described under
 [Claude Code on DeepSeek](#claude-code-on-deepseek-deepseek).
 
-A drop-in is sourced as root on every run, so the script checks it first,
-and refuses it (and stops) when:
+A drop-in is sourced as root on every run, so treat every file in
+`/root/.ai-sandbox/profiles` as trusted host-root code. The script
+refuses a drop-in (and stops the whole run) when:
 
-- the file or `/root/.ai-sandbox/profiles` is not owned by root, or is
-  group/other-writable (the same rule as `config.env`), or is a symlink;
-- the name is not a valid agent name (a lower-case letter, then up to
-  15 lower-case letters or digits; `golden` is reserved) or is a built-in
-  agent's;
-- it defines anything other than `profile_<agent>_*` functions, redefines
-  an existing function, or changes the script's own settings (`STATE_DIR`,
-  `FW_DIR`, `PATH`, …);
-- one of the six required parts is missing;
-- its `PROFILE_CTID` is not a number ≥ 100 or is already used by another
-  profile.
+- **before sourcing:** the file or `/root/.ai-sandbox/profiles` is not owned
+  by root, is group/other-writable (the same rule as `config.env`), or is a
+  symlink; the name is not a valid agent name (a lower-case letter, then up
+  to 15 lower-case letters or digits; `golden` is reserved) or is a built-in
+  agent's; or the file fails `bash -n`;
+- **after sourcing:** it defines anything other than `profile_<agent>_*`
+  functions, redefines an existing function, changes the script's guarded
+  settings (`STATE_DIR`, `FW_DIR`, `RAW_URL`, `FIREWALL`, `PATH`, …), is
+  missing one of the six required parts, or uses a `PROFILE_CTID` that is
+  not a number ≥ 100 or collides with another profile.
 
 One exception: a leftover `deepseek.sh`, from when Claude Code on DeepSeek
 was an example drop-in, is skipped with a warning instead (never sourced),
