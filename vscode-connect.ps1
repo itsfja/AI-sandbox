@@ -25,10 +25,14 @@
 # container) in ~\.ssh\<alias>.known_hosts, so ssh and VS Code refuse
 # anything else that answers at the sandbox's address.
 
+$ErrorActionPreference = 'Stop'
+
+function Die([string]$msg) { Write-Host "vscode-connect: $msg" -ForegroundColor Red; exit 1 }
+function Note([string]$msg) { Write-Host "vscode-connect: $msg" }
+
 $Agent     = if ($args.Count -gt 0 -and $args[0]) { "$($args[0])" } elseif ($env:AGENT) { $env:AGENT } else { '' }
-if ($Agent -cnotmatch '^[a-z][a-z0-9]{0,15}$') {
-  Write-Host "vscode-connect: usage: .\vscode-connect.ps1 <agent> [folder]  (e.g. mistral; '/root/ai-sandbox.sh agents' on the host lists them)" -ForegroundColor Red
-  exit 1
+if ($Agent -cnotmatch '^[a-z][a-z0-9]{0,15}\z' -or $Agent -ceq 'golden') {
+  Die "usage: .\vscode-connect.ps1 <agent> [folder]  (e.g. mistral; '/root/ai-sandbox.sh agents' on the host lists them)"
 }
 $PveHost   = "$(if ($env:PVE_HOST)   { $env:PVE_HOST }   else { '' })"
 $PveScript = "$(if ($env:PVE_SCRIPT) { $env:PVE_SCRIPT } else { '/root/ai-sandbox.sh' })"
@@ -40,31 +44,79 @@ if (-not $Workspace.StartsWith('/')) { $Workspace = '/' + $Workspace }
 $SshDir     = Join-Path $env:USERPROFILE '.ssh'
 $KeyFile    = Join-Path $SshDir 'ai-sandbox'
 $ConfigFile = Join-Path $SshDir 'config'
+$KnownFile  = Join-Path $SshDir "$SshAlias.known_hosts"
 $MarkBegin  = "# BEGIN $SshAlias (managed by vscode-connect.ps1; do not edit between markers)"
 $MarkEnd    = "# END $SshAlias"
+$Utf8NoBom  = New-Object Text.UTF8Encoding $false
 
-function Die([string]$msg) { Write-Host "vscode-connect: $msg" -ForegroundColor Red; exit 1 }
-function Note([string]$msg) { Write-Host "vscode-connect: $msg" }
+function Lock-KeyFile([string]$path) {
+  try {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = New-Object Security.AccessControl.FileSecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $rule = New-Object Security.AccessControl.FileSystemAccessRule(
+      $sid,
+      [Security.AccessControl.FileSystemRights]::FullControl,
+      [Security.AccessControl.AccessControlType]::Allow
+    )
+    $acl.AddAccessRule($rule)
+    [IO.File]::SetAccessControl($path, $acl)
+  } catch {
+    Die "could not lock permissions on ${path}: $($_.Exception.Message)"
+  }
+}
 
 function Probe {
-  ssh -o BatchMode=yes -o ConnectTimeout=5 $SshAlias true 2>$null | Out-Null
+  $ErrorActionPreference = 'Continue'
+  ssh -o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=ERROR -- $SshAlias true 2>$null | Out-Null
   return ($LASTEXITCODE -eq 0)
 }
 
+function Get-KeyBlob([string]$path) {
+  $ErrorActionPreference = 'Continue'
+  $have = @(ssh-keygen -y -f $path 2>$null)
+  if ($LASTEXITCODE -ne 0 -or $have.Count -eq 0) { return '' }
+  $fields = @("$($have[0])".Trim() -split '\s+')
+  if ($fields.Count -lt 2) { return '' }
+  return $fields[1]
+}
+
+function Test-PinnedKeyInAgent([string]$pubPath) {
+  if (-not (Test-Path $pubPath)) { return $false }
+  $parts = @(([IO.File]::ReadAllLines($pubPath, $Utf8NoBom) | Select-Object -First 1) -split '\s+')
+  $blob = if ($parts.Count -ge 2) { $parts[1] } else { '' }
+  if (-not $blob) { return $false }
+  $ErrorActionPreference = 'Continue'
+  $loaded = @(ssh-add -L 2>$null)
+  if ($LASTEXITCODE -ne 0) { return $false }
+  foreach ($line in $loaded) {
+    $fields = @("$line".Trim() -split '\s+')
+    if ($fields.Count -ge 2 -and $fields[1] -ceq $blob) { return $true }
+  }
+  return $false
+}
+
 # The managed block for this alias pins a host key (StrictHostKeyChecking
-# yes + HostKeyAlias): only then is a working probe proof of the sandbox.
+# yes + HostKeyAlias + UserKnownHostsFile + non-empty known_hosts): only then
+# is a working probe proof of the sandbox.
 function Test-PinnedEntry {
-  if (-not (Test-Path $ConfigFile)) { return $false }
+  if (-not (Test-Path $ConfigFile) -or -not (Test-Path $KnownFile)) { return $false }
+  if ((Get-Item $KnownFile).Length -eq 0) { return $false }
   $m = [regex]::Match([IO.File]::ReadAllText($ConfigFile), '(?s)# BEGIN ' + [regex]::Escape($SshAlias) + ' \(managed by [^)]*\)(.*?)' + [regex]::Escape($MarkEnd))
   if (-not $m.Success) { return $false }
   $body = $m.Groups[1].Value
-  return (($body -match ('(?m)^\s*HostKeyAlias\s+' + [regex]::Escape($SshAlias) + '\s*$')) -and ($body -match '(?m)^\s*StrictHostKeyChecking\s+yes\s*$'))
+  return (
+    ($body -match ('(?m)^\s*HostKeyAlias\s+' + [regex]::Escape($SshAlias) + '\s*$')) -and
+    ($body -match '(?m)^\s*StrictHostKeyChecking\s+yes\s*$') -and
+    ($body -match '(?m)^\s*UserKnownHostsFile\s+\S+')
+  )
 }
 
 function Launch {
+  $encoded = ($Workspace -replace '%', '%25' -replace ' ', '%20' -replace '\?', '%3F' -replace '#', '%23')
   Note "opening VS Code in ssh-remote+$SshAlias$Workspace ..."
   Note "first connect after a rebuild downloads vscode-server; the agent's extension reinstalls itself when listed in remote.SSH.defaultExtensions (README: VS Code setup), else one 'Install in SSH: $SshAlias' click."
-  code --folder-uri "vscode-remote://ssh-remote+$SshAlias$Workspace"
+  code --folder-uri "vscode-remote://ssh-remote+$SshAlias$encoded"
   exit $LASTEXITCODE
 }
 
@@ -77,7 +129,10 @@ if (-not (Get-Command code -ErrorAction SilentlyContinue)) {
 if (-not $PveHost) {
   Die "PVE_HOST is not set, e.g. `$env:PVE_HOST = 'root@192.168.3.188'; .\vscode-connect.ps1 (transient: this window only)`n  or make it permanent: [Environment]::SetEnvironmentVariable('PVE_HOST', 'root@192.168.3.188', 'User'), then open a new window"
 }
-if ($PveHost -match '^-' -or $PveHost -match '\s') { Die "invalid PVE_HOST '$PveHost'" }
+if ($PveHost -notmatch '^[A-Za-z0-9._][A-Za-z0-9._-]*@[A-Za-z0-9.:_-]+\z') { Die "invalid PVE_HOST '$PveHost'" }
+if ($PveScript -notmatch '^/[A-Za-z0-9._/-]+\z' -or "/$PveScript/" -like '*/../*') { Die "invalid PVE_SCRIPT '$PveScript'" }
+if ($PveKey -notmatch '^/[A-Za-z0-9._/-]+\z' -or "/$PveKey/" -like '*/../*') { Die "invalid PVE_KEY '$PveKey'" }
+if ($SshAlias -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z' -or $SshAlias -like '*..*') { Die "invalid SSH_ALIAS '$SshAlias'" }
 
 # --- fast path: alias already works, with a pinned host key -------------
 if ((Test-PinnedEntry) -and (Probe)) { Launch }
@@ -90,11 +145,8 @@ Note "refreshing the ssh entry for $SshAlias from $PveHost (new IP or host key a
 # it first and this root login would land in the dispatcher, so then use
 # only identity files (or a password) for the host.
 $PveOpts = @()
-$pinnedPub = Join-Path $SshDir 'ai-sandbox-pve.pub'
-if (Test-Path $pinnedPub) {
-  $blob = ((Get-Content $pinnedPub | Select-Object -First 1) -split ' ')[1]
-  $loaded = ssh-add -L 2>$null
-  if ($blob -and ($loaded | Where-Object { $_ -like "* $blob*" })) { $PveOpts = @('-o', 'IdentitiesOnly=yes') }
+if (Test-PinnedKeyInAgent (Join-Path $SshDir 'ai-sandbox-pve.pub')) {
+  $PveOpts = @('-o', 'IdentitiesOnly=yes')
 }
 
 # one call: the sandbox's IP, the SSH host key the host read from inside
@@ -103,39 +155,45 @@ $lines = ssh @PveOpts -- $PveHost "$PveScript sshinfo $Agent"
 if ($LASTEXITCODE -ne 0) { Die "could not get the $Agent sandbox's address and host key from $PveHost (output above). Not running? Run '$PveScript up $Agent' on the Proxmox host. A host script older than 'sshinfo'? Update it there (git pull)." }
 $info = @{}
 foreach ($line in $lines) {
-  if ("$line" -match '^(ip|hostkey|userkey)=(.*)$') { $info[$Matches[1]] = $Matches[2].Trim() }
+  if ("$line" -match '^(ip|hostkey|userkey)=(.*)\z') { $info[$Matches[1]] = $Matches[2].Trim() }
 }
 $newIp = $info['ip']
 if (-not $newIp) { Die "the $Agent sandbox is not running (no IP). Run '$PveScript up $Agent' on the Proxmox host first." }
-if ($newIp -notmatch '^[0-9A-Fa-f:.]+$') { Die "unexpected IP from '$PveScript sshinfo $Agent': $newIp" }
-if ($info['hostkey'] -cnotmatch '^ssh-ed25519 [A-Za-z0-9+/]+=*$') { Die "the host returned no valid SSH host key for the $Agent sandbox" }
+if ($newIp -notmatch '^[0-9A-Fa-f:.]+\z') { Die "unexpected IP from '$PveScript sshinfo $Agent': $newIp" }
+if ($info['hostkey'] -cnotmatch '^ssh-ed25519 [A-Za-z0-9+/]+=*\z') { Die "the host returned no valid SSH host key for the $Agent sandbox" }
 Note "current sandbox IP: $newIp"
 
 New-Item -ItemType Directory -Force -Path $SshDir | Out-Null
 $fetch = -not (Test-Path $KeyFile)
 if (-not $fetch -and $info['userkey']) {
-  $have = @(ssh-keygen -y -f $KeyFile 2>$null)
-  $haveBlob = if ($have.Count -gt 0) { @("$($have[0])".Trim() -split '\s+')[1] } else { '' }
+  $haveBlob = Get-KeyBlob $KeyFile
   if ($haveBlob -cne (($info['userkey'] -split ' ')[1])) {
     Note "the sandbox key at $KeyFile does not match the host's any more; fetching the current one"
     $fetch = $true
   }
 }
 if ($fetch) {
-  # pre-create and lock ACLs before scp writes the private key
-  if (-not (Test-Path $KeyFile)) { [IO.File]::WriteAllText($KeyFile, '') }
-  $aclOut = icacls $KeyFile /inheritance:r /grant:r "$($env:USERNAME):F" 2>&1
-  if ($LASTEXITCODE -ne 0) { Die "could not lock permissions on ${KeyFile}: $aclOut" }
-  scp -q @PveOpts -- "${PveHost}:$PveKey" $KeyFile
-  if ($LASTEXITCODE -ne 0) { Die "could not fetch the sandbox key from ${PveHost}:$PveKey" }
+  # Stage into a freshly locked temp file so a failed scp never truncates an existing key.
+  $tmpKey = Join-Path $SshDir (".ai-sandbox-key." + [Guid]::NewGuid().ToString('N'))
+  try {
+    [IO.File]::WriteAllText($tmpKey, '')
+    Lock-KeyFile $tmpKey
+    scp -q @PveOpts -- "${PveHost}:$PveKey" $tmpKey
+    if ($LASTEXITCODE -ne 0) { Die "could not fetch the sandbox key from ${PveHost}:$PveKey" }
+    Lock-KeyFile $tmpKey
+    Move-Item -Force -Path $tmpKey -Destination $KeyFile
+  } finally {
+    if (Test-Path $tmpKey) { Remove-Item -Force -ErrorAction SilentlyContinue $tmpKey }
+  }
   Note "sandbox key saved at $KeyFile (rebuilds reuse it)."
 }
 # the host key the Proxmox host read from the container, for this alias only
-[IO.File]::WriteAllText((Join-Path $SshDir "$SshAlias.known_hosts"), "$SshAlias $($info['hostkey'])`n", (New-Object Text.UTF8Encoding $false))
+[IO.File]::WriteAllText($KnownFile, "$SshAlias $($info['hostkey'])`n", $Utf8NoBom)
 
 # Rewrite ONLY the managed block: drop the previous managed block and any
 # legacy unmarked 'Host <alias>' block left by the manual export flow,
-# keep every other host entry untouched, then append a fresh marked block.
+# keep every other host entry untouched, then PREPEND a fresh marked block
+# (OpenSSH uses first-match-wins, so an earlier Host * cannot disable pinning).
 $block = @"
 $MarkBegin
 Host $SshAlias
@@ -155,10 +213,14 @@ $conf = ''
 if (Test-Path $ConfigFile) { $conf = [IO.File]::ReadAllText($ConfigFile) }
 # (any managed block for this alias: ours, or the one ai-sandbox.ps1 writes)
 $conf = [regex]::Replace($conf, '(?s)# BEGIN ' + [regex]::Escape($SshAlias) + ' \(managed by [^)]*\).*?' + [regex]::Escape($MarkEnd) + '\r?\n?', '')
-$conf = [regex]::Replace($conf, '(?ms)^Host ' + [regex]::Escape($SshAlias) + '[ \t]*\r?\n.*?(?=^(?:Host|Match)[ \t]|\z)', '')
-if ([string]::IsNullOrWhiteSpace($conf)) { $conf = $block } else { $conf = $conf.TrimEnd("`r", "`n") + "`r`n" + $block }
+$conf = [regex]::Replace($conf, '(?ims)^Host[ \t]+' + [regex]::Escape($SshAlias) + '[ \t]*\r?\n.*?(?=^(?:Host|Match)[ \t]|\z)', '')
+if ([string]::IsNullOrWhiteSpace($conf)) {
+  $conf = $block + "`r`n"
+} else {
+  $conf = $block + "`r`n`r`n" + $conf.TrimStart("`r", "`n")
+}
 # UTF-8 without a BOM: other entries keep every character (ASCII would turn them into '?')
-[IO.File]::WriteAllText($ConfigFile, $conf, (New-Object Text.UTF8Encoding $false))
+[IO.File]::WriteAllText($ConfigFile, $conf, $Utf8NoBom)
 Note "ssh config updated: Host $SshAlias -> $newIp, host key pinned (only the managed block was touched)."
 
 # A just-started sandbox may still be finishing provisioning; wait a bit.

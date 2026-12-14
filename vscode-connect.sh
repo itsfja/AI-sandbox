@@ -44,7 +44,7 @@ die() { echo "vscode-connect: $*" >&2; exit 1; }
 note() { echo "vscode-connect: $*"; }
 
 AGENT="${1:-${AGENT:-}}"
-[[ "$AGENT" =~ ^[a-z][a-z0-9]{0,15}$ ]] \
+[[ "$AGENT" =~ ^[a-z][a-z0-9]{0,15}$ ]] && [ "$AGENT" != golden ] \
   || die "usage: bash vscode-connect.sh <agent> [folder]  (e.g. mistral; '/root/ai-sandbox.sh agents' on the host lists them)"
 PVE_HOST="${PVE_HOST:-}"
 PVE_SCRIPT="${PVE_SCRIPT:-/root/ai-sandbox.sh}"
@@ -58,30 +58,46 @@ MARK_BEGIN="# BEGIN $SSH_ALIAS (managed by vscode-connect.sh; do not edit betwee
 MARK_END="# END $SSH_ALIAS"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5)
 
+uri_encode_path() {
+  local s="$1"
+  s="${s//%/%25}"
+  s="${s// /%20}"
+  s="${s//\?/%3F}"
+  s="${s//#/%23}"
+  printf '%s' "$s"
+}
+
 launch() {
+  local encoded
+  encoded="$(uri_encode_path "$WORKSPACE")"
   note "opening VS Code in ssh-remote+${SSH_ALIAS}${WORKSPACE} ..."
   note "first connect after a rebuild downloads vscode-server; the agent's extension reinstalls itself when listed in remote.SSH.defaultExtensions (README: VS Code setup), else one 'Install in SSH: $SSH_ALIAS' click."
-  exec code --folder-uri "vscode-remote://ssh-remote+${SSH_ALIAS}${WORKSPACE}"
+  exec code --folder-uri "vscode-remote://ssh-remote+${SSH_ALIAS}${encoded}"
 }
 
 command -v ssh  >/dev/null 2>&1 || die "ssh not found (install openssh-client)"
 command -v code >/dev/null 2>&1 || die "'code' CLI not found (in VS Code: Command Palette > 'Shell Command: Install code command in PATH')"
 [ -n "$PVE_HOST" ] || die "PVE_HOST is not set, e.g. PVE_HOST=root@192.168.3.188 bash vscode-connect.sh $AGENT (transient: that shell only)
   or make it permanent: add 'export PVE_HOST=root@192.168.3.188' to ~/.bashrc (macOS: ~/.zshrc)"
-[[ "$PVE_HOST" != -* && "$PVE_HOST" != *[[:space:]]* ]] || die "invalid PVE_HOST '$PVE_HOST'"
+[[ "$PVE_HOST" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*@[A-Za-z0-9.:_-]+$ ]] || die "invalid PVE_HOST '$PVE_HOST'"
+[[ "$PVE_SCRIPT" =~ ^/[A-Za-z0-9._/-]+$ && "/$PVE_SCRIPT/" != */../* ]] || die "invalid PVE_SCRIPT '$PVE_SCRIPT'"
+[[ "$PVE_KEY" =~ ^/[A-Za-z0-9._/-]+$ && "/$PVE_KEY/" != */../* ]] || die "invalid PVE_KEY '$PVE_KEY'"
+[[ "$SSH_ALIAS" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && "$SSH_ALIAS" != *..* ]] || die "invalid SSH_ALIAS '$SSH_ALIAS'"
 case "$WORKSPACE" in /*) ;; *) WORKSPACE="/$WORKSPACE" ;; esac
 
-probe() { ssh "${SSH_OPTS[@]}" "$SSH_ALIAS" true >/dev/null 2>&1; }
+probe() { ssh "${SSH_OPTS[@]}" -- "$SSH_ALIAS" true >/dev/null 2>&1; }
 
 # the managed block for this alias pins a host key (StrictHostKeyChecking
-# yes + HostKeyAlias): only then is a working probe proof of the sandbox
+# yes + HostKeyAlias + UserKnownHostsFile): only then is a working probe proof
+# of the sandbox
 pinned_entry() {
-  [ -f "$CONFIG_FILE" ] || return 1
+  [ -f "$CONFIG_FILE" ] && [ -s "$SSH_DIR/$SSH_ALIAS.known_hosts" ] || return 1
   local block
   block="$(awk -v b="# BEGIN $SSH_ALIAS (managed by " -v e="$MARK_END" \
     'index($0, b) == 1 { inb = 1; next } $0 == e { inb = 0 } inb' "$CONFIG_FILE")"
   grep -qE "^[[:space:]]*HostKeyAlias[[:space:]]+${SSH_ALIAS}[[:space:]]*$" <<<"$block" \
-    && grep -qE '^[[:space:]]*StrictHostKeyChecking[[:space:]]+yes[[:space:]]*$' <<<"$block"
+    && grep -qE '^[[:space:]]*StrictHostKeyChecking[[:space:]]+yes[[:space:]]*$' <<<"$block" \
+    && grep -qE '^[[:space:]]*UserKnownHostsFile[[:space:]]+' <<<"$block"
 }
 
 # --- fast path: alias already works, with a pinned host key --------------
@@ -92,7 +108,17 @@ fi
 # --- stale path: refresh from the host ---------------------------------
 note "refreshing the ssh entry for $SSH_ALIAS from $PVE_HOST (new IP or host key after a rebuild, or a first connect) ..."
 
-info="$(ssh -- "$PVE_HOST" "$PVE_SCRIPT sshinfo $AGENT")" \
+# If ai-sandbox-desktop.sh's restricted key is loaded in ssh-agent, ssh would
+# offer it first and reach the restricted dispatcher instead of root shell.
+pve_ident_opts=()
+if [ -f "$SSH_DIR/ai-sandbox-pve.pub" ] && command -v ssh-add >/dev/null 2>&1; then
+  pve_blob="$(awk '{print $2}' "$SSH_DIR/ai-sandbox-pve.pub" | head -n 1)"
+  if [ -n "$pve_blob" ] && ssh-add -L 2>/dev/null | awk '{print $2}' | grep -qxF -- "$pve_blob"; then
+    pve_ident_opts=(-o IdentitiesOnly=yes)
+  fi
+fi
+
+info="$(ssh ${pve_ident_opts[@]+"${pve_ident_opts[@]}"} -- "$PVE_HOST" "$PVE_SCRIPT sshinfo $AGENT")" \
   || die "could not get the $AGENT sandbox's address and host key from $PVE_HOST (output above). Not running? Run '$PVE_SCRIPT up $AGENT' on the Proxmox host. A host script older than 'sshinfo'? Update it there (git pull)."
 new_ip="$(sed -n 's/^ip=//p' <<<"$info" | head -n 1)"
 host_key="$(sed -n 's/^hostkey=//p' <<<"$info" | head -n 1)"
@@ -103,41 +129,64 @@ key_re='^ssh-ed25519 [A-Za-z0-9+/]+=*$'
 [[ "$host_key" =~ $key_re ]] || die "the host returned no valid SSH host key for the $AGENT sandbox"
 note "current sandbox IP: $new_ip"
 
-mkdir -p "$SSH_DIR" && chmod 700 "$SSH_DIR"
+install -d -m 700 "$SSH_DIR"
+TMP_CLEAN=()
+trap 'rm -f ${TMP_CLEAN[@]+"${TMP_CLEAN[@]}"}' EXIT
+
 fetch=0
 [ -f "$KEY_FILE" ] || fetch=1
 if [ "$fetch" = 0 ] && [ -n "$user_key" ] \
-   && [ "$(ssh-keygen -y -f "$KEY_FILE" 2>/dev/null | head -n 1 | cut -d' ' -f2)" != "$(cut -d' ' -f2 <<<"$user_key")" ]; then
+   && [ "$(ssh-keygen -y -f "$KEY_FILE" 2>/dev/null | head -n 1 | awk '{print $2}')" != "$(awk '{print $2}' <<<"$user_key")" ]; then
   note "the sandbox key at $KEY_FILE does not match the host's any more; fetching the current one"
   fetch=1
 fi
 if [ "$fetch" = 1 ]; then
   command -v scp >/dev/null 2>&1 || die "scp not found (install openssh-client)"
-  scp -q -- "$PVE_HOST:$PVE_KEY" "$KEY_FILE" || die "could not fetch the sandbox key from $PVE_HOST:$PVE_KEY"
-  chmod 600 "$KEY_FILE"
+  ktmp="$(umask 077 && mktemp "$SSH_DIR/.ai-sandbox-key.XXXXXX")"
+  TMP_CLEAN+=("$ktmp")
+  chmod 600 "$ktmp"
+  scp -q ${pve_ident_opts[@]+"${pve_ident_opts[@]}"} -- "$PVE_HOST:$PVE_KEY" "$ktmp" \
+    || die "could not fetch the sandbox key from $PVE_HOST:$PVE_KEY"
+  chmod 600 "$ktmp"
+  mv -f "$ktmp" "$KEY_FILE"
   note "sandbox key saved at $KEY_FILE (rebuilds reuse it)."
 fi
 # the host key the Proxmox host read from the container, for this alias only
-printf '%s %s\n' "$SSH_ALIAS" "$host_key" > "$SSH_DIR/$SSH_ALIAS.known_hosts"
+khtmp="$(umask 077 && mktemp "$SSH_DIR/.known_hosts.XXXXXX")"
+TMP_CLEAN+=("$khtmp")
+printf '%s %s\n' "$SSH_ALIAS" "$host_key" > "$khtmp"
+chmod 600 "$khtmp"
+mv -f "$khtmp" "$SSH_DIR/$SSH_ALIAS.known_hosts"
 
 # Rewrite ONLY the managed block: drop any previous managed block for this
 # alias (written by this script or another) and any legacy unmarked
 # 'Host <alias>' block left by the manual export flow, keep every other
-# host entry untouched, then append a fresh marked block.
-tmp="$(mktemp)"
+# host entry untouched, then PREPEND a fresh marked block (OpenSSH uses
+# first-match-wins, so an earlier Host * cannot disable host-key pinning).
+rest="$(umask 077 && mktemp "$SSH_DIR/.config-rest.XXXXXX")"
+TMP_CLEAN+=("$rest")
 if [ -f "$CONFIG_FILE" ]; then
-  awk -v begin="# BEGIN $SSH_ALIAS (managed by " -v end="$MARK_END" -v alias_re='^Host[ \t]+'"$SSH_ALIAS"'[ \t]*$' '
-    index($0, begin) == 1 { inm = 1; next }
-    $0 == end   { inm = 0; next }
-    inm         { next }
-    inl && $0 ~ /^(Host|Match)[ \t]/ { inl = 0 }   # end of legacy block
-    $0 ~ alias_re { inl = 1; next }
-    inl        { next }
-    { print }
-  ' "$CONFIG_FILE" > "$tmp"
-else
-  : > "$tmp"
+  if grep -qxF -- "$MARK_END" "$CONFIG_FILE"; then
+    awk -v begin="# BEGIN $SSH_ALIAS (managed by " -v end="$MARK_END" -v a="$SSH_ALIAS" '
+      index($0, begin) == 1 { inm = 1; next }
+      $0 == end { inm = 0; next }
+      inm { next }
+      inl && tolower($1) ~ /^(host|match)$/ { inl = 0 }
+      tolower($1) == "host" && $2 == a && NF == 2 { inl = 1; next }
+      inl { next }
+      { print }
+    ' "$CONFIG_FILE" > "$rest"
+  else
+    awk -v a="$SSH_ALIAS" '
+      inl && tolower($1) ~ /^(host|match)$/ { inl = 0 }
+      tolower($1) == "host" && $2 == a && NF == 2 { inl = 1; next }
+      inl { next }
+      { print }
+    ' "$CONFIG_FILE" > "$rest"
+  fi
 fi
+tmp="$(umask 077 && mktemp "$SSH_DIR/.config.XXXXXX")"
+TMP_CLEAN+=("$tmp")
 {
   printf '%s\n' "$MARK_BEGIN"
   printf 'Host %s\n' "$SSH_ALIAS"
@@ -151,9 +200,13 @@ fi
   printf '    UserKnownHostsFile ~/.ssh/%s.known_hosts\n' "$SSH_ALIAS"
   printf '    StrictHostKeyChecking yes\n'
   printf '%s\n' "$MARK_END"
-} >> "$tmp"
-touch "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE"
-mv "$tmp" "$CONFIG_FILE"
+  if [ -s "$rest" ]; then
+    echo
+    awk 'NF { p = 1 } p' "$rest"
+  fi
+} > "$tmp"
+chmod 600 "$tmp"
+mv -f "$tmp" "$CONFIG_FILE"
 note "ssh config updated: Host $SSH_ALIAS -> $new_ip, host key pinned (only the managed block was touched)."
 
 # A just-started sandbox may still be finishing provisioning; wait a bit.
