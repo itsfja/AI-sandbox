@@ -399,6 +399,36 @@ cp "$S.bak" "$S"
 out="$(run AUTO_UPDATE=yes FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
 check_sh "an unknown AUTO_UPDATE value warns and checks nothing" '[ $rc -eq 0 ] && grep -q "AUTO_UPDATE=.yes. is not check, on or off" <<<"$out" && ! grep -q "self-check:" <<<"$out"'
 
+echo "== config.env sets the script-wide settings too (#48)"
+fresh
+printf '#!/usr/bin/env bash\necho "NEW COPY RAN: $*"\n' > "$T/main-copy.sh"
+URL="$(fileurl "$T/main-copy.sh")"
+printf 'AUTO_UPDATE=off\nRAW_URL=%s\n' "$URL" > "$T/state/config.env"; chmod 600 "$T/state/config.env"
+out="$(run env -u AUTO_UPDATE "$S" up mistral 2>&1)"; rc=$?
+check_sh "AUTO_UPDATE=off in config.env: up checks nothing" '[ $rc -eq 0 ] && ! grep -q "self-check:" <<<"$out"'
+printf 'RAW_URL=%s\n' "$URL" > "$T/state/config.env"
+out="$(run env -u AUTO_UPDATE FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "RAW_URL in config.env is where the self-check looks" '[ $rc -eq 0 ] && grep -qF "self-check: this copy differs from main ($URL)" <<<"$out"'
+printf 'AUTO_UPDATE=on\nRAW_URL=%s\n' "$URL" > "$T/state/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?   # run() passes AUTO_UPDATE=off
+check_sh "  ...but the environment still beats config.env" '[ $rc -eq 0 ] && ! grep -qE "self-check:|NEW COPY RAN" <<<"$out"'
+printf 'RAW_URL=%s\n' "$URL" > "$T/state/config.env"
+out="$(run "$S" update 2>&1)"; rc=$?
+check_sh "update fetches from RAW_URL in config.env" '[ $rc -eq 0 ] && grep -q "^updated .* from main" <<<"$out" && cmp -s "$S" "$T/main-copy.sh"'
+[ -f "$S.bak" ] && cp "$S.bak" "$S"
+printf 'not a valid line\n' > "$T/state/config.env"
+out="$(run "$S" status 2>&1)"; rc=$?
+check_sh "status without an agent reads config.env too" '[ $rc -ne 0 ] && grep -q "bad line in" <<<"$out"'
+fresh
+printf 'SANDBOX_TAG=lab-sandbox\n' > "$T/state/config.env"; chmod 600 "$T/state/config.env"
+mkdir -p "$T/state/claude"; printf 'SANDBOX_TAG=lab-claude\n' > "$T/state/claude/config.env"; chmod 600 "$T/state/claude/config.env"
+out="$(run "$S" up mistral 2>&1)"; rc=$?
+check_sh "SANDBOX_TAG in config.env tags the sandbox" '[ $rc -eq 0 ] && grep -qx "tags: lab-sandbox" "$T/conf/1051.conf"'
+out="$(run FORCE=1 RESCUE=0 "$S" down mistral 2>&1)"; rc=$?
+check_sh "  ...and the guard holds it to that tag (down works)" '[ $rc -eq 0 ] && ! grep -q "refusing to touch" <<<"$out"'
+out="$(run "$S" up claude 2>&1)"; rc=$?
+check_sh "  ...and an agent's config.env beats the global one" '[ $rc -eq 0 ] && grep -qx "tags: lab-claude" "$T/conf/1052.conf"'
+
 echo "== sshinfo: IP, host key and sandbox public key for the desktop scripts"
 fresh
 HK='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockHostKeyForTestsOnly000000000000000'
