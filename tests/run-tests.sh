@@ -456,6 +456,34 @@ for bad in '192.168.3.50:0' '192.168.3.50:65536' '192.168.3.50:80/icmp' '192.168
   check_sh "invalid EGRESS_ALLOW entry '$bad' refused (no .fw injection)" '[ $rc -ne 0 ] && grep -q "invalid entry .* in EGRESS_ALLOW" <<<"$out"'
 done
 
+echo "== EGRESS_DNS and LAN multicast (#49)"
+fresh
+out="$(run "$S" up mistral 2>&1)"; rc=$?
+check "without EGRESS_DNS, DNS stays open to any address" grep -qx 'OUT ACCEPT -p udp -dport 53 -log nolog # DNS (UDP)' "$T/fw/1051.fw"
+check "lan-block drops LAN multicast" grep -qx 'OUT DROP -dest 224.0.0.0/4 -log nolog # block LAN multicast (mDNS, SSDP, LLMNR)' "$T/fw/1051.fw"
+check "  ...LAN broadcast" grep -q '^OUT DROP -dest 255.255.255.255 -log nolog # block LAN broadcast' "$T/fw/1051.fw"
+check "  ...and IPv6 multicast over UDP only (neighbour discovery is ICMPv6)" grep -q '^OUT DROP -dest ff00::/8 -p udp -log nolog # block IPv6 multicast' "$T/fw/1051.fw"
+check "  ...after the DHCP client rule (DHCP broadcasts)" bash -c "[ \$(grep -n -- '-sport 68 -dport 67 ' '$T/fw/1051.fw' | cut -d: -f1) -lt \$(grep -n '^OUT DROP -dest 255.255.255.255 ' '$T/fw/1051.fw' | cut -d: -f1) ]"
+check_sh "  ...and lan-block says nothing about port 53" '[ $rc -eq 0 ] && ! grep -q "port 53" <<<"$out"'
+out="$(run EGRESS_DNS='192.168.3.1, 2001:db8::53' MOCK_RESOLV='nameserver 192.168.3.1' FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check "EGRESS_DNS accepted" [ $rc -eq 0 ]
+check "  port 53 (UDP) to each listed resolver" grep -qx 'OUT ACCEPT -dest 192.168.3.1 -p udp -dport 53 -log nolog # DNS (UDP), EGRESS_DNS' "$T/fw/1051.fw"
+check "  ...and TCP" grep -qx 'OUT ACCEPT -dest 2001:db8::53 -p tcp -dport 53 -log nolog # DNS (TCP), EGRESS_DNS' "$T/fw/1051.fw"
+check "  ...and no rule opens port 53 to every address" bash -c "! grep -qE '^OUT ACCEPT -p (udp|tcp) -dport 53 ' '$T/fw/1051.fw'"
+check_sh "  ...and the sandbox's resolver is listed, so no warning" '! grep -q "EGRESS_DNS" <<<"$out"'
+out="$(run EGRESS_DNS=192.168.3.1 MOCK_RESOLV='nameserver 192.168.3.53' FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "a resolver EGRESS_DNS does not list -> warning naming it" '[ $rc -eq 0 ] && grep -q "looks names up through 192.168.3.53, which EGRESS_DNS (192.168.3.1) does not list" <<<"$out"'
+check_sh "  ...said again after sandbox ready" '[ "$(grep -c "looks names up through 192.168.3.53" <<<"$out")" -eq 2 ]'
+out="$(run EGRESS_POLICY=strict FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "strict without EGRESS_DNS -> warning that port 53 is open to any address" '[ $rc -eq 0 ] && grep -q "EGRESS_POLICY=strict still lets the mistral sandbox reach port 53 (TCP and UDP) on ANY address" <<<"$out"'
+check "  ...and strict needs no multicast drops (policy_out DROP)" bash -c "! grep -q '224.0.0.0/4' '$T/fw/1051.fw'"
+out="$(run EGRESS_POLICY=strict EGRESS_DNS=192.168.3.53 MOCK_RESOLV='nameserver 192.168.3.53' FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "strict with EGRESS_DNS -> no port-53 warning" '[ $rc -eq 0 ] && ! grep -qE "port 53|EGRESS_DNS" <<<"$out"'
+for bad in '192.168.3.1;DROP' '10.0.0.0/8' 'dns.google' '192.168.3.1:53'; do
+  out="$(run EGRESS_DNS="$bad" "$S" up mistral 2>&1)"; rc=$?
+  check_sh "invalid EGRESS_DNS entry '$bad' refused (no .fw injection)" '[ $rc -ne 0 ] && grep -q "invalid entry .* in EGRESS_DNS" <<<"$out"'
+done
+
 echo "== provisioned marker: failed provisioning is visible (#15)"
 fresh
 out="$(run "$S" up mistral 2>&1)"

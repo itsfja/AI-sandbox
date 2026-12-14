@@ -583,6 +583,7 @@ Settings (all optional):
 | `EGRESS_POLICY` | `lan-block` | `lan-block` / `strict` / `off` |
 | `EGRESS_ALLOW` | — | comma-separated outbound holes: `IP` or `IP/CIDR` opens every port on it; `IP:PORT`, `IP/CIDR:PORT` or `[IPv6]:PORT` opens one TCP port (`:PORT/udp` for UDP) |
 | `EGRESS_DENY` | — | extra CIDRs `lan-block` drops — set it to your site's public IPv6 prefix (e.g. your /48) |
+| `EGRESS_DNS` | — | comma-separated resolver IPs, the only addresses the sandbox may reach on port 53; empty = any address (see [the firewall](#2-host-enforced-proxmox-lxc-firewall-outside-container-control)) |
 | `FW_DIR` | `/etc/pve/firewall` | Proxmox firewall config directory |
 | `STATE_DIR` | `/root/.ai-sandbox` | host state root (environment only) |
 | `GOLDEN_CTIDS` | `1048,1049` | the two CT IDs `bake` alternates between (global config only) |
@@ -1053,8 +1054,8 @@ writes `/etc/pve/firewall/<CTID>.fw` **before** the container boots:
 
 | `EGRESS_POLICY` | Inbound | Outbound |
 | --- | --- | --- |
-| `lan-block` *(default)* | `DROP` except SSH (`TCP 22`) | Allows DHCP, DNS (`53`), explicit `EGRESS_ALLOW`, and general internet; **DROPs** RFC1918 LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local/metadata (`169.254.0.0/16`), CGNAT (`100.64.0.0/10`), and IPv6 ULA/link-local (`fc00::/7`, `fe80::/10`) |
-| `strict` | `DROP` except SSH (`TCP 22`) | `policy_out: DROP`; allows **only** DHCP, DNS, and `EGRESS_ALLOW` |
+| `lan-block` *(default)* | `DROP` except SSH (`TCP 22`) | Allows DHCP, DNS (`53`, see below), explicit `EGRESS_ALLOW`, and general internet; **DROPs** RFC1918 LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local/metadata (`169.254.0.0/16`), CGNAT (`100.64.0.0/10`), IPv6 ULA/link-local (`fc00::/7`, `fe80::/10`), and LAN multicast and broadcast (`224.0.0.0/4`, `255.255.255.255`, UDP to `ff00::/8`: mDNS, SSDP, LLMNR) |
+| `strict` | `DROP` except SSH (`TCP 22`) | `policy_out: DROP`; allows **only** DHCP, DNS (`53`, see below), and `EGRESS_ALLOW` |
 | `off` | Unmanaged | Unmanaged (`firewall=1` omitted; managed `.fw` removed) |
 
 **Native IPv6 needs one setting.** `lan-block`'s built-in ranges are all
@@ -1071,6 +1072,22 @@ echo 'EGRESS_DENY=2a10:d585:7f66::/48' >> /root/.ai-sandbox/config.env   # your 
 `up` and GUI Start warn when a sandbox has public IPv6 and `EGRESS_DENY`
 is empty, and suggest the /48 from the sandbox's own address.
 `EGRESS_ALLOW` still punches holes before it.
+
+**DNS reaches any address until you name your resolvers.** Without
+`EGRESS_DNS`, the DNS rules open port 53 (TCP and UDP) to every
+address: every device on your LAN under `lan-block`, and the whole
+internet under `strict`, where a port that is always open can carry
+more than lookups. List the resolver(s) your sandboxes use (the
+`nameserver` lines in a sandbox's `/etc/resolv.conf`), and only those
+get port 53:
+
+```bash
+echo 'EGRESS_DNS=192.168.3.1' >> /root/.ai-sandbox/config.env   # your resolver(s), comma-separated
+```
+
+`up` and GUI Start warn when `strict` runs without `EGRESS_DNS`, and
+when a sandbox's resolver is missing from it, since its lookups would
+then be dropped.
 
 An `EGRESS_ALLOW` entry is an address or CIDR, which opens **every** port
 on it, or the same with a port, which opens just that one:
