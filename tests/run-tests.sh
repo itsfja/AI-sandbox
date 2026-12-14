@@ -196,6 +196,18 @@ rm -rf "$T/ct/1051/root/proj"
 out="$(run MOCK_GITSCAN=1 "$S" down mistral 2>&1)"; rc=$?
 check_sh "  ...so a sandbox holding only caches is parked without asking" '[ $rc -eq 0 ] && ! grep -q "work guard" <<<"$out"'
 
+echo "== work guard: repos another user owns are scanned too (#50)"
+fresh
+run "$S" up mistral >/dev/null 2>&1
+mkrepo "$T/ct/1051/home/dev/proj"; echo wip > "$T/ct/1051/home/dev/proj/notes.txt"
+# GIT_TEST_ASSUME_DIFFERENT_OWNER: Git takes every repo for another
+# user's, as the scan (root) finds a repo under /home/<user>
+out="$(run MOCK_GITSCAN=1 GIT_TEST_ASSUME_DIFFERENT_OWNER=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "a repo root does not own is still scanned (safe.directory)" '[ $rc -ne 0 ] && grep -q "/home/dev/proj: 0 modified, 1 new, 1 unpushed" <<<"$out"'
+rm -rf "$T/ct/1051/home/dev/proj"; mkdir -p "$T/ct/1051/home/dev/broken/.git"
+out="$(run MOCK_GITSCAN=1 GIT_CEILING_DIRECTORIES="$T" "$S" down mistral 2>&1)"; rc=$?
+check_sh "a repo git cannot read is a finding, not a pass" '[ $rc -ne 0 ] && grep -q "/home/dev/broken: git cannot read it, so it was not checked" <<<"$out"'
+
 echo "== rescue retention: only archives the rescue made are pruned"
 fresh
 WORK='  /root/proj: 0 modified, 0 new, 2 unpushed'

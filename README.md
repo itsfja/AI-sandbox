@@ -65,9 +65,10 @@ For day-to-day commands on one page, see [cheatsheet.md](cheatsheet.md).
   at that CTID aborts loudly instead of being destroyed; in the GUI, the
   task fails closed.
 - **Work-guarded** — no teardown silently incinerates unextracted work:
-  a running sandbox is scanned for git repos with uncommitted changes,
-  meaningful new files, or unpushed commits (tool caches under
-  `node_modules`, `.cache` or `.tmp` are skipped). Findings abort the teardown
+  a running sandbox is scanned for git repos, whoever owns them, with
+  uncommitted changes, meaningful new files, or unpushed commits (tool
+  caches under `node_modules`, `.cache` or `.tmp` are skipped; a repo git
+  cannot read counts as work). Findings abort the teardown
   (interactive default-No; fail-closed when unattended) unless
   `FORCE=1`, and an approved teardown is rescue-archived with `vzdump`
   first.
@@ -1309,7 +1310,9 @@ PVE hookscript.)
 - `up`, `down`, `purge`, or a GUI Stop/Restart aborts with the **work
   guard** — the running sandbox holds unpushed git work. Tool caches never
   count: repos under `node_modules`, `.cache` or `.tmp` (such as the Codex
-  extension's `~/.codex/.tmp/plugins`) are skipped. Push or extract
+  extension's `~/.codex/.tmp/plugins`) are skipped. A repo listed as
+  `git cannot read it` could not be checked at all: repair or remove its
+  `.git`, or proceed past it. Push or extract
   it and re-run; `FORCE=1` proceeds without prompting (a rescue archive
   is still taken first). Archives go to the first usable entry of
   `RESCUE_STORAGE`; if the archive fails, nothing is destroyed. Recover
