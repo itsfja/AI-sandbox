@@ -24,8 +24,21 @@ if [ "\${1:-}" = agents ]; then
     [ -e "\$f" ] || continue
     grep -q REFUSE "\$f" && { echo "error: refusing \$f" >&2; exit 1; }
   done
-  printf '%-10s CT %-6s %s\n' mistral 1051 "Mistral Vibe CLI" claude 1052 "Claude Code" gemini 1053 "Gemini CLI"
-  for f in "$T/state/profiles"/*.sh; do [ -e "\$f" ] && printf '%-10s CT %-6s %s\n' "\$(basename "\$f" .sh)" 1055 drop-in; done
+  if [ "\${2:-}" = "--meta" ]; then
+    printf '%s\t%s\t%s\t%s\t%s\n' \
+      mistral 1051 builtin MISTRAL_API_KEY "Mistral Vibe CLI" \
+      claude 1052 builtin ANTHROPIC_API_KEY "Claude Code" \
+      gemini 1053 builtin GEMINI_API_KEY "Gemini CLI" \
+      deepseek 1055 builtin DEEPSEEK_API_KEY "Claude Code on DeepSeek" \
+      vibedeepseek 1057 builtin DEEPSEEK_API_KEY "Mistral Vibe on DeepSeek"
+    for f in "$T/state/profiles"/*.sh; do
+      [ -e "\$f" ] || continue
+      printf '%s\t%s\t%s\t%s\t%s\n' "\$(basename "\$f" .sh)" 1054 dropin OPENAI_API_KEY drop-in
+    done
+  else
+    printf '%-17s CT %-6s %s\n' mistral 1051 "Mistral Vibe CLI" claude 1052 "Claude Code" gemini 1053 "Gemini CLI" deepseek 1055 "Claude Code on DeepSeek" vibedeepseek 1057 "Mistral Vibe on DeepSeek"
+    for f in "$T/state/profiles"/*.sh; do [ -e "\$f" ] && printf '%-17s CT %-6s %s\n' "\$(basename "\$f" .sh)" 1054 drop-in; done
+  fi
 fi
 exit 0
 EOF
@@ -332,6 +345,72 @@ if [ -f "$VSC" ]; then
   check_sh "vscode-connect.sh rejects leading-dash PVE_HOST (#60)" '[ $rc -ne 0 ] && grep -q "invalid PVE_HOST" <<<"$out"'
   out="$(PATH="$T/vbin:$PATH" HOME="$T/home" PVE_HOST="root@host extra" bash "$VSC" mistral 2>&1)"; rc=$?
   check_sh "vscode-connect.sh rejects whitespace in PVE_HOST (#60)" '[ $rc -ne 0 ] && grep -q "invalid PVE_HOST" <<<"$out"'
+fi
+
+echo "== wave 4: dynamic agents --meta (#62) and ai-sandbox-desktop.sh parity (#63)"
+fresh
+out="$(R "agents --meta" 2>&1)"; rc=$?
+check_sh "agents --meta passes through ai-sandbox-remote.sh (#62)" '[ $rc -eq 0 ] && grep -q "$(printf "claude\t1052\tbuiltin\tANTHROPIC_API_KEY\tClaude Code")" <<<"$out"'
+out="$(R "agents --other" 2>&1)"; rc=$?
+check_sh "agents rejects unexpected flags in ai-sandbox-remote.sh (#62)" '[ $rc -ne 0 ] && grep -q "usage: agents \[--meta\]" <<<"$out"'
+DSK="$(dirname "$SRC")/ai-sandbox-desktop.sh"
+if [ -f "$DSK" ]; then
+  mkdir -p "$T/dbin" "$T/dhome/.ssh" "$T/dhome/.ai-sandbox"
+  : > "$T/dhome/.ssh/ai-sandbox-pve"
+  printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeDesktopKeyForTestsOnly000000000000000 desktop\n' > "$T/dhome/.ssh/ai-sandbox-pve.pub"
+  printf 'PVE_HOST=root@192.168.3.188\nPVE_KEY=%s/dhome/.ssh/ai-sandbox-pve\nPVE_DIR=/root\n' "$T" > "$T/dhome/.ai-sandbox/desktop.env"
+  cat > "$T/dbin/ssh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$T/dssh.log"
+# Last argument after -- root@192.168.3.188 is the remote command for PVE calls;
+# for sandbox alias calls (ai-sandbox-*), just exit 0.
+args=("\$@")
+for ((i=0; i<\${#args[@]}; i++)); do
+  if [ "\${args[\$i]}" = "--" ]; then
+    target="\${args[\$((i+1))]:-}"
+    cmd="\${args[\$((i+2))]:-}"
+    case "\$target" in
+      ai-sandbox-*) exit 0 ;;
+      root@192.168.3.188)
+        case "\$cmd" in
+          "agents --meta")
+            printf '%s\t%s\t%s\t%s\t%s\n' \
+              claude 1052 builtin ANTHROPIC_API_KEY "Claude Code" \
+              codex 1054 dropin OPENAI_API_KEY "OpenAI Codex CLI"
+            exit 0 ;;
+          "sshinfo claude")
+            printf 'ip=192.168.3.77\nhostkey=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeSandboxHostKeyForTests00000000000000\nuserkey=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeSandboxUserKeyForTests00000000000000\n'
+            exit 0 ;;
+          "key claude")
+            printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nfake-sandbox-key\n-----END OPENSSH PRIVATE KEY-----\n'
+            exit 0 ;;
+          secret\ *)
+            cat > "$T/dsecret.stdin"
+            exit 0 ;;
+          *) exit 0 ;;
+        esac ;;
+    esac
+  fi
+done
+exit 0
+EOF
+  cat > "$T/dbin/code" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$T/dcode.log"
+exit 0
+EOF
+  chmod +x "$T/dbin/ssh" "$T/dbin/code"
+  : > "$T/dssh.log"; : > "$T/dcode.log"
+  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" secret codex --stdin <<<"sk-codex-test-12345" 2>&1)"; rc=$?
+  check_sh "desktop secret looks up drop-in PROFILE_SECRET_VAR dynamically via agents --meta (#62/#63)" '[ $rc -eq 0 ] && grep -q "secret codex OPENAI_API_KEY" "$T/dssh.log" && grep -qx "sk-codex-test-12345" "$T/dsecret.stdin"'
+  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" secret claude --stdin <<<"sk-ant-oat01-token-12345" 2>&1)"; rc=$?
+  check_sh "desktop secret switches claude sk-ant-oat* to CLAUDE_CODE_OAUTH_TOKEN (#63)" '[ $rc -eq 0 ] && grep -q "secret claude CLAUDE_CODE_OAUTH_TOKEN" "$T/dssh.log"'
+  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" connect claude /root/work 2>&1)"; rc=$?
+  check_sh "desktop connect pins hostkey, saves mode-600 key & config, and opens VS Code (#63)" '[ $rc -eq 0 ] && [ "$(mode_of "$T/dhome/.ssh/ai-sandbox")" = 600 ] && [ "$(mode_of "$T/dhome/.ssh/config")" = 600 ] && grep -q "HostKeyAlias ai-sandbox-claude" "$T/dhome/.ssh/config" && grep -q "ai-sandbox-claude ssh-ed25519 " "$T/dhome/.ssh/ai-sandbox-claude.known_hosts" && grep -q "vscode-remote://ssh-remote+ai-sandbox-claude/root/work" "$T/dcode.log"'
+  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" ssh claude uname -a 2>&1)"; rc=$?
+  check_sh "desktop ssh forwards extra command arguments after -- (#63)" '[ $rc -eq 0 ] && grep -q -- "-- ai-sandbox-claude uname -a" "$T/dssh.log"'
+  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" status --pve-host "-oProxyCommand=evil" 2>&1)"; rc=$?
+  check_sh "desktop rejects invalid --pve-host (#63)" '[ $rc -ne 0 ] && grep -q "PVE_HOST must look like" <<<"$out"'
 fi
 
 echo

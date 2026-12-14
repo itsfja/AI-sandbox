@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Dry-run tests for ai-sandbox.sh against the mock Proxmox commands.
-# Needs root (STATE_DIR ownership checks, /run/lock), bash, python3 (3.11+), ssh-keygen.
+# Needs root (STATE_DIR ownership checks, EUID guards), bash, python3 (3.11+), ssh-keygen.
 # Usage: sudo bash tests/run-tests.sh [path/to/ai-sandbox.sh]
 set -uo pipefail
-[ ! -d /etc/pve ] || { echo "refusing to run on a Proxmox host: the tests clear /run/lock/ai-sandbox.* (live locks)" >&2; exit 2; }
+[ ! -d /etc/pve ] || { echo "refusing to run on a Proxmox host" >&2; exit 2; }
 SRC="$(readlink -f "${1:-$(dirname "$0")/../ai-sandbox.sh}")"
 HERE="$(cd "$(dirname "$0")" && pwd)/mock"
 pass=0; fail=0
@@ -17,20 +17,19 @@ check_sh() { local d="$1"; shift; if eval "$1"; then ok "$d"; else bad "$d"; fi;
 
 fresh() {   # new isolated world; sets T and S (script copy)
   T="$(mktemp -d)"; export MOCK_T="$T"
-  mkdir -p "$T/state" "$T/fw" "$T/snip" "$T/home/.ssh"
+  mkdir -p "$T/state" "$T/fw" "$T/snip" "$T/home/.ssh" "$T/lock"
   chmod 700 "$T/state"
   S="$T/ai-sandbox.sh"; cp "$SRC" "$S"; chmod +x "$S"
-  rm -f /run/lock/ai-sandbox.*
 }
 run() {   # run the script copy in the mock world
   env PATH="$HERE/bin:$PATH" HOME="$T/home" STATE_DIR="$T/state" FW_DIR="$T/fw" PVE_LXC_DIR="$T/conf" SYSTEMD_UNIT_DIR="$T/units" \
-      HOOK_SNIPPET_DIR="$T/snip" AUTO_UPDATE=off TEMPLATE=local:vztmpl/debian-12.tar.zst \
+      HOOK_SNIPPET_DIR="$T/snip" LOCK_DIR="$T/lock" AUTO_UPDATE=off TEMPLATE=local:vztmpl/debian-12.tar.zst \
       EXPORT_DIR="$T/export" "$@"
 }
 calls_lack() { ! grep -qE "$1" "$T/calls.log"; }
 origin_of() { cat "$T/lvorigin/vm-$1-disk-0" 2>/dev/null; }   # lvmthin: a linked clone's LVM origin
 hookvars() {   # what reaches an env-less hook or systemd unit: the config, not your shell
-  echo "STATE_DIR=$T/state FW_DIR=$T/fw PVE_LXC_DIR=$T/conf HOOK_SNIPPET_DIR=$T/snip AUTO_UPDATE=off TEMPLATE=local:vztmpl/d.tar.zst"
+  echo "STATE_DIR=$T/state FW_DIR=$T/fw PVE_LXC_DIR=$T/conf HOOK_SNIPPET_DIR=$T/snip LOCK_DIR=$T/lock AUTO_UPDATE=off TEMPLATE=local:vztmpl/d.tar.zst"
 }
 run_deferred() {   # $1 = unit; run the job post-stop handed to systemd-run, env-less like a unit
   env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" \
@@ -155,7 +154,7 @@ check_sh "hook ignores a CT that is not ai-sandbox-*" '[ $rc -eq 0 ] && grep -q 
 echo "== work guard: a pass counts only for the operation that made it"
 fresh
 WORK='  /root/proj: 0 modified, 0 new, 2 unpushed'
-STAMP=/run/lock/ai-sandbox.mistral.workguard-ok
+STAMP="$T/lock/ai-sandbox.mistral.workguard-ok"
 prestop() { env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" MOCK_WORK="$WORK" bash -c "$(hookvars) $S hook 1051 pre-stop" 2>&1; }
 run "$S" up mistral >/dev/null 2>&1   # its guard passes on the (absent) old CT
 check "up leaves no guard stamp behind" [ ! -e "$STAMP" ]
@@ -321,7 +320,7 @@ check_sh "  ...also while the unit is still activating (Restart's quick pre-star
 rm -f "$T/locked/1051"
 out="$(run "$S" status mistral 2>&1)"
 check "status says parking is in progress" grep -q 'being parked after GUI Stop' <<<"$out"
-( exec 9>/run/lock/ai-sandbox.mistral.lock; flock -n 9; sleep 3 ) &
+( exec 9>"$T/lock/ai-sandbox.mistral.lock"; flock -n 9; sleep 3 ) &
 holder=$!; sleep 0.5
 out="$(run "$S" up mistral 2>&1)"; rc=$?
 check_sh "up while the park job holds the lock refuses, naming the unit" '[ $rc -ne 0 ] && grep -q "still being parked after a GUI Stop (unit $U)" <<<"$out"'
@@ -355,7 +354,7 @@ check_sh "park-deferred rejects a non-numeric vmid" '[ $rc -ne 0 ] && grep -q "u
 echo "== parallel instances (second, fake agent)"
 fresh; add_fake_profile
 run "$S" up mistral >/dev/null 2>&1
-( exec 9>/run/lock/ai-sandbox.mistral.lock; flock -n 9; sleep 5 ) &
+( exec 9>"$T/lock/ai-sandbox.mistral.lock"; flock -n 9; sleep 5 ) &
 holder=$!; sleep 0.5
 out="$(run "$S" hook 1051 post-stop 2>&1)"
 check "mistral hook passes through while mistral's lock is held" grep -q 'mistral operation in progress - post-stop hook passthrough' <<<"$out"
@@ -544,7 +543,7 @@ check "status: running, provisioned" grep -q '^mistral: CT 1051 running, provisi
 out="$(run "$S" status 2>&1)"
 check "status (all): PROVISIONED yes" grep -qE '^mistral +1051 +running +192\.168\.3\.77 +yes$' <<<"$out"
 rm -f "$T/state/mistral/provisioned"
-( exec 9>/run/lock/ai-sandbox.mistral.lock; flock -n 9; sleep 3 ) &
+( exec 9>"$T/lock/ai-sandbox.mistral.lock"; flock -n 9; sleep 3 ) &
 holder=$!; sleep 0.5
 out="$(run "$S" status mistral 2>&1)"
 check "no marker while the agent's lock is held: provisioning in progress" grep -q 'running, provisioning in progress' <<<"$out"
@@ -1639,6 +1638,26 @@ if id -u nobody >/dev/null 2>&1; then
   done
   rm -rf "$PUB"
 fi
+
+echo "== wave 4: agents --meta & shared helpers (#62), LOCK_DIR isolation (#63)"
+fresh
+PD="$T/state/profiles"
+dropin codex < "$EXAMPLE"
+out="$(run "$S" agents --meta 2>&1)"; rc=$?
+check_sh "agents --meta emits tab-separated builtin/dropin kind and PROFILE_SECRET_VAR (#62)" '[ $rc -eq 0 ] && grep -qx "$(printf "claude\t1052\tbuiltin\tANTHROPIC_API_KEY\tClaude Code")" <<<"$out" && grep -qx "$(printf "vibedeepseek\t1057\tbuiltin\tDEEPSEEK_API_KEY\tMistral Vibe on DeepSeek")" <<<"$out" && grep -qx "$(printf "codex\t1054\tdropin\tOPENAI_API_KEY\tOpenAI Codex CLI")" <<<"$out"'
+out="$(run "$S" agents --bogus 2>&1)"; rc=$?
+check_sh "agents rejects unknown flags (#62)" '[ $rc -ne 0 ] && grep -q "usage: .* agents \[--meta\]" <<<"$out"'
+rm -f "$PD"/*.sh
+{ cat "$EXAMPLE"; echo 'LOCK_DIR=/tmp/evil'; } | dropin codex
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "drop-in modifying LOCK_DIR is refused (#62/#63)" '[ $rc -ne 0 ] && grep -q "changes the script.s own settings" <<<"$out"'
+rm -f "$PD"/*.sh
+{ cat "$EXAMPLE"; echo 'BUILTIN_PROFILES=" mistral "'; } | dropin codex
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "drop-in modifying BUILTIN_PROFILES is refused (#62)" '[ $rc -ne 0 ] && grep -q "changes the script.s own settings" <<<"$out"'
+rm -f "$PD"/*.sh
+out="$(run "$S" up mistral 2>&1)"; rc=$?
+check_sh "LOCK_DIR places per-agent and shared locks inside the configured directory (#63)" '[ $rc -eq 0 ] && [ -e "$T/lock/ai-sandbox.mistral.lock" ] && [ -e "$T/lock/ai-sandbox.shared.lock" ]'
 
 echo
 echo "passed: $pass  failed: $fail"

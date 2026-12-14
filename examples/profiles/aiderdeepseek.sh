@@ -33,6 +33,7 @@ profile_aiderdeepseek_meta() {
   PROFILE_CTID=1063
   PROFILE_LABEL="Aider on DeepSeek"
   PROFILE_VSCODE_EXT=""   # Aider has no VS Code extension; use the terminal
+  PROFILE_SECRET_VAR="DEEPSEEK_API_KEY"
 }
 
 # Aider is a Python program. uv, Astral's installer (the one Aider's own
@@ -56,9 +57,7 @@ profile_aiderdeepseek_verify() { echo "aider --version"; }
 # commands it runs can read it.
 profile_aiderdeepseek_credentials() {
   local key model
-  key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
-  [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  key="$(require_api_key DEEPSEEK_API_KEY)" || return 1
   model="${AIDER_MODEL:-deepseek-v4-pro}"
   model="${model#deepseek/}"   # accept Aider's own spelling, deepseek/<model>
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid AIDER_MODEL '$model' (expected a model id such as deepseek-flash)"

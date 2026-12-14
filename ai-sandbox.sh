@@ -151,9 +151,9 @@ list_profiles() {
 # by default).
 DROPIN_GUARDED_VARS=(
   STATE_DIR PROFILES_DIR FW_DIR PVE_LXC_DIR SYSTEMD_UNIT_DIR SANDBOX_TAG
-  HOOK_VOL_ID HOOK_SNIPPET_DIR STORAGE_CFG SHARED_LOCK RAW_URL AUTO_UPDATE
-  SSH_KEY_FILE SSH_PUBKEY FIREWALL AGENT_HARDEN EGRESS_POLICY EGRESS_ALLOW
-  EGRESS_DENY EGRESS_DNS SCRIPT_DEFAULTED PATH
+  HOOK_VOL_ID HOOK_SNIPPET_DIR STORAGE_CFG LOCK_DIR SHARED_LOCK RAW_URL
+  AUTO_UPDATE SSH_KEY_FILE SSH_PUBKEY FIREWALL AGENT_HARDEN EGRESS_POLICY
+  EGRESS_ALLOW EGRESS_DENY EGRESS_DNS SCRIPT_DEFAULTED BUILTIN_PROFILES PATH
 )
 PROFILE_PARTS=(meta install verify credentials policy credential_paths)
 # Agents that shipped as example drop-ins and are now built in. A leftover
@@ -266,7 +266,8 @@ HOOK_VOL_ID="local:snippets/ai-sandbox-hook.sh"
 script_default HOOK_SNIPPET_DIR /var/lib/vz/snippets
 script_default AUTO_UPDATE check        # check = up/bake report when main differs; on = also install it; off = never check
 script_default RAW_URL https://raw.githubusercontent.com/itsfja/AI-sandbox/main/ai-sandbox.sh
-SHARED_LOCK="/run/lock/ai-sandbox.shared.lock"   # template/key/hook setup across instances
+script_default LOCK_DIR /run/lock
+SHARED_LOCK="${SHARED_LOCK:-${LOCK_DIR}/ai-sandbox.shared.lock}"   # template/key/hook setup across instances
 script_default STORAGE_CFG /etc/pve/storage.cfg   # storage definitions (content/path lookup)
 script_default FW_DIR /etc/pve/firewall           # Proxmox firewall config dir (contains cluster.fw & <CTID>.fw)
 script_default PVE_LXC_DIR /etc/pve/lxc           # this node's CT configs (read directly; see ct_conf)
@@ -293,8 +294,8 @@ apply_defaults() {
   HOOK="${HOOK:-on}"                   # on = attach PVE hookscript (GUI trap)
   CLOBBER="${CLOBBER:-discard}"        # discard | zero | off - post-stop rootfs wipe
   EXPORT_DIR="${EXPORT_DIR:-/root/ai-sandbox-export/${AGENT}}"
-  LOCK_FILE="/run/lock/ai-sandbox.${AGENT}.lock"
-  GUARD_STAMP="/run/lock/ai-sandbox.${AGENT}.workguard-ok"
+  LOCK_FILE="${LOCK_DIR}/ai-sandbox.${AGENT}.lock"
+  GUARD_STAMP="${LOCK_DIR}/ai-sandbox.${AGENT}.workguard-ok"
   STUB_MARKER="${INSTANCE_DIR}/pristine-stub"   # "this stopped CT has never booted"
   PROVISIONED_MARKER="${INSTANCE_DIR}/provisioned"  # "this running CT finished provisioning"
   PARK_UNIT="ai-sandbox-park-${AGENT}-${CTID}"  # transient systemd unit that parks after a GUI Stop
@@ -332,13 +333,15 @@ apply_defaults() {
 #                 line; `bake` fails if any of them exists in the golden image
 #   credentials_hint   (optional) how to create $SECRETS_FILE, shown when absent
 # Helpers for profiles: ct_push_file <src> <dest> <mode>,
-# ct_push_stdin <dest> <mode>, bool_word on|off.
+# ct_push_stdin <dest> <mode>, bool_word on|off, require_api_key <VAR>,
+# install_node22_snippet, json_object <member...>.
 
 # ---- mistral: Mistral Vibe CLI ----------------------------------------------
 profile_mistral_meta() {
   PROFILE_CTID=1051
   PROFILE_LABEL="Mistral Vibe CLI"
   PROFILE_VSCODE_EXT="mistralai.mistral-vibe-code"
+  PROFILE_SECRET_VAR="MISTRAL_API_KEY"
 }
 
 profile_mistral_install() {
@@ -457,6 +460,7 @@ profile_claude_meta() {
   PROFILE_CTID=1052
   PROFILE_LABEL="Claude Code"
   PROFILE_VSCODE_EXT="anthropic.claude-code"
+  PROFILE_SECRET_VAR="ANTHROPIC_API_KEY"
 }
 
 # Native installer: one binary, no Node; the launcher is ~/.local/bin/claude.
@@ -512,21 +516,11 @@ profile_claude_credentials_hint() {
 
 # Managed settings outrank every user/project/--settings value in the CT.
 profile_claude_policy() {
-  local tmp parts=()
+  local parts=()
   [ "$AGENT_AUTO_APPROVE" = on ] || parts+=('"permissions": { "disableBypassPermissionsMode": "disable" }' '"disableAutoMode": "disable"')
   [ "$AGENT_CONNECTORS" = on ] || parts+=('"disableClaudeAiConnectors": true')
   [ "$AGENT_MCP" = on ] || parts+=('"allowedMcpServers": []' '"enableAllProjectMcpServers": false')
-  tmp="$(mktemp)"
-  {
-    echo "{"
-    local i
-    for i in "${!parts[@]}"; do
-      printf '  %s%s\n' "${parts[$i]}" "$([ "$i" -lt $((${#parts[@]} - 1)) ] && echo ,)"
-    done
-    echo "}"
-  } > "$tmp"
-  ct_push_file "$tmp" /etc/claude-code/managed-settings.json 444 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
+  json_object "${parts[@]}" | ct_push_stdin /etc/claude-code/managed-settings.json 444 || return 1
   echo "hardening: injected /etc/claude-code/managed-settings.json"
 }
 
@@ -535,17 +529,15 @@ profile_gemini_meta() {
   PROFILE_CTID=1053
   PROFILE_LABEL="Gemini CLI"
   PROFILE_VSCODE_EXT="google.gemini-cli-vscode-ide-companion"
+  PROFILE_SECRET_VAR="GEMINI_API_KEY"
 }
 
 # Gemini CLI is an npm package needing Node.js >= 20; Debian 12 ships 18,
 # so Node 22 LTS comes from NodeSource (same trust model as the other
 # agents' curl | bash installers). It lands in the golden for every agent.
 profile_gemini_install() {
+  install_node22_snippet
   cat <<'EOF'
-if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 nodejs
-fi
 npm install -g --no-fund --no-audit @google/gemini-cli
 # Gemini CLI loads no .env file in a folder it does not trust, not even
 # ~/.gemini/.env (seen on pve1: "must specify GEMINI_API_KEY"). Folder
@@ -573,9 +565,7 @@ profile_gemini_verify() { echo "gemini --version"; }
 # select API-key auth so the first run does not ask how to sign in.
 profile_gemini_credentials() {
   local key
-  key="$(secrets_get GEMINI_API_KEY "$SECRETS_FILE")"
-  [ -n "$key" ] || die "no GEMINI_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "GEMINI_API_KEY in $SECRETS_FILE has characters a key never contains"
+  key="$(require_api_key GEMINI_API_KEY)" || return 1
   printf 'GEMINI_API_KEY=%s\n' "$key" \
     | ct_push_stdin /root/.gemini/.env 600 || return 1
   printf '{\n  "security": { "auth": { "selectedType": "gemini-api-key" } }\n}\n' \
@@ -597,7 +587,7 @@ profile_gemini_credentials_hint() {
 #   AGENT_CONNECTORS    extensions, Gemini's add-on mechanism (they can
 #                       bundle MCP servers and tools)
 profile_gemini_policy() {
-  local tmp sec=() adm=() top=() all=() i
+  local sec=() adm=() top=() all=()
   if [ "$AGENT_AUTO_APPROVE" != on ]; then
     sec+=('"disableYoloMode": true' '"disableAlwaysAllow": true')
     adm+=('"secureModeEnabled": true')
@@ -613,16 +603,7 @@ profile_gemini_policy() {
   [ "${#sec[@]}" -gt 0 ] && all+=("\"security\": { $(IFS=,; echo "${sec[*]}" | sed 's/,/, /g') }")
   [ "${#adm[@]}" -gt 0 ] && all+=("\"admin\": { $(IFS=,; echo "${adm[*]}" | sed 's/,/, /g') }")
   all+=("${top[@]}")
-  tmp="$(mktemp)"
-  {
-    echo "{"
-    for i in "${!all[@]}"; do
-      printf '  %s%s\n' "${all[$i]}" "$([ "$i" -lt $((${#all[@]} - 1)) ] && echo ,)"
-    done
-    echo "}"
-  } > "$tmp"
-  ct_push_file "$tmp" /etc/gemini-cli/settings.json 444 || { rm -f "$tmp"; return 1; }
-  rm -f "$tmp"
+  json_object "${all[@]}" | ct_push_stdin /etc/gemini-cli/settings.json 444 || return 1
   echo "hardening: injected /etc/gemini-cli/settings.json"
 }
 
@@ -651,6 +632,7 @@ profile_deepseek_meta() {
   PROFILE_CTID=1055
   PROFILE_LABEL="Claude Code on DeepSeek"
   PROFILE_VSCODE_EXT="anthropic.claude-code"
+  PROFILE_SECRET_VAR="DEEPSEEK_API_KEY"
 }
 
 # Install, verify, policy and the credential path are the built-in claude
@@ -667,9 +649,7 @@ profile_deepseek_credential_paths() { profile_claude_credential_paths; }
 # as the claude profile does with an Anthropic key.
 profile_deepseek_credentials() {
   local base="https://api.deepseek.com/anthropic" key model small v
-  key="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
-  [ -n "$key" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
+  key="$(require_api_key DEEPSEEK_API_KEY)" || return 1
   model="${DEEPSEEK_MODEL:-deepseek-v4-pro}"
   small="${DEEPSEEK_SMALL_MODEL:-deepseek-flash}"
   # Claude Code has no metadata for a non-Anthropic model ID, so it warns that
@@ -766,6 +746,7 @@ profile_vibedeepseek_meta() {
   PROFILE_CTID=1057
   PROFILE_LABEL="Mistral Vibe on DeepSeek"
   PROFILE_VSCODE_EXT="mistralai.mistral-vibe-code"
+  PROFILE_SECRET_VAR="DEEPSEEK_API_KEY"
 }
 
 # Install, verify and the credential path are the mistral profile's, so a
@@ -779,11 +760,8 @@ profile_vibedeepseek_credential_paths() { profile_mistral_credential_paths; }
 # start on Mistral and ask for a Mistral sign-in, so its absence is an error.
 profile_vibedeepseek_credentials() {
   local ds mk
-  ds="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
+  ds="$(require_api_key DEEPSEEK_API_KEY)" || return 1
   mk="$(secrets_get MISTRAL_API_KEY "$SECRETS_FILE")"
-  [ -n "$ds" ] || die "no DEEPSEEK_API_KEY line in $SECRETS_FILE"
-  [[ "$ds" =~ ^[A-Za-z0-9_.+/=-]+$ ]] \
-    || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
   [ -z "$mk" ] || [[ "$mk" =~ ^[A-Za-z0-9_.+/=-]+$ ]] \
     || die "MISTRAL_API_KEY in $SECRETS_FILE has characters a key never contains"
   ct_push_file "$SECRETS_FILE" /root/.vibe/.env 600 || return 1
@@ -813,6 +791,38 @@ secrets_get() {   # $1 = key, $2 = file
     val="${BASH_REMATCH[1]}"
   fi
   printf '%s' "$val"
+}
+
+# Read and validate a required API key from $SECRETS_FILE (or $2).
+require_api_key() {   # $1 = VAR_NAME, [$2 = file]
+  local var="$1" file="${2:-$SECRETS_FILE}" key
+  key="$(secrets_get "$var" "$file")"
+  [ -n "$key" ] || die "no $var line in $file"
+  [[ "$key" =~ ^[A-Za-z0-9_.+/=-]+$ ]] \
+    || die "$var in $file has characters a key never contains"
+  printf '%s' "$key"
+}
+
+# Emit the shared Node.js 22 LTS install snippet for npm-based profiles.
+# shellcheck disable=SC2120  # drop-in profiles (e.g. qwencodedeepseek) pass a minimum major version
+install_node22_snippet() {   # [$1 = minimum major version, default 20]
+  local min="${1:-20}"
+  cat <<EOF
+if ! command -v node >/dev/null 2>&1 || [ "\$(node -p 'process.versions.node.split(".")[0]')" -lt $min ]; then
+  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+  apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 nodejs
+fi
+EOF
+}
+
+# Emit a JSON object from pre-formatted `"key": value` member strings.
+json_object() {   # "$@" = JSON member strings
+  local i n=$#
+  echo "{"
+  for ((i = 1; i <= n; i++)); do
+    printf '  %s%s\n' "${!i}" "$([ "$i" -lt "$n" ] && echo ,)"
+  done
+  echo "}"
 }
 
 # --------------------------- helpers ---------------------------------------
@@ -2872,11 +2882,26 @@ cmd_status_all() {
   print_golden_summary
 }
 
-cmd_agents() {
-  local a
-  for a in $(list_profiles); do
-    ( "profile_${a}_meta"; printf '%-17s CT %-6s %s\n' "$a" "$PROFILE_CTID" "$PROFILE_LABEL" )
-  done
+cmd_agents() {   # [$1 = --meta]
+  local a kind
+  case "${1:-}" in
+    "")
+      for a in $(list_profiles); do
+        ( "profile_${a}_meta"; printf '%-17s CT %-6s %s\n' "$a" "$PROFILE_CTID" "$PROFILE_LABEL" )
+      done ;;
+    --meta)
+      for a in $(list_profiles); do
+        kind="dropin"
+        [[ "$BUILTIN_PROFILES" == *" $a "* ]] && kind="builtin"
+        (
+          PROFILE_SECRET_VAR=""
+          "profile_${a}_meta"
+          printf '%s\t%s\t%s\t%s\t%s\n' "$a" "$PROFILE_CTID" "$kind" "${PROFILE_SECRET_VAR:--}" "$PROFILE_LABEL"
+        )
+      done ;;
+    *)
+      die "usage: $0 agents [--meta]" ;;
+  esac
 }
 
 # ssh into the sandbox with the managed key: `ssh <agent> [command...]`.
@@ -2940,6 +2965,7 @@ cmd_update() {
 }
 
 # --------------------------- dispatch ---------------------------------------
+BUILTIN_PROFILES=" $(list_profiles) "
 load_dropin_profiles
 
 cmd="${1:-}"
@@ -2968,7 +2994,7 @@ case "$cmd" in
   shell)  cmd_shell ;;
   ssh)    cmd_ssh "$@" ;;
   export) cmd_export ;;
-  agents) cmd_agents ;;
+  agents) cmd_agents "${1:-}" ;;
   update) cmd_update ;;
   hook)   cmd_hook "$@" ;;
   park-deferred) cmd_park_deferred ;;

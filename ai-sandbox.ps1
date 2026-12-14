@@ -20,7 +20,7 @@
 #   .\ai-sandbox.ps1 profile <file.sh>                  upload a drop-in profile
 #                                                       (host must allow it: REMOTE_PROFILES=on)
 #   .\ai-sandbox.ps1 connect <agent> [folder]           VS Code into the sandbox
-#   .\ai-sandbox.ps1 ssh <agent>                        terminal into the sandbox
+#   .\ai-sandbox.ps1 ssh <agent> [cmd...]               terminal (or command) in the sandbox
 #
 # connect and ssh (and up/reset, once you have connected before) pin the
 # sandbox's SSH host key, as the host reads it from inside the container,
@@ -42,7 +42,8 @@ param(
   [string]$PveScript = '',
   [string]$Name = '',
   [switch]$Code,
-  [switch]$FromClipboard
+  [switch]$FromClipboard,
+  [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,22 +53,14 @@ $SshDir  = Join-Path $env:USERPROFILE '.ssh'
 $SandboxKey = Join-Path $SshDir 'ai-sandbox'
 $SshConfig  = Join-Path $SshDir 'config'
 
-# The credential each agent's secrets.env expects (README "Agents").
-$SecretNames = @{
-  mistral  = 'MISTRAL_API_KEY'
-  claude   = 'ANTHROPIC_API_KEY'
-  gemini   = 'GEMINI_API_KEY'
-  codex    = 'OPENAI_API_KEY'
-  deepseek = 'DEEPSEEK_API_KEY'
-  opencode = 'DEEPSEEK_API_KEY'
+# Fallback secret variable names only when talking to an older host copy
+# that predates `agents --meta` (new hosts report PROFILE_SECRET_VAR directly).
+$LegacySecretNames = @{
+  mistral      = 'MISTRAL_API_KEY'
+  claude       = 'ANTHROPIC_API_KEY'
+  gemini       = 'GEMINI_API_KEY'
+  deepseek     = 'DEEPSEEK_API_KEY'
   vibedeepseek = 'DEEPSEEK_API_KEY'
-  codexdeepseek = 'DEEPSEEK_API_KEY'
-  crushdeepseek = 'DEEPSEEK_API_KEY'
-  copilotdeepseek = 'DEEPSEEK_API_KEY'
-  qwencodedeepseek = 'DEEPSEEK_API_KEY'
-  clinedeepseek = 'DEEPSEEK_API_KEY'
-  aiderdeepseek = 'DEEPSEEK_API_KEY'
-  goosedeepseek = 'DEEPSEEK_API_KEY'
 }
 
 function Die([string]$msg) { Write-Host "ai-sandbox: $msg" -ForegroundColor Red; exit 1 }
@@ -408,7 +401,21 @@ switch ($Command) {
   'secret' {
     Assert-Ready $s; Assert-Agent $Target
     $var = $Name
-    if (-not $var) { $var = $SecretNames[$Target] }
+    if (-not $var) {
+      $a = PveArgs $s
+      $meta = @(& ssh @a 'agents --meta' 2>$null)
+      if ($LASTEXITCODE -eq 0) {
+        foreach ($line in $meta) {
+          $cols = "$line" -split "`t"
+          if ($cols.Count -ge 4 -and $cols[0] -ceq $Target -and $cols[3] -and $cols[3] -ne '-') {
+            $var = $cols[3]
+            break
+          }
+        }
+      } else {
+        $var = $LegacySecretNames[$Target]
+      }
+    }
     if (-not $var) { Die "no default secret name for '$Target'; pass -Name VAR_NAME" }
     if ($var -cnotmatch '^[A-Z][A-Z0-9_]{0,63}$') { Die "invalid -Name '$var'" }
     $prompt = $var
@@ -459,7 +466,14 @@ switch ($Command) {
     Assert-Ready $s; Assert-Agent $Target
     $alias = Update-SandboxEntry $s $Target
     Wait-SandboxSsh $alias $Target
-    ssh $alias
+    $remoteCmd = @()
+    if ($PSBoundParameters.ContainsKey('Folder')) { $remoteCmd += $Folder }
+    if ($Rest.Count -gt 0) { $remoteCmd += $Rest }
+    if ($remoteCmd.Count -gt 0) {
+      & ssh -- $alias @remoteCmd
+    } else {
+      & ssh -- $alias
+    }
     exit $LASTEXITCODE
   }
   default {

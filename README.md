@@ -696,12 +696,13 @@ GUI Stop) and the next run succeeds; `timer` shows the failure meanwhile.
 ## Driving it from your desktop (restricted key)
 
 Everything above runs in a root shell on the Proxmox host. From a Windows
-desktop, `ai-sandbox.ps1` runs the same lifecycle remotely without holding a
-root shell there. It talks to `ai-sandbox-remote.sh`, a small dispatcher
-beside `ai-sandbox.sh` that a dedicated desktop key is pinned to:
+desktop (`ai-sandbox.ps1`) or a Linux/macOS desktop (`ai-sandbox-desktop.sh`),
+you can run the same lifecycle remotely without holding a root shell on the
+host. Both talk to `ai-sandbox-remote.sh`, a small dispatcher beside
+`ai-sandbox.sh` that a dedicated desktop key is pinned to:
 
 ```text
-desktop: .\ai-sandbox.ps1 up deepseek
+desktop: .\ai-sandbox.ps1 up deepseek   (Linux/macOS: ./ai-sandbox-desktop.sh up deepseek)
    └─ ssh -i ~\.ssh\ai-sandbox-pve root@pve "up deepseek"
         └─ authorized_keys: restrict,pty,command="/root/ai-sandbox-remote.sh --remote"
              └─ checks the verb and agent, then runs: /root/ai-sandbox.sh up deepseek
@@ -711,15 +712,22 @@ Once, from a clone of this repo on the desktop (it uses your normal root
 login one time, then never again):
 
 ```powershell
+# Windows (PowerShell)
 .\ai-sandbox.ps1 init -PveHost root@192.168.3.188
+```
+
+```bash
+# Linux / macOS
+./ai-sandbox-desktop.sh init --pve-host root@192.168.3.188
 ```
 
 `init` creates `~\.ssh\ai-sandbox-pve` (set a passphrase if you like),
 installs `ai-sandbox-remote.sh` on the host, adds the key to root's
 `authorized_keys` with the forced command, and saves the host in
-`%USERPROFILE%\.ai-sandbox\desktop.env`. When the host runs
-`ai-sandbox.sh` from a git clone, `init` makes `/root/ai-sandbox-remote.sh`
-a link to the clone's own copy, so `git pull` there updates both.
+`~/.ai-sandbox/desktop.env` (`%USERPROFILE%\.ai-sandbox\desktop.env` on
+Windows). When the host runs `ai-sandbox.sh` from a git clone, `init` makes
+`/root/ai-sandbox-remote.sh` a link to the clone's own copy, so `git pull`
+there updates both.
 
 The desktop must run the same `ai-sandbox.sh` you run on the host, so
 `init` makes `/root/ai-sandbox.sh` that copy. It keeps an existing
@@ -746,9 +754,13 @@ After that, for example for Claude Code on DeepSeek:
 ```powershell
 .\ai-sandbox.ps1 secret deepseek                         # asks for DEEPSEEK_API_KEY, hidden
 .\ai-sandbox.ps1 up deepseek -Code                       # build, then VS Code inside it
-.\ai-sandbox.ps1 ssh deepseek                            # or a terminal inside it
+.\ai-sandbox.ps1 ssh deepseek                            # or a terminal (or command) inside it
 .\ai-sandbox.ps1 down deepseek
 ```
+
+On Linux/macOS, `./ai-sandbox-desktop.sh` takes the same verbs with GNU-style
+flags (`--code`, `--name VAR`, `--from-clipboard`, `--stdin`, `--pve-host`,
+`--pve-script`).
 
 A drop-in such as [`examples/profiles/codex.sh`](examples/profiles/codex.sh)
 is installed the same way first, with
@@ -759,9 +771,9 @@ is installed the same way first, with
 | --- | --- |
 | `agents`, `status [agent]` | `ai-sandbox.sh agents` / `status` |
 | `up` / `down` / `reset <agent>` | the same, over an interactive session, so the work guard can still ask before it destroys unpushed work |
-| `secret <agent> [-Name VAR] [-FromClipboard]` | sets `VAR` (default: the agent's key name, see [Agents](#agents)) in the agent's secrets file (`<agent>/secrets.env`, or `SECRETS_FILE` from its `config.env`), mode 600. For `claude`, a subscription token (`sk-ant-oat…`) is stored as `CLAUDE_CODE_OAUTH_TOKEN` and anything else as `ANTHROPIC_API_KEY`; setting either removes the other, since Claude Code would otherwise keep using the API key. The value is pasted at a hidden prompt (in the classic PowerShell window, paste with a right-click: Ctrl+V may not reach a hidden prompt) or, with `-FromClipboard`, read from the clipboard. It is sent on stdin, so it never appears on a command line, in history or in the host's log. Never paste a key at the normal `PS>` prompt: it lands in your PowerShell history |
+| `secret <agent> [-Name VAR] [-FromClipboard]` | sets `VAR` (default: queried from the host profile's `PROFILE_SECRET_VAR`, see [Agents](#agents)) in the agent's secrets file (`<agent>/secrets.env`, or `SECRETS_FILE` from its `config.env`), mode 600. For `claude`, a subscription token (`sk-ant-oat…`) is stored as `CLAUDE_CODE_OAUTH_TOKEN` and anything else as `ANTHROPIC_API_KEY`; setting either removes the other, since Claude Code would otherwise keep using the API key. The value is pasted at a hidden prompt (in the classic PowerShell window, paste with a right-click: Ctrl+V may not reach a hidden prompt) or, with `-FromClipboard` / `--from-clipboard`, read from the clipboard. It is sent on stdin, so it never appears on a command line, in history or in the host's log. Never paste a key at the normal `PS>` prompt: it lands in your PowerShell history |
 | `profile <file.sh>` | installs a drop-in profile, checked by `ai-sandbox.sh` and rolled back if refused |
-| `connect <agent> [folder]`, `ssh <agent>` | asks the host for the sandbox's IP and SSH host key (`sshinfo`; the host reads the key from inside the container), pins that key in `~\.ssh\ai-sandbox-<agent>.known_hosts`, fetches the sandbox key when it is missing or no longer matches the host's, updates the `ai-sandbox-<agent>` block in `~\.ssh\config` (the same block `vscode-connect.ps1` manages), then opens VS Code or ssh |
+| `connect <agent> [folder]`, `ssh <agent> [cmd...]` | asks the host for the sandbox's IP and SSH host key (`sshinfo`; the host reads the key from inside the container), pins that key in `~\.ssh\ai-sandbox-<agent>.known_hosts`, fetches the sandbox key when it is missing or no longer matches the host's, updates the `ai-sandbox-<agent>` block in `~\.ssh\config` (the same block `vscode-connect.ps1` / `vscode-connect.sh` manages), then opens VS Code or runs ssh (forwarding any `[cmd...]`) |
 
 **Each rebuild's SSH host key is pinned.** Every rebuild mints new host
 keys. `connect` and `ssh` ask the host for the new one, which it reads from
