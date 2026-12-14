@@ -356,7 +356,7 @@ built-in ones.
 | `credential_paths` | print the in-CT path(s) `credentials` writes, one per line; `bake` refuses to template an image where any of them exists |
 | `credentials_hint` | *optional*: tell the user how to create `secrets.env` when it is missing |
 
-The repo ships two examples. The first, [`examples/profiles/codex.sh`](examples/profiles/codex.sh)
+The repo ships several examples in [`examples/profiles`](examples/profiles). The first, [`examples/profiles/codex.sh`](examples/profiles/codex.sh)
 (OpenAI Codex CLI, CT 1054: npm install, `codex login --with-api-key`,
 and a `/etc/codex/requirements.toml` that forbids `never` approvals,
 `danger-full-access`, and MCP servers unless you turn them on). To use it:
@@ -405,9 +405,14 @@ inside the sandbox it means the sandbox itself.
 
 More examples run other coding agents on DeepSeek, with the same
 `DEEPSEEK_API_KEY` as the built-in `deepseek` agent. Each one was tried
-end to end in a sandbox before it was added (a task that writes a file
-and runs a shell command, on `deepseek-v4-pro`); a tool that did not work
-is written up as an issue instead. From the desktop, each is three
+end to end in a sandbox before it was added, on `deepseek-v4-pro`: a task
+that writes a file and runs a shell command (Aider, which only suggests
+commands, created one file and changed another). A tool that does not
+work is written up as an issue instead, like
+[Gemini CLI on DeepSeek](https://github.com/itsfja/AI-sandbox/issues/38).
+Most of these tools have no settings an admin can lock, so for them the
+sandbox only sets safer defaults; each row below says which.
+From the desktop, each is three
 commands (the `profile` command needs `REMOTE_PROFILES=on` on the host,
 see [Driving it from your desktop](#driving-it-from-your-desktop-restricted-key)):
 
@@ -1398,10 +1403,17 @@ Work is tracked as PTFs (fixes delivered as PRs):
 10. **Vibe on DeepSeek** *(done)*: the built-in `vibedeepseek`
     agent (CT 1057) runs Mistral Vibe on DeepSeek in a sandbox of its own,
     beside `mistral` on Mistral's models.
-11. **DeepSeek key check** *(this release)*: every build asks DeepSeek
+11. **DeepSeek key check** *(done)*: every build asks DeepSeek
     whether it accepts the key, so a refused key, or an account that can no
     longer pay, is a plain warning in the build output instead of an error
     inside the sandbox later.
+12. **More agents on DeepSeek** *(this release)*: seven more example
+    drop-ins run coding agents on DeepSeek with the same key: Codex CLI,
+    Crush, GitHub Copilot CLI, Qwen Code, the Cline CLI, Aider and Goose
+    (CT 1058 to 1064), each tried end to end in a sandbox first. Gemini CLI
+    itself still has no documented way to use DeepSeek
+    ([issue 38](https://github.com/itsfja/AI-sandbox/issues/38)); Qwen Code,
+    a fork of it, can.
 
 Decisions so far: parallel instances (one CT per agent from a shared
 golden template); both API keys and subscription tokens supported where
