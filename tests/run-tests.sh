@@ -1659,6 +1659,73 @@ rm -f "$PD"/*.sh
 out="$(run "$S" up mistral 2>&1)"; rc=$?
 check_sh "LOCK_DIR places per-agent and shared locks inside the configured directory (#63)" '[ $rc -eq 0 ] && [ -e "$T/lock/ai-sandbox.mistral.lock" ] && [ -e "$T/lock/ai-sandbox.shared.lock" ]'
 
+echo "== example drop-in: Gemini CLI on 3rd-party OpenAI-compatible API (geminiproxy)"
+fresh
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+dropin geminiproxy < "$(cd "$HERE/../.." && pwd)/examples/profiles/geminiproxy.sh"
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "the geminiproxy drop-in loads (CT 1065) beside the built-ins" '[ $rc -eq 0 ] && grep -q "geminiproxy *CT 1065 *Gemini CLI (3rd-party proxy)" <<<"$out" && grep -q "gemini *CT 1053" <<<"$out"'
+out="$(run "$S" agents --meta 2>&1)"; rc=$?
+check_sh "agents --meta reports geminiproxy as dropin with DEEPSEEK_API_KEY" '[ $rc -eq 0 ] && grep -qx "$(printf "geminiproxy\t1065\tdropin\tDEEPSEEK_API_KEY\tGemini CLI (3rd-party proxy)")" <<<"$out"'
+out="$(run "$S" up geminiproxy 2>&1)"; rc=$?
+check_sh "up geminiproxy without a key: exits 0 with hint" '[ $rc -eq 0 ] && grep -q "platform.deepseek.com/api_keys" <<<"$out"'
+mkdir -p "$T/state/geminiproxy"; printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/geminiproxy/secrets.env"; chmod 600 "$T/state/geminiproxy/secrets.env"
+: > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" up geminiproxy 2>&1)"; rc=$?
+check "up geminiproxy with DeepSeek key exits 0" [ $rc -eq 0 ]
+[ $rc -eq 0 ] || echo "$out" | tail -8
+P="$T/ct/1065/root/provision-base.sh"
+check_sh "  ...own CT/hostname, reuses gemini installer + GOOGLE_GEMINI_BASE_URL launcher, verify" 'grep -q "^hostname: ai-sandbox-geminiproxy$" "$T/conf/1065.conf" && grep -q "npm install -g --no-fund --no-audit @google/gemini-cli" "$P" && grep -q "GOOGLE_GEMINI_BASE_URL" "$P" && [ "$(tail -n1 "$P")" = "gemini --version" ]'
+# shellcheck disable=SC2034  # used inside check_sh strings
+GU="$T/ct/1065/etc/ai-sandbox-gemini-proxy/upstream.env"
+# shellcheck disable=SC2034
+GE="$T/ct/1065/root/.gemini/.env"
+# shellcheck disable=SC2034
+GS="$T/ct/1065/root/.gemini/settings.json"
+# shellcheck disable=SC2034
+GP="$T/ct/1065/etc/gemini-cli/settings.json"
+check_sh "  ...upstream.env (600) holds DeepSeek key; ~/.gemini/.env (600) holds only localhost proxy URL + random token" '[ "$(stat -c %a "$GU")" = 600 ] && [ "$(stat -c %a "$GE")" = 600 ] && grep -qx "UPSTREAM_API_KEY=sk-test_not.real" "$GU" && grep -qx "UPSTREAM_BASE_URL=https://api.deepseek.com/v1" "$GU" && grep -qx "UPSTREAM_MODEL=deepseek-v4-pro" "$GU" && grep -qx "UPSTREAM_SMALL_MODEL=deepseek-flash" "$GU" && grep -qx "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:4141" "$GE" && ! grep -q "sk-test_not.real" "$GE"'
+check_sh "  ...proxy token in ~/.gemini/.env matches PROXY_TOKEN in upstream.env" '[ "$(sed -n "s/^GEMINI_API_KEY=//p" "$GE")" = "$(sed -n "s/^PROXY_TOKEN=//p" "$GU")" ] && grep -q "^PROXY_TOKEN=ai-sandbox-[0-9a-f]\{48\}$" "$GU"'
+check_sh "  ...proxy script (755) and systemd unit (644) installed" '[ "$(stat -c %a "$T/ct/1065/usr/local/lib/ai-sandbox/gemini-openai-proxy.mjs")" = 755 ] && [ "$(stat -c %a "$T/ct/1065/etc/systemd/system/ai-sandbox-gemini-proxy.service")" = 644 ]'
+check_sh "  ...user settings select gemini-api-key + default model; system policy reuses gemini hardening" 'python3 -c "
+import json,sys
+u=json.load(open(sys.argv[1])); p=json.load(open(sys.argv[2]))
+assert u[\"security\"][\"auth\"][\"selectedType\"]==\"gemini-api-key\" and u[\"model\"][\"name\"]==\"deepseek-v4-pro\" and u[\"privacy\"][\"usageStatisticsEnabled\"] is False
+assert p[\"security\"][\"disableYoloMode\"] is True and p[\"admin\"][\"mcp\"][\"enabled\"] is False" "$GS" "$GP"'
+check_sh "  ...upstream key never on a command line, and DeepSeek key check runs" '! grep -q "sk-test_not" "$T/calls.log" && grep -q "^key check: DeepSeek accepts DEEPSEEK_API_KEY$" <<<"$out"'
+# Custom 3rd-party provider (OpenRouter) with OPENAI_API_KEY
+printf 'OPENAI_API_KEY=sk-or-test_key\n' > "$T/state/geminiproxy/secrets.env"; chmod 600 "$T/state/geminiproxy/secrets.env"
+printf 'GEMINI_OPENAI_BASE_URL=https://openrouter.ai/api/v1\nGEMINI_MODEL=anthropic/claude-sonnet-4\nGEMINI_SMALL_MODEL=openai/gpt-4o-mini\nGEMINI_PROXY_PORT=4242\n' > "$T/state/geminiproxy/config.env"; chmod 600 "$T/state/geminiproxy/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up geminiproxy 2>&1)"; rc=$?
+check_sh "custom provider (OpenRouter + OPENAI_API_KEY + custom port) configures cleanly" '[ $rc -eq 0 ] && grep -qx "UPSTREAM_BASE_URL=https://openrouter.ai/api/v1" "$GU" && grep -qx "UPSTREAM_API_KEY=sk-or-test_key" "$GU" && grep -qx "UPSTREAM_MODEL=anthropic/claude-sonnet-4" "$GU" && grep -qx "UPSTREAM_SMALL_MODEL=openai/gpt-4o-mini" "$GU" && grep -qx "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:4242" "$GE"'
+# Keyless local LAN server warns when EGRESS_ALLOW misses it, silent when covered
+: > "$T/state/geminiproxy/secrets.env"
+printf 'GEMINI_OPENAI_BASE_URL=http://192.168.3.50:8080/v1\nGEMINI_MODEL=qwen3-coder\n' > "$T/state/geminiproxy/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up geminiproxy 2>&1)"; rc=$?
+check_sh "keyless local LAN server works and warns when firewall drops it" '[ $rc -eq 0 ] && grep -qx "UPSTREAM_API_KEY=" "$GU" && grep -q "add EGRESS_ALLOW=192.168.3.50:8080" <<<"$out"'
+out="$(run EGRESS_ALLOW=192.168.3.50:8080 FORCE=1 RESCUE=0 "$S" up geminiproxy 2>&1)"; rc=$?
+check_sh "  ...and is quiet once EGRESS_ALLOW covers that port" '[ $rc -eq 0 ] && ! grep -q "EGRESS_ALLOW=" <<<"$out"'
+# Validation rejections
+printf 'GEMINI_OPENAI_BASE_URL=http://127.0.0.1:8080/v1\nGEMINI_MODEL=local\n' > "$T/state/geminiproxy/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up geminiproxy 2>&1)"; rc=$?
+check_sh "loopback GEMINI_OPENAI_BASE_URL is refused" '[ $rc -ne 0 ] && grep -q "points at the sandbox itself" <<<"$out"'
+printf 'GEMINI_OPENAI_BASE_URL=https://openrouter.ai/api/v1\n' > "$T/state/geminiproxy/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up geminiproxy 2>&1)"; rc=$?
+check_sh "custom provider without GEMINI_MODEL is refused" '[ $rc -ne 0 ] && grep -q "GEMINI_MODEL must be set" <<<"$out"'
+printf 'GEMINI_OPENAI_BASE_URL=https://openrouter.ai/api/v1\nGEMINI_MODEL=bad"model\n' > "$T/state/geminiproxy/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up geminiproxy 2>&1)"; rc=$?
+check_sh "invalid GEMINI_MODEL is refused" '[ $rc -ne 0 ] && grep -q "invalid GEMINI_MODEL" <<<"$out"'
+printf 'GEMINI_OPENAI_BASE_URL=https://openrouter.ai/api/v1\nGEMINI_MODEL=ok-model\nGEMINI_PROXY_PORT=80\n' > "$T/state/geminiproxy/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up geminiproxy 2>&1)"; rc=$?
+check_sh "privileged GEMINI_PROXY_PORT is refused" '[ $rc -ne 0 ] && grep -q "invalid GEMINI_PROXY_PORT" <<<"$out"'
+rm -f "$T/state/geminiproxy/config.env"
+printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/geminiproxy/secrets.env"
+printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
+out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
+G="$T/ct/1048/root/provision-base.sh"
+check_sh "bake with gemini + geminiproxy installs @google/gemini-cli once and never bakes credentials" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,geminiproxy,mistral,vibedeepseek$" "$T/state/golden/stamp" && [ "$(grep -c "@google/gemini-cli" "$G")" = 1 ] && [ "$(grep -c "^gemini --version$" "$G")" = 2 ] && [ ! -e "$T/ct/1048/etc/ai-sandbox-gemini-proxy/upstream.env" ] && [ ! -e "$T/ct/1048/root/.gemini/.env" ]'
+rm -f "$PD"/*.sh
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

@@ -51,6 +51,7 @@ cd $HOME\AI-sandbox
 | `clinedeepseek` | Cline CLI on DeepSeek (drop-in) | 1062 | `DEEPSEEK_API_KEY` |
 | `aiderdeepseek` | Aider on DeepSeek (drop-in) | 1063 | `DEEPSEEK_API_KEY` |
 | `goosedeepseek` | Goose on DeepSeek (drop-in) | 1064 | `DEEPSEEK_API_KEY` |
+| `geminiproxy` | Gemini CLI on 3rd-party OpenAI-compatible API (drop-in) | 1065 | `DEEPSEEK_API_KEY` or `OPENAI_API_KEY` |
 
 Keys live on the Proxmox host in `/root/.ai-sandbox/<agent>/secrets.env`, so
 a rebuilt desktop does not need them again.
