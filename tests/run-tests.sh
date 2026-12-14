@@ -1369,6 +1369,50 @@ out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
 check_sh "bake includes aiderdeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=aiderdeepseek,claude,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "aider-chat$" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.aider.conf.yml" ]'
 rm -f "$PD"/*.sh
 
+echo "== example drop-in: Goose on DeepSeek (goosedeepseek)"
+fresh
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+dropin goosedeepseek < "$(cd "$HERE/../.." && pwd)/examples/profiles/goosedeepseek.sh"
+out="$(run "$S" agents 2>&1)"; rc=$?
+check_sh "the goosedeepseek drop-in loads (CT 1064) beside the built-ins" '[ $rc -eq 0 ] && grep -q "goosedeepseek *CT 1064 *Goose on DeepSeek" <<<"$out" && grep -q "deepseek *CT 1055" <<<"$out"'
+out="$(run "$S" up goosedeepseek 2>&1)"; rc=$?
+check_sh "up goosedeepseek without a key: exits 0 with the DeepSeek Platform hint" '[ $rc -eq 0 ] && grep -q "platform.deepseek.com/api_keys" <<<"$out"'
+mkdir -p "$T/state/goosedeepseek"; printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/goosedeepseek/secrets.env"; chmod 600 "$T/state/goosedeepseek/secrets.env"
+: > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" up goosedeepseek 2>&1)"; rc=$?
+check "up goosedeepseek with a key exits 0" [ $rc -eq 0 ]
+[ $rc -eq 0 ] || echo "$out" | tail -8
+P="$T/ct/1064/root/provision-base.sh"
+check_sh "  ...own CT and hostname, Goose's install script into /usr/local/bin, verify" 'grep -q "^hostname: ai-sandbox-goosedeepseek$" "$T/conf/1064.conf" && grep -q "command -v bzip2" "$P" && grep -q "aaif-goose/goose/releases/download/stable/download_cli.sh | GOOSE_BIN_DIR=/usr/local/bin CONFIGURE=false bash$" "$P" && [ "$(tail -n1 "$P")" = "goose --version" ]'
+# shellcheck disable=SC2034  # used inside check_sh strings
+GC="$T/ct/1064/root/.config/goose"
+check_sh "  ...secrets.yaml (600) holds the key" '[ "$(stat -c %a "$GC/secrets.yaml")" = 600 ] && [ "$(cat "$GC/secrets.yaml")" = "DEEPSEEK_API_KEY: sk-test_not.real" ]'
+check_sh "  ...custom provider (644): DeepSeek's OpenAI-compatible API, two models, 1M context, thinking kept" '[ "$(stat -c %a "$GC/custom_providers/deepseek.json")" = 644 ] && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1]))
+assert (d[\"name\"],d[\"engine\"],d[\"api_key_env\"],d[\"base_url\"])==(\"deepseek\",\"openai\",\"DEEPSEEK_API_KEY\",\"https://api.deepseek.com\")
+assert d[\"models\"]==[{\"name\":\"deepseek-v4-pro\",\"context_limit\":1000000},{\"name\":\"deepseek-flash\",\"context_limit\":1000000}]
+assert d[\"supports_streaming\"] is True and d[\"preserves_thinking\"] is True and \"sk-test\" not in json.dumps(d)" "$GC/custom_providers/deepseek.json"'
+check_sh "  ...the key never on a command line, and DeepSeek accepts it" '! grep -q "sk-test_not" "$T/calls.log" && grep -q "^key check: DeepSeek accepts DEEPSEEK_API_KEY$" <<<"$out"'
+check_sh "  ...config.yaml (600): DeepSeek, file secrets, no telemetry, smart_approve, extension manager off" '[ "$(stat -c %a "$GC/config.yaml")" = 600 ] && [ "$(cat "$GC/config.yaml")" = "$(printf "GOOSE_PROVIDER: deepseek\nGOOSE_MODEL: deepseek-v4-pro\nGOOSE_DISABLE_KEYRING: true\nGOOSE_TELEMETRY_ENABLED: false\nGOOSE_MODE: smart_approve\nextensions:\n  extensionmanager:\n    enabled: false\n    type: platform\n    name: extensionmanager")" ]'
+out="$(run AGENT_AUTO_APPROVE=on AGENT_MCP=on AGENT_CONNECTORS=on FORCE=1 RESCUE=0 "$S" up goosedeepseek 2>&1)"; rc=$?
+check_sh "  ...everything on: auto mode and Goose's own extensions, telemetry still off" '[ $rc -eq 0 ] && [ "$(cat "$GC/config.yaml")" = "$(printf "GOOSE_PROVIDER: deepseek\nGOOSE_MODEL: deepseek-v4-pro\nGOOSE_DISABLE_KEYRING: true\nGOOSE_TELEMETRY_ENABLED: false\nGOOSE_MODE: auto")" ]'
+printf 'GOOSE_MODEL=deepseek-chat\nDEEPSEEK_CONTEXT_TOKENS=200000\n' > "$T/state/goosedeepseek/config.env"; chmod 600 "$T/state/goosedeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up goosedeepseek 2>&1)"; rc=$?
+check_sh "GOOSE_MODEL picks the default (added to the provider) and DEEPSEEK_CONTEXT_TOKENS the context size" '[ $rc -eq 0 ] && grep -qx "GOOSE_MODEL: deepseek-chat" "$GC/config.yaml" && python3 -c "
+import json,sys; d=json.load(open(sys.argv[1]))
+assert d[\"models\"]==[{\"name\":m,\"context_limit\":200000} for m in (\"deepseek-v4-pro\",\"deepseek-flash\",\"deepseek-chat\")]" "$GC/custom_providers/deepseek.json"'
+printf 'GOOSE_MODEL=x: y\n' > "$T/state/goosedeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up goosedeepseek 2>&1)"; rc=$?
+check_sh "  ...a model id that could break the YAML is refused" '[ $rc -ne 0 ] && grep -q "invalid GOOSE_MODEL" <<<"$out"'
+printf 'DEEPSEEK_CONTEXT_TOKENS=1M\n' > "$T/state/goosedeepseek/config.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up goosedeepseek 2>&1)"; rc=$?
+check_sh "  ...and so is a context size that is not a number" '[ $rc -ne 0 ] && grep -q "invalid DEEPSEEK_CONTEXT_TOKENS" <<<"$out"'
+rm -f "$T/state/goosedeepseek/config.env"
+printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
+out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
+check_sh "bake includes goosedeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,goosedeepseek,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "download_cli.sh" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/goose/secrets.yaml" ]'
+rm -f "$PD"/*.sh
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]
