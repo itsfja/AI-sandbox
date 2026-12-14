@@ -551,7 +551,9 @@ Host state layout (`STATE_DIR`, default `/root/.ai-sandbox`):
     └── provision.sh         optional per-agent provisioning hook
 ```
 
-Settings (all optional):
+Settings (all optional). Unless the table says otherwise, each one can
+be set in the environment or in either `config.env`: the environment
+wins, then the agent's file, then the global one.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

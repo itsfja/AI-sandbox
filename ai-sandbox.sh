@@ -84,7 +84,8 @@ require_root_safe() {   # $1 = path
 
 # Read KEY=value lines from a config file WITHOUT executing it. A key already
 # set in the environment wins, so command-line overrides beat the file; the
-# first file loaded wins over later ones (load the most specific first).
+# first file loaded wins over later ones (load the most specific first). A
+# script-wide default (script_default, below) counts as unset here.
 load_config_file() {   # $1 = path
   local file="$1" line key val
   [ -f "$file" ] || return 0
@@ -105,7 +106,12 @@ load_config_file() {   # $1 = path
     fi
     # plain assignment, NOT export: pct exec passes the host environment
     # into the CT, and config values have no business leaking in there
-    [ -n "${!key+x}" ] || printf -v "$key" '%s' "$val"
+    if [[ "${SCRIPT_DEFAULTED:-}" == *" $key "* ]]; then
+      printf -v "$key" '%s' "$val"
+      SCRIPT_DEFAULTED="${SCRIPT_DEFAULTED/ $key / }"
+    elif [ -z "${!key+x}" ]; then
+      printf -v "$key" '%s' "$val"
+    fi
   done < "$file"
 }
 
@@ -212,16 +218,27 @@ check_profile_ctids() {
 
 # --------------------------- configuration ---------------------------------
 # Instance-independent settings first; per-instance ones in apply_defaults.
-SANDBOX_TAG="${SANDBOX_TAG:-ai-sandbox}"   # ownership tag; guard_ct() enforces it
+# These get their defaults now, before any config.env is read, so that no
+# command ever sees one unset. script_default notes each default it fills
+# in, and load_config_file replaces a noted default with the file's value,
+# so a config.env sets these like any other setting. A value from the
+# environment is never noted, so it still beats every file.
+SCRIPT_DEFAULTED=" "
+script_default() {   # $1 = variable, $2 = its default
+  [ -n "${!1:-}" ] && return 0
+  printf -v "$1" '%s' "$2"
+  SCRIPT_DEFAULTED+="$1 "
+}
+script_default SANDBOX_TAG ai-sandbox   # ownership tag; guard_ct() enforces it
 HOOK_VOL_ID="local:snippets/ai-sandbox-hook.sh"
-HOOK_SNIPPET_DIR="${HOOK_SNIPPET_DIR:-/var/lib/vz/snippets}"
-AUTO_UPDATE="${AUTO_UPDATE:-check}"     # check = up/bake report when main differs; on = also install it; off = never check
-RAW_URL="${RAW_URL:-https://raw.githubusercontent.com/itsfja/AI-sandbox/main/ai-sandbox.sh}"
+script_default HOOK_SNIPPET_DIR /var/lib/vz/snippets
+script_default AUTO_UPDATE check        # check = up/bake report when main differs; on = also install it; off = never check
+script_default RAW_URL https://raw.githubusercontent.com/itsfja/AI-sandbox/main/ai-sandbox.sh
 SHARED_LOCK="/run/lock/ai-sandbox.shared.lock"   # template/key/hook setup across instances
-STORAGE_CFG="${STORAGE_CFG:-/etc/pve/storage.cfg}"  # storage definitions (content/path lookup)
-FW_DIR="${FW_DIR:-/etc/pve/firewall}" # Proxmox firewall config dir (contains cluster.fw & <CTID>.fw)
-PVE_LXC_DIR="${PVE_LXC_DIR:-/etc/pve/lxc}"  # this node's CT configs (read directly; see ct_conf)
-SYSTEMD_UNIT_DIR="${SYSTEMD_UNIT_DIR:-/etc/systemd/system}"   # where `timer on` writes its units
+script_default STORAGE_CFG /etc/pve/storage.cfg   # storage definitions (content/path lookup)
+script_default FW_DIR /etc/pve/firewall           # Proxmox firewall config dir (contains cluster.fw & <CTID>.fw)
+script_default PVE_LXC_DIR /etc/pve/lxc           # this node's CT configs (read directly; see ct_conf)
+script_default SYSTEMD_UNIT_DIR /etc/systemd/system   # where `timer on` writes its units
 BAKE_UNIT="ai-sandbox-bake"
 UNIT_MARKER="# Managed by ai-sandbox.sh (timer on/off) - edits are overwritten"
 
@@ -2798,10 +2815,10 @@ case "$cmd" in
   ssh)    # ssh <agent> [command...]; the agent may come from AGENT= instead
     if [ $# -gt 0 ] && profile_exists "$1"; then select_agent "$1"; shift
     else select_agent ""; fi ;;
-  status) [ -z "${1:-${AGENT:-}}" ] || select_agent "${1:-}" ;;
+  status) if [ -n "${1:-${AGENT:-}}" ]; then select_agent "${1:-}"; else load_config_file "${STATE_DIR}/config.env"; fi ;;
   bake)   select_golden ;;
   refresh-stub) select_agent "${1:-}" ;;
-  timer)  load_config_file "${STATE_DIR}/config.env" ;;
+  timer|update) load_config_file "${STATE_DIR}/config.env" ;;
   park-deferred)   # <agent> <vmid>: the vmid wins over config, as in hooks
     [[ "${2:-}" =~ ^[0-9]+$ ]] || die "park-deferred: usage: $0 park-deferred <agent> <vmid>"
     CTID="$2"; select_agent "${1:-}" ;;
