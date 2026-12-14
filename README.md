@@ -221,6 +221,13 @@ store and lock. Defaults:
 | `gemini` | 1053 | `ai-sandbox-gemini` | `GEMINI_API_KEY=<key>` → `/root/.gemini/.env` | `/etc/gemini-cli/settings.json` |
 | `codex` (example drop-in) | 1054 | `ai-sandbox-codex` | `OPENAI_API_KEY=<key>` → `codex login --with-api-key` | `/etc/codex/requirements.toml` (mode 444) |
 | `opencode` (example drop-in) | 1056 | `ai-sandbox-opencode` | `DEEPSEEK_API_KEY=<key>` → `/root/.config/opencode/opencode.json` | `/etc/opencode/opencode.json` (mode 444) |
+| `codexdeepseek` (example drop-in) | 1058 | `ai-sandbox-codexdeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.codex/config.toml` | `/etc/codex/requirements.toml` (mode 444) |
+| `crushdeepseek` (example drop-in) | 1059 | `ai-sandbox-crushdeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.config/crush/crush.json` | `/etc/crush/crush.json` (mode 444; defaults, see below) |
+| `copilotdeepseek` (example drop-in) | 1060 | `ai-sandbox-copilotdeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.copilot/providers.json` | `/etc/github-copilot/managed-settings.json` (mode 444) |
+| `qwencodedeepseek` (example drop-in) | 1061 | `ai-sandbox-qwencodedeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.qwen/.env` | `/etc/qwen-code/settings.json` (mode 444) |
+| `clinedeepseek` (example drop-in) | 1062 | `ai-sandbox-clinedeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.cline/data/settings/providers.json` | `/root/.cline/data/settings/global-settings.json` (defaults, see below) |
+| `aiderdeepseek` (example drop-in) | 1063 | `ai-sandbox-aiderdeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.aider.conf.yml` | `AIDER_*` defaults in `/etc/environment` (see below) |
+| `goosedeepseek` (example drop-in) | 1064 | `ai-sandbox-goosedeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.config/goose/secrets.yaml` | `/root/.config/goose/config.yaml` (defaults, see below) |
 | `deepseek` | 1055 | `ai-sandbox-deepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.claude/settings.json` | as `claude` |
 | `vibedeepseek` | 1057 | `ai-sandbox-vibedeepseek` | `DEEPSEEK_API_KEY=<key>` → `/root/.vibe/.env` | as `mistral` |
 
@@ -349,7 +356,7 @@ built-in ones.
 | `credential_paths` | print the in-CT path(s) `credentials` writes, one per line; `bake` refuses to template an image where any of them exists |
 | `credentials_hint` | *optional*: tell the user how to create `secrets.env` when it is missing |
 
-The repo ships two examples. The first, [`examples/profiles/codex.sh`](examples/profiles/codex.sh)
+The repo ships several examples in [`examples/profiles`](examples/profiles). The first, [`examples/profiles/codex.sh`](examples/profiles/codex.sh)
 (OpenAI Codex CLI, CT 1054: npm install, `codex login --with-api-key`,
 and a `/etc/codex/requirements.toml` that forbids `never` approvals,
 `danger-full-access`, and MCP servers unless you turn them on). To use it:
@@ -395,6 +402,35 @@ alone (an address without a port would open every port on that machine).
 `up` warns when the address and port are not covered, and names the entry
 to add, rather than opening it for you. `localhost` is refused, because
 inside the sandbox it means the sandbox itself.
+
+More examples run other coding agents on DeepSeek, with the same
+`DEEPSEEK_API_KEY` as the built-in `deepseek` agent. Each one was tried
+end to end in a sandbox before it was added, on `deepseek-v4-pro`: a task
+that writes a file and runs a shell command (Aider, which only suggests
+commands, created one file and changed another). A tool that does not
+work is written up as an issue instead, like
+[Gemini CLI on DeepSeek](https://github.com/itsfja/AI-sandbox/issues/38).
+Most of these tools have no settings an admin can lock, so for them the
+sandbox only sets safer defaults; each row below says which.
+From the desktop, each is three
+commands (the `profile` command needs `REMOTE_PROFILES=on` on the host,
+see [Driving it from your desktop](#driving-it-from-your-desktop-restricted-key)):
+
+```powershell
+.\ai-sandbox.ps1 profile examples\profiles\codexdeepseek.sh
+.\ai-sandbox.ps1 secret codexdeepseek          # paste the DeepSeek key
+.\ai-sandbox.ps1 up codexdeepseek -Code
+```
+
+| Example | CT | Tool | Notes |
+| --- | --- | --- | --- |
+| [`codexdeepseek.sh`](examples/profiles/codexdeepseek.sh) | 1058 | [Codex CLI](https://github.com/openai/codex) and its VS Code extension | Set up as in DeepSeek's own Codex guide: the Responses API, the key in `/root/.codex/config.toml` (which the extension reads too), and DeepSeek's model catalog, copied out of DeepSeek's setup script at each spawn (without it Codex still works, with a warning). The same `/etc/codex/requirements.toml` as `codex`. Web search is off, since DeepSeek bills it per request; `CODEX_MODEL` picks the default model. |
+| [`crushdeepseek.sh`](examples/profiles/crushdeepseek.sh) | 1059 | [Crush](https://github.com/charmbracelet/crush), in a terminal (it has no VS Code extension) | DeepSeek is one of Crush's built-in providers: the key goes in `/root/.config/crush/crush.json`, where the shell commands Crush runs never see it. `deepseek-v4-pro` does the work, `deepseek-flash` the background jobs; `CRUSH_MODEL` picks the first. Crush has no settings a project cannot change, so `/etc/crush/crush.json` only sets defaults: no usage metrics, Charm's Hyper service off (`AGENT_CONNECTORS`), and yolo mode only with `AGENT_AUTO_APPROVE=on`. `AGENT_MCP` has nothing to turn off. |
+| [`copilotdeepseek.sh`](examples/profiles/copilotdeepseek.sh) | 1060 | [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-llm-models), in a terminal (Copilot's VS Code extension needs a GitHub sign-in) | No GitHub account or Copilot subscription: DeepSeek is your own provider in `/root/.copilot/providers.json`, over DeepSeek's chat API. Copilot's managed settings, which users cannot loosen, block `--allow-all`/`--yolo` (`AGENT_AUTO_APPROVE`) and every MCP server (`AGENT_MCP`). With `AGENT_CONNECTORS` off, Copilot also runs in offline mode (`COPILOT_OFFLINE=true` in `/etc/environment`): no GitHub sign-in, telemetry or auto-update, and no web tools. Its first run downloads Copilot's runtime (about 360 MB), so a golden template that bakes it grows by that much. `COPILOT_MODEL` picks the default model. |
+| [`qwencodedeepseek.sh`](examples/profiles/qwencodedeepseek.sh) | 1061 | [Qwen Code](https://github.com/QwenLM/qwen-code), in a terminal | No Qwen account: DeepSeek's models are OpenAI-compatible providers in `/root/.qwen/settings.json`, and the key is in `/root/.qwen/.env`, which also puts it in the environment of the shell commands Qwen runs. Qwen's system settings (`/etc/qwen-code/settings.json`) override user and project settings, but not command-line flags: no usage statistics, sign-in locked to the DeepSeek provider (`AGENT_CONNECTORS`), approval mode "default" (`AGENT_AUTO_APPROVE`; `qwen --yolo` still works) and no MCP servers (`AGENT_MCP`; `--allowed-mcp-server-names` still works). Needs Node 22+. `QWEN_MODEL` picks the default model. |
+| [`clinedeepseek.sh`](examples/profiles/clinedeepseek.sh) | 1062 | [Cline CLI](https://github.com/cline/cline), in a terminal (Cline's VS Code extension keeps its key in VS Code itself) | No Cline account: DeepSeek is one of Cline's built-in providers, and the key is in Cline's provider settings, where the shell commands Cline runs cannot see it. Cline has no settings a user cannot change, so the sandbox only sets defaults: no telemetry, no self-update, and Cline asks before it edits a file or runs a command (`AGENT_AUTO_APPROVE`). Left to itself, `cline "<prompt>"` approves its own actions, and `cline --yolo` still does. `AGENT_MCP` and `AGENT_CONNECTORS` have nothing to turn off. The npm package carries a ready-built program, about 400 MB with its dependencies. `CLINE_MODEL` picks the model. |
+| [`aiderdeepseek.sh`](examples/profiles/aiderdeepseek.sh) | 1063 | [Aider](https://github.com/Aider-AI/aider), in a terminal | DeepSeek is one of Aider's built-in providers: deepseek-v4-pro edits, in Aider's diff format, and deepseek-flash writes the commit messages. Aider applies its edits without asking and commits each one to git (`/undo` takes it back); it runs a shell command only when it suggests one and you agree. The key is in `/root/.aider.conf.yml`, and Aider puts it in its environment, so the commands it runs can read it. Aider has no settings a user cannot change, so the sandbox only sets defaults, in `/etc/environment`: no analytics or update check, and `AIDER_YES_ALWAYS=true` (no questions) only with `AGENT_AUTO_APPROVE=on`. `AGENT_MCP` and `AGENT_CONNECTORS` have nothing to turn off. Installed with uv, with its own Python 3.12: about 650 MB. `AIDER_MODEL` picks the main model. |
+| [`goosedeepseek.sh`](examples/profiles/goosedeepseek.sh) | 1064 | [Goose](https://github.com/aaif-goose/goose), in a terminal (`goose session`) | Goose has no built-in DeepSeek provider, so the sandbox adds a custom one over DeepSeek's OpenAI-compatible API, and keeps the key in Goose's own secret file, where the shell commands Goose runs cannot see it. Goose has no settings a user cannot change, so the sandbox only sets defaults, in `/root/.config/goose/config.yaml`: no telemetry; mode `smart_approve` (`AGENT_AUTO_APPROVE`), in which a session asks before actions that change things and a one-off `goose run` refuses them, where `auto`, Goose's own default, acts alone; and the extension manager off (`AGENT_MCP`), so the agent cannot turn on extensions (MCP servers) by itself. `AGENT_CONNECTORS` has nothing to turn off. One program, about 200 MB. `GOOSE_MODEL` picks the default model. |
 
 Claude Code on DeepSeek, shipped here as a third example until it became
 the built-in `deepseek` agent, is described under
@@ -1367,10 +1403,17 @@ Work is tracked as PTFs (fixes delivered as PRs):
 10. **Vibe on DeepSeek** *(done)*: the built-in `vibedeepseek`
     agent (CT 1057) runs Mistral Vibe on DeepSeek in a sandbox of its own,
     beside `mistral` on Mistral's models.
-11. **DeepSeek key check** *(this release)*: every build asks DeepSeek
+11. **DeepSeek key check** *(done)*: every build asks DeepSeek
     whether it accepts the key, so a refused key, or an account that can no
     longer pay, is a plain warning in the build output instead of an error
     inside the sandbox later.
+12. **More agents on DeepSeek** *(this release)*: seven more example
+    drop-ins run coding agents on DeepSeek with the same key: Codex CLI,
+    Crush, GitHub Copilot CLI, Qwen Code, the Cline CLI, Aider and Goose
+    (CT 1058 to 1064), each tried end to end in a sandbox first. Gemini CLI
+    itself still has no documented way to use DeepSeek
+    ([issue 38](https://github.com/itsfja/AI-sandbox/issues/38)); Qwen Code,
+    a fork of it, can.
 
 Decisions so far: parallel instances (one CT per agent from a shared
 golden template); both API keys and subscription tokens supported where

@@ -23,13 +23,17 @@ profile_codex_meta() {
 
 # Codex ships as an npm package; Node 20+ comes from NodeSource when the CT
 # has none (Debian 12 ships 18). In a golden template that also bakes the
-# Gemini profile, Node is already there and this step is skipped.
+# Gemini profile, Node is already there and this step is skipped. bubblewrap
+# is what Codex fences the commands it runs with; without it Codex warns and
+# uses a bundled copy. The codexdeepseek example uses this installer word
+# for word, so a golden template that bakes both installs Codex once.
 profile_codex_install() {
   cat <<'EOF'
 if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 nodejs
 fi
+command -v bwrap >/dev/null 2>&1 || apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 bubblewrap
 npm install -g --no-fund --no-audit @openai/codex
 EOF
 }

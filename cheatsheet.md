@@ -43,9 +43,28 @@ cd $HOME\AI-sandbox
 | `deepseek` | Claude Code on DeepSeek | 1055 | `DEEPSEEK_API_KEY` |
 | `opencode` | OpenCode on DeepSeek (drop-in) | 1056 | `DEEPSEEK_API_KEY` |
 | `vibedeepseek` | Mistral Vibe on DeepSeek | 1057 | `DEEPSEEK_API_KEY` |
+| `codexdeepseek` | Codex CLI on DeepSeek (drop-in) | 1058 | `DEEPSEEK_API_KEY` |
+| `crushdeepseek` | Crush on DeepSeek (drop-in) | 1059 | `DEEPSEEK_API_KEY` |
+| `copilotdeepseek` | GitHub Copilot CLI on DeepSeek (drop-in) | 1060 | `DEEPSEEK_API_KEY` |
+| `qwencodedeepseek` | Qwen Code on DeepSeek (drop-in) | 1061 | `DEEPSEEK_API_KEY` |
+| `clinedeepseek` | Cline CLI on DeepSeek (drop-in) | 1062 | `DEEPSEEK_API_KEY` |
+| `aiderdeepseek` | Aider on DeepSeek (drop-in) | 1063 | `DEEPSEEK_API_KEY` |
+| `goosedeepseek` | Goose on DeepSeek (drop-in) | 1064 | `DEEPSEEK_API_KEY` |
 
 Keys live on the Proxmox host in `/root/.ai-sandbox/<agent>/secrets.env`, so
 a rebuilt desktop does not need them again.
+
+**Adding a drop-in** (`profile` needs `REMOTE_PROFILES=on` in the host's
+`/root/.ai-sandbox/config.env`):
+
+```powershell
+.\ai-sandbox.ps1 profile examples\profiles\crushdeepseek.sh
+.\ai-sandbox.ps1 secret crushdeepseek       # paste the DeepSeek key
+.\ai-sandbox.ps1 up crushdeepseek -Code
+```
+
+The drop-ins without a VS Code extension run in VS Code's terminal:
+`opencode`, `crush`, `copilot`, `qwen`, `cline`, `aider` or `goose session`.
 
 **Vibe on DeepSeek:** use the `vibedeepseek` sandbox. Vibe starts there on
 `deepseek-v4-pro`, and `/model` also lists `deepseek-flash`.
@@ -125,7 +144,7 @@ There's no Restart: use Stop, then Start.
 | --- | --- |
 | host `/root/AI-sandbox` | the git clone everything runs from |
 | host `/root/.ai-sandbox/<agent>/` | `secrets.env` (key), `config.env` (settings) |
-| host `/root/.ai-sandbox/profiles/` | drop-in agents (`codex.sh`, `opencode.sh`) |
+| host `/root/.ai-sandbox/profiles/` | drop-in agents you added (`codex.sh`, `opencode.sh`, ...) |
 | desktop `%USERPROFILE%\.ai-sandbox\desktop.env` | Proxmox address, written by `init` |
 | desktop `~\.ssh\ai-sandbox-pve` | desktop key (opens only the sandbox commands) |
 | desktop `~\.ssh\ai-sandbox` | sandbox key (fetched on first `connect`, and again if the host's changes) |
