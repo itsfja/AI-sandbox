@@ -134,13 +134,30 @@ grep_ok() {
   [ "$rc" -le 1 ]
 }
 
+# The value in a KEY=value line: what one pair of quotes holds, or else the
+# text up to a comment (a # after a space), without the spaces around it.
+# Never expanded. ai-sandbox.sh has the same function: keep them alike.
+config_line_value() {   # $1 = everything after the first "="; sets REPLY
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  if [[ "$v" =~ ^\"([^\"]*)\"([[:space:]]+#.*)?$ || "$v" =~ ^\'([^\']*)\'([[:space:]]+#.*)?$ ||
+        "$v" =~ ^\"(.*)\"$ || "$v" =~ ^\'(.*)\'$ ]]; then
+    REPLY="${BASH_REMATCH[1]}"
+    return 0
+  fi
+  v="${1%%[[:space:]]#*}"
+  v="${v#"${v%%[![:space:]]*}"}"
+  REPLY="${v%"${v##*[![:space:]]}"}"
+}
+
 # Read one setting the way ai-sandbox.sh's load_config_file does: from
 # <agent>/config.env first, then config.env; within a file the first line
-# wins; one pair of surrounding quotes is stripped; nothing is executed.
-# A config file only root (the user this runs as) can change is required,
-# as there: an untrusted one stops the run instead of being ignored.
+# wins; nothing is executed. A config file only root (the user this runs as)
+# can change is required, as there: an untrusted one stops the run instead
+# of being ignored.
 config_value() {   # $1 = KEY, $2 = optional agent; prints the value (may be empty)
-  local key="$1" agent="${2:-}" f line val
+  local key="$1" agent="${2:-}" f line REPLY
   for f in ${agent:+"${STATE_DIR}/${agent}/config.env"} "${STATE_DIR}/config.env"; do
     [ -e "$f" ] || [ -L "$f" ] || continue
     [ ! -L "$f" ] || die "refusing $f: a symlink"
@@ -150,9 +167,8 @@ config_value() {   # $1 = KEY, $2 = optional agent; prints the value (may be emp
     while IFS= read -r line || [ -n "$line" ]; do
       line="${line%$'\r'}"
       [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?${key}=(.*)$ ]] || continue
-      val="${BASH_REMATCH[2]}"
-      if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then val="${BASH_REMATCH[1]}"; fi
-      printf '%s' "$val"
+      config_line_value "${BASH_REMATCH[2]}"
+      printf '%s' "$REPLY"
       return 0
     done < "$f"
   done
@@ -357,9 +373,19 @@ run_remote() {
   [ -n "${SSH_ORIGINAL_COMMAND:-}" ] || { usage_remote; exit 0; }
   # split only: read -a does no globbing, expansion or quote processing
   read -r -a w <<<"$SSH_ORIGINAL_COMMAND"
-  local verb="${w[0]:-}" n="${#w[@]}" client="${SSH_CLIENT:-local}"
-  # the verb and the agent only: never a secret value or a profile body
-  log "client=${client%% *} verb=${verb} agent=${w[1]:-}"
+  local verb="${w[0]:-}" n="${#w[@]}" client="${SSH_CLIENT:-local}" log_verb log_agent="${w[1]:-}"
+  # The verb and the agent only, and only when they are one: whatever else
+  # was typed there could be a key in the wrong place, or text made to look
+  # like another log line.
+  case "$verb" in
+    help | agents | status | ip | sshinfo | up | down | reset | key | secret | profile) log_verb="$verb" ;;
+    *) log_verb="(invalid)" ;;
+  esac
+  case "$verb $log_agent" in
+    "agents --meta") ;;
+    *) [ -z "$log_agent" ] || valid_agent "$log_agent" || log_agent="(invalid)" ;;
+  esac
+  log "client=${client%% *} verb=${log_verb} agent=${log_agent}"
   case "$verb" in
     help) usage_remote ;;
     agents)

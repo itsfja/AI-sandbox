@@ -378,9 +378,17 @@ function Update-SandboxEntry($s, [string]$agent, [switch]$Soft) {
       if ($Soft) { return $null }
       Die "the host did not return a private key"
     }
-    if (-not (Test-Path $keyPath)) { [IO.File]::WriteAllText($keyPath, '') }
-    Lock-KeyFile $keyPath
-    [IO.File]::WriteAllText($keyPath, $key + "`n", $Utf8NoBom)
+    # Written whole to a locked file beside it, then moved into place: an
+    # interrupted write never leaves half a key where ssh looks for one.
+    $tmpKey = Join-Path $SshDir (".ai-sandbox-key." + [Guid]::NewGuid().ToString('N'))
+    try {
+      [IO.File]::WriteAllText($tmpKey, '')
+      Lock-KeyFile $tmpKey
+      [IO.File]::WriteAllText($tmpKey, $key + "`n", $Utf8NoBom)
+      Move-Item -Force -LiteralPath $tmpKey -Destination $keyPath
+    } finally {
+      if (Test-Path -LiteralPath $tmpKey) { Remove-Item -Force -LiteralPath $tmpKey -ErrorAction SilentlyContinue }
+    }
     Note "sandbox key saved at $keyPath (rebuilds reuse it)"
   }
   $knownHosts = Join-Path $SshDir "$alias.known_hosts"

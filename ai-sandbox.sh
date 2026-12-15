@@ -92,12 +92,29 @@ require_root_safe() {   # $1 = path
     || die "refusing $1: group/other-writable"
 }
 
+# The value in a KEY=value line: what one pair of quotes holds, or else the
+# text up to a comment (a # after a space), without the spaces around it.
+# Never expanded. ai-sandbox-remote.sh has the same function: keep them alike.
+config_line_value() {   # $1 = everything after the first "="; sets REPLY
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  if [[ "$v" =~ ^\"([^\"]*)\"([[:space:]]+#.*)?$ || "$v" =~ ^\'([^\']*)\'([[:space:]]+#.*)?$ ||
+        "$v" =~ ^\"(.*)\"$ || "$v" =~ ^\'(.*)\'$ ]]; then
+    REPLY="${BASH_REMATCH[1]}"
+    return 0
+  fi
+  v="${1%%[[:space:]]#*}"
+  v="${v#"${v%%[![:space:]]*}"}"
+  REPLY="${v%"${v##*[![:space:]]}"}"
+}
+
 # Read KEY=value lines from a config file WITHOUT executing it. A key already
 # set in the environment wins, so command-line overrides beat the file; the
 # first file loaded wins over later ones (load the most specific first). A
 # script-wide default (script_default, below) counts as unset here.
 load_config_file() {   # $1 = path
-  local file="$1" line key val
+  local file="$1" line key val REPLY
   [ -e "$file" ] || [ -L "$file" ] || return 0
   [ ! -L "$file" ] || die "refusing $file: a symlink"
   [ -f "$file" ] || die "refusing $file: not a regular file"
@@ -113,10 +130,8 @@ load_config_file() {   # $1 = path
     case "$key" in
       AGENT|STATE_DIR) die "$key cannot be set in $file" ;;
     esac
-    # strip one pair of matching surrounding quotes; no expansion, ever
-    if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then
-      val="${BASH_REMATCH[1]}"
-    fi
+    config_line_value "$val"
+    val="$REPLY"
     # plain assignment, NOT export: pct exec passes the host environment
     # into the CT, and config values have no business leaking in there
     if [[ "${SCRIPT_DEFAULTED:-}" == *" $key "* ]]; then
@@ -168,6 +183,7 @@ DROPIN_GUARDED_VARS=(
   AUTO_UPDATE SSH_KEY_FILE SSH_KEY_SCOPE SSH_PUBKEY FIREWALL FIREWALL_REQUIRE_HOST
   AGENT_HARDEN EGRESS_POLICY EGRESS_ALLOW EGRESS_DENY EGRESS_DNS INGRESS_SSH_ALLOW
   PIDS_MAX SANDBOX_USER SCRIPT_DEFAULTED BUILTIN_PROFILES PATH
+  FORCE RESCUE CLOBBER HOOK CT_ENV FW_MARKER
 )
 PROFILE_PARTS=(meta install verify credentials policy credential_paths)
 # Agents that shipped as example drop-ins and are now built in. A leftover
@@ -177,17 +193,19 @@ PROFILE_PARTS=(meta install verify credentials policy credential_paths)
 PROMOTED_DROPINS=" deepseek "
 
 dropin_guarded_snapshot() {
-  local v
+  local v all
   for v in "${DROPIN_GUARDED_VARS[@]}"; do
-    printf '%s=%s:%s\n' "$v" "${!v+set}" "${!v-}"
+    all="${v}[*]"   # every element: CT_ENV is an array
+    printf '%s=%s:%s\n' "$v" "${!v+set}" "${!all-}"
   done
 }
 
 load_dropin_profiles() {
   local dir="$PROFILES_DIR" f name dump_before="" hash_before="" hash_after vars_before fn part bad=""
   local -a fns=() new_fns=()
-  [ -e "$dir" ] || return 0
+  # the symlink first: -e follows it, so one that leads nowhere looked like no profiles at all
   [ ! -L "$dir" ] || die "refusing drop-in profiles: $dir is a symlink"
+  [ -e "$dir" ] || return 0
   [ -d "$dir" ] || die "refusing drop-in profiles: $dir is not a directory"
   require_root_safe "$dir"
   for f in "$dir"/*.sh; do
@@ -1502,31 +1520,32 @@ rescue_archive() {   # vzdump the CT to rescue storage before an approved teardo
     return 0
   }
   ct_exists || return 0
-  local storage out archive p
+  local storage out archive p home homes
   local -a exclude_args=()
-  for p in \
-    /root/.ssh/authorized_keys '/etc/ssh/ssh_host_*' \
-    /root/.netrc /root/.git-credentials /root/.npmrc; do
+  # Root's credential files can have a copy in any home directory the CT has,
+  # whatever SANDBOX_USER says now: a GUI Stop, or a later `down`, does not
+  # know the value that `up` was given. They are excluded by name, because
+  # in vzdump's patterns a * matches "/" too: /home/*/.npmrc would also keep
+  # a project's own .npmrc out of the archive. The * is for when the CT does
+  # not answer with a few plain user names.
+  homes="$(ct_run find /home -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null)" || homes=""
+  if grep -qvE '^[a-z_][a-z0-9_-]{0,31}$' <<<"$homes" || [ "$(wc -l <<<"$homes")" -gt 20 ]; then
+    homes='*'
+  fi
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
     exclude_args+=(--exclude-path "$p")
-  done
-  if [ "$SANDBOX_USER" != root ]; then
-    for p in \
-      "/home/${SANDBOX_USER}/.ssh/authorized_keys" \
-      "/home/${SANDBOX_USER}/.netrc" \
-      "/home/${SANDBOX_USER}/.git-credentials" \
-      "/home/${SANDBOX_USER}/.npmrc"; do
-      exclude_args+=(--exclude-path "$p")
-    done
-  fi
-  if declare -F "profile_${AGENT}_credential_paths" >/dev/null 2>&1; then
-    while IFS= read -r p; do
-      [ -n "$p" ] || continue
-      exclude_args+=(--exclude-path "$p")
-      if [ "$SANDBOX_USER" != root ] && [[ "$p" == /root/* ]]; then
-        exclude_args+=(--exclude-path "/home/${SANDBOX_USER}/${p#/root/}")
-      fi
-    done < <("profile_${AGENT}_credential_paths")
-  fi
+    [[ "$p" == /root/* ]] || continue
+    while IFS= read -r home; do
+      exclude_args+=(--exclude-path "/home/${home}/${p#/root/}")
+    done <<<"$homes"
+  done < <(
+    printf '%s\n' /root/.ssh/authorized_keys '/etc/ssh/ssh_host_*' \
+      /root/.netrc /root/.git-credentials /root/.npmrc
+    if declare -F "profile_${AGENT}_credential_paths" >/dev/null 2>&1; then
+      "profile_${AGENT}_credential_paths"
+    fi
+  )
   storage="$(rescue_storage)" || return 1
   echo "rescue: archiving CT $CTID to '$storage' before teardown (credentials excluded) ..."
   if ! out="$(vzdump "$CTID" --mode stop --storage "$storage" --compress zstd "${exclude_args[@]}" 2>&1)"; then
@@ -1667,21 +1686,26 @@ work_guard() {   # $1 = teardown label (up|down|purge|pre-stop); fail-closed
 # Exact literal match: grep -w treats '-' as a word boundary, so a tag like
 # 'not-ai-sandbox' or 'ai-sandbox-prod' would wrongly match 'ai-sandbox'.
 ct_has_tag() {   # $1 = tags string, $2 = exact tag
-  local norm="${1//,/;}"; norm="${norm// /;}"
-  [[ ";${norm};" == *";${2};"* ]]
+  [[ ";${1//[,[:space:]]/;};" == *";${2};"* ]]
 }
 
-guard_ct() {
+# read-only is for the hook phases: Proxmox holds the CT's config lock there,
+# so a `pct set` would wait for that lock until it timed out.
+guard_ct() {   # [$1 = read-only: never write the missing tag]
   ct_exists || return 0
   local cfg hostname tags
   cfg="$(ct_conf "$CTID")"
-  hostname="$(echo "$cfg" | awk '/^hostname:/ {print $2}')"
-  tags="$(echo "$cfg" | awk '/^tags:/ {print $2}')"
+  hostname="$(awk '/^hostname:/ {print $2}' <<<"$cfg")"
+  tags="$(sed -n 's/^tags:[[:space:]]*//p' <<<"$cfg")"   # all of it: spaces separate tags too
   if [ "$hostname" = "$CTHOST" ] && ct_has_tag "$tags" "$SANDBOX_TAG"; then
     return 0
   fi
   # legacy sandbox from before tagging: our hostname AND our hookscript
-  if [ "$hostname" = "$CTHOST" ] && echo "$cfg" | grep -q "^hookscript: ${HOOK_VOL_ID}$"; then
+  if [ "$hostname" = "$CTHOST" ] && grep -q "^hookscript: ${HOOK_VOL_ID}$" <<<"$cfg"; then
+    if [ "${1:-}" = read-only ]; then
+      echo "guard: untagged legacy sandbox found - the next '$0 up $AGENT' or 'down $AGENT' tags CT $CTID as '$SANDBOX_TAG'"
+      return 0
+    fi
     echo "guard: untagged legacy sandbox found - tagging CT $CTID as '$SANDBOX_TAG'"
     pct set "$CTID" --tags "${tags:+${tags};}${SANDBOX_TAG}"
     return 0
@@ -2036,11 +2060,15 @@ OUT DROP -dest 172.16.0.0/12 -log nolog # block RFC1918 LAN
 OUT DROP -dest 192.168.0.0/16 -log nolog # block RFC1918 LAN
 OUT DROP -dest 169.254.0.0/16 -log nolog # block link-local / metadata
 OUT DROP -dest 100.64.0.0/10 -log nolog # block CGNAT
+OUT DROP -dest 198.18.0.0/15 -log nolog # block RFC 2544 benchmark range (some LANs and VPNs use it)
 OUT DROP -dest 224.0.0.0/4 -log nolog # block LAN multicast (mDNS, SSDP, LLMNR)
 OUT DROP -dest 240.0.0.0/4 -log nolog # block reserved IPv4 range
 OUT DROP -dest 255.255.255.255 -log nolog # block LAN broadcast (dhcp: 1 allows DHCP)
 OUT DROP -dest fc00::/7 -log nolog # block IPv6 ULA
 OUT DROP -dest fe80::/10 -log nolog # block IPv6 link-local
+OUT DROP -dest fec0::/10 -log nolog # block IPv6 site-local (deprecated, still private)
+OUT DROP -dest 2002::/16 -log nolog # block 6to4 (an IPv4 address inside an IPv6 one)
+OUT DROP -dest 2001::/32 -log nolog # block Teredo (the same)
 OUT DROP -dest 64:ff9b::/96 -log nolog # block NAT64 well-known prefix
 OUT DROP -dest 64:ff9b:1::/48 -log nolog # block NAT64 local-use prefix
 OUT DROP -dest ::ffff:0:0/96 -log nolog # block IPv4-mapped IPv6
@@ -2113,18 +2141,25 @@ print_hardening_summary() {
 }
 
 # Apply host-side cgroup2 resource limits (pids.max) to the CT config before
-# boot so a fork bomb inside the sandbox cannot exhaust host PIDs. Uses a
-# /tmp staging file + direct overwrite so it works on pmxcfs (/etc/pve/lxc).
+# boot so a fork bomb inside the sandbox cannot exhaust host PIDs. The line
+# belongs to the current config, so it goes before the first [section] (a
+# snapshot, or pending changes), and those are left alone. The new file is
+# written whole beside the old one and renamed over it, which is how Proxmox
+# itself writes there: if anything fails, the config is as it was.
 apply_ct_limits() {
-  local conf="${PVE_LXC_DIR}/${CTID}.conf" tmp
+  local conf="${PVE_LXC_DIR}/${CTID}.conf" tmp limit=""
   [ -f "$conf" ] || return 0
-  tmp="$(mktemp)"
-  grep -v '^lxc\.cgroup2\.pids\.max:' "$conf" > "$tmp" || true
-  if [ "$PIDS_MAX" != off ]; then
-    printf 'lxc.cgroup2.pids.max: %s\n' "$PIDS_MAX" >> "$tmp"
+  [ "$PIDS_MAX" = off ] || limit="lxc.cgroup2.pids.max: ${PIDS_MAX}"
+  tmp="${conf}.tmp.$$"
+  if ! awk -v limit="$limit" '
+      /^\[/ && !section { section = 1; if (limit != "") print limit }
+      !section && /^lxc\.cgroup2\.pids\.max:/ { next }
+      { print }
+      END { if (!section && limit != "") print limit }
+    ' "$conf" > "$tmp" || [ ! -s "$tmp" ] || ! mv -f "$tmp" "$conf"; then
+    rm -f "$tmp"
+    die "could not write the process limit (PIDS_MAX=$PIDS_MAX) to $conf; that file is unchanged"
   fi
-  cat "$tmp" > "$conf"
-  rm -f "$tmp"
 }
 
 # Create the sandbox CT. $1 = start | stopped. The hookscript is attached
@@ -2501,6 +2536,13 @@ stub_firewall_consistent() {
   else
     [[ ",${net0}," != *",firewall=1,"* ]]
   fi
+}
+
+# The same for its process limit (apply_ct_limits).
+stub_pids_max() {   # prints the limit the CT's config carries, or off
+  local have
+  have="$(ct_conf "$CTID" | sed -n 's/^lxc\.cgroup2\.pids\.max:[[:space:]]*//p' | tail -n 1)"
+  printf '%s' "${have:-off}"
 }
 
 # Provisioning script, executed INSIDE the fresh CT on every build: an
@@ -3156,6 +3198,7 @@ cmd_export() {
   fi
   hostkey="$(ct_run cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | head -n 1)" || true
 
+  umask 077   # the bundle holds a private key: every file in it, the tarball too, starts out readable by root only
   mkdir -p "$EXPORT_DIR"
   chmod 700 "$EXPORT_DIR"
   cp "$SSH_KEY_FILE" "$EXPORT_DIR/${key_name}"
@@ -3332,9 +3375,10 @@ cmd_hook() {
       ! park_job_active || die "pre-start: CT $CTID is still being parked after the last Stop (unit $PARK_UNIT). Wait a minute, then Start again (GUI Restart always hits this: use Stop, then Start). Progress: journalctl -u $PARK_UNIT"
       hook_lock "$phase" || exit 0
       validate_hardening_config
-      guard_ct
+      guard_ct read-only
       stub_is_pristine || die "pre-start: CT $CTID is not a fresh stub (it has booted since it was built, or was not parked by 'down' / GUI Stop). GUI Start cannot rebuild it, because Proxmox holds the CT's lock during Start. On the host, run: $0 up $AGENT"
       stub_firewall_consistent || die "pre-start: firewall settings changed since CT $CTID was parked (FIREWALL=$FIREWALL, EGRESS_POLICY=$EGRESS_POLICY). On the host, run: $0 up $AGENT"
+      [ "$(stub_pids_max)" = "$PIDS_MAX" ] || die "pre-start: CT $CTID was parked with PIDS_MAX=$(stub_pids_max), and config.env now says PIDS_MAX=$PIDS_MAX (an older copy of this script set no limit). On the host, run: $0 up $AGENT"
       configure_firewall   # refresh the host-side ruleset (a file under /etc/pve/firewall, not the CT config)
       assert_firewall_in_place start
       clear_stub_marker    # booting now: from here on this is a used disk
@@ -3344,7 +3388,7 @@ cmd_hook() {
     post-start)
       hook_lock "$phase" || exit 0
       trap_provision_failure post-start
-      guard_ct
+      guard_ct read-only
       local ip
       ip="$(wait_for_ip)" || die "post-start: no IP (check ${BRIDGE}/DHCP)"
       purge_known_hosts "$ip"

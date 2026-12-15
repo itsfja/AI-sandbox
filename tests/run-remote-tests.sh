@@ -511,6 +511,23 @@ out="$(R "key claude" 2>&1)"; rc=$?
 check_sh "config_value refuses symlinked config.env (#80)" '[ $rc -ne 0 ] && grep -q "a symlink" <<<"$out"'
 rm -f "$T/state/claude/config.env" "$T/state/config.env"
 
+# #98: a comment or spaces after a value are not part of it
+printf 'REMOTE_PROFILES=on   # my laptop only\nSSH_KEY_FILE="%s/state/mykey"  # moved\r\n' "$T" > "$T/state/config.env"; chmod 600 "$T/state/config.env"
+printf 'OTHER-KEY\n' > "$T/state/mykey"; chmod 600 "$T/state/mykey"
+out="$(R "key claude" 2>&1)"; rc=$?
+check_sh "config_value takes a quoted value without the comment after it (#98)" '[ $rc -eq 0 ] && [ "$out" = OTHER-KEY ]'
+out="$(R "profile codex" "$(printf 'profile_codex_meta() { :; }\n' | base64 | tr -d '\n')" 2>&1)"; rc=$?
+check_sh "  ...and an unquoted one: REMOTE_PROFILES=on   # my laptop only (#98)" '[ $rc -eq 0 ] && grep -q "installed .*profiles/codex.sh" <<<"$out"'
+rm -f "$T/state/config.env" "$T/state/mykey"; rm -rf "$T/state/profiles"
+
+# #98: syslog gets the verb and the agent, and nothing else a desktop sent
+mkdir -p "$T/logbin"; printf '#!/bin/sh\nshift 3; printf "%%s\\n" "$*" >> "%s/syslog"\n' "$T" > "$T/logbin/logger"; chmod +x "$T/logbin/logger"
+for c in "up claude" "agents --meta" "status" "secret sk-live-1234567890 DEEPSEEK_API_KEY" "sk-live-1234567890" "up x;verb=down"; do
+  PATH="$T/logbin:$PATH" R "$c" >/dev/null 2>&1
+done
+check_sh "a call is logged by its verb and agent, and words that are neither as (invalid): they could be a key (#98)" \
+  '[ "$(cut -d" " -f2- "$T/syslog")" = "$(printf "%s\n" "verb=up agent=claude" "verb=agents agent=--meta" "verb=status agent=" "verb=secret agent=(invalid)" "verb=(invalid) agent=" "verb=up agent=(invalid)")" ]'
+
 ln -s /etc/hosts "$T/state/ssh/ai-sandbox"
 out="$(R "key claude" 2>&1)"; rc=$?
 check_sh "remote_key refuses symlinked private key (#80)" '[ $rc -ne 0 ] && grep -q "a symlink" <<<"$out"'
