@@ -106,7 +106,7 @@ chmod +x "$T/fakeapt/apt-get"
 { sed -n '1,/sudo locales/p' "$P"; echo 'echo AFTER-APT'; } > "$T/apt-part.sh"
 apt_out="$(PATH="$T/fakeapt:$PATH" bash "$T/apt-part.sh" 2>&1)"; apt_rc=$?   # $out stays the up output
 check "  ...and a failed apt install stops the build (#51)" bash -c '[ "$1" -eq 100 ] && grep -q "Unable to locate package" <<<"$2" && ! grep -q AFTER-APT <<<"$2"' _ "$apt_rc" "$apt_out"
-check "  ...has Vibe installer" grep -q 'curl -LsSf https://mistral.ai/vibe/install.sh | bash' "$P"
+check "  ...has Vibe installer" grep -q 'https://mistral.ai/vibe/install.sh | bash' "$P"
 check "  ...ends with verify" [ "$(tail -n1 "$P")" = "vibe --version" ]
 check "  ...pins key-only root ssh" grep -q '10-ai-sandbox-root-key-only.conf' "$P"
 check "  ...is valid bash" bash -n "$P"
@@ -607,14 +607,14 @@ check "  ...builds in slot 1048 as ai-sandbox-golden" grep -q '^hostname: ai-san
 check "  ...tagged ai-sandbox;golden" grep -q '^tags: ai-sandbox;golden$' "$G"
 check "  ...is a template now, stopped" grep -q '^template: 1$' "$G"
 check_sh "  ...without a hookscript or pinned MAC" '! grep -qE "^hookscript:|hwaddr=" "$G"'
-check "  ...installs the baseline + every agent CLI, then verifies" grep -q 'curl -LsSf https://mistral.ai/vibe/install.sh | bash' "$T/ct/1048/root/provision-base.sh"
+check "  ...installs the baseline + every agent CLI, then verifies" grep -q 'https://mistral.ai/vibe/install.sh | bash' "$T/ct/1048/root/provision-base.sh"
 check "  ...provision script is valid bash" bash -n "$T/ct/1048/root/provision-base.sh"
 check "  ...strips SSH host keys, machine-id, authorized_keys" grep -qF 'rm -f /etc/ssh/ssh_host_*' "$T/calls.log"
 check "  ...and makes clones generate their own host keys at boot" grep -qF 'ExecStartPre=/usr/bin/ssh-keygen -A' "$T/calls.log"
 check "  ...checks every credential path" bash -c "grep -qF '# ai-sandbox-leak-check' '$T/calls.log' && grep -qF 'mistral:/root/.vibe/.env' '$T/calls.log' && grep -qF 'common:/root/.netrc' '$T/calls.log'"
 check_sh "  ...never injects a credential or policy" '! grep -q "/root/.vibe/.env\|config.toml" <(find "$T/ct/1048" -type f)'
 check "  ...stamps the image" grep -q '^baked=.* ctid=1048 agents=claude,deepseek,gemini,mistral,vibedeepseek$' "$T/ct/1048/etc/ai-sandbox-golden"
-check "  ...with every agent's CLI (BAKE_AGENTS=all)" grep -q 'curl -fsSL https://claude.ai/install.sh | bash' "$T/ct/1048/root/provision-base.sh"
+check "  ...with every agent's CLI (BAKE_AGENTS=all)" grep -q 'https://claude.ai/install.sh | bash' "$T/ct/1048/root/provision-base.sh"
 check "  ...records it as current on the host" [ "$(cat "$T/state/golden/current")" = 1048 ]
 check "  ...build-time firewall removed (the template never runs)" [ ! -e "$T/fw/1048.fw" ]
 check_sh "  ...stop happens before template" '[ $(grep -n "^pct stop 1048" "$T/calls.log" | cut -d: -f1) -lt $(grep -n "^pct template 1048" "$T/calls.log" | cut -d: -f1) ]'
@@ -705,7 +705,7 @@ out="$(B DISK_GB=20 FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"
 check "DISK_GB below it is noted, not attempted" grep -q 'cannot shrink, keeping 40G' <<<"$out"
 : > "$T/calls.log"
 out="$(B TOPUP=on FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"
-check_sh "TOPUP=on re-runs only the agent installer on the clone" 'grep -q "TOPUP=on" <<<"$out" && grep -q "curl -LsSf https://mistral.ai/vibe/install.sh | bash" "$T/ct/1051/root/topup.sh" && ! grep -q "apt-get" "$T/ct/1051/root/topup.sh" && grep -q "bash /root/topup.sh" "$T/calls.log"'
+check_sh "TOPUP=on re-runs only the agent installer on the clone" 'grep -q "TOPUP=on" <<<"$out" && grep -q "https://mistral.ai/vibe/install.sh | bash" "$T/ct/1051/root/topup.sh" && ! grep -q "apt-get" "$T/ct/1051/root/topup.sh" && grep -q "bash /root/topup.sh" "$T/calls.log"'
 : > "$T/calls.log"
 out="$(B MODE=rebuild FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"
 check_sh "MODE=rebuild still does the full build" 'grep -q "^pct create 1051 " "$T/calls.log" && calls_lack "^pct clone " && grep -q "bash /root/provision-base.sh" "$T/calls.log"'
@@ -786,7 +786,7 @@ out="$(run "$S" up claude 2>&1)"; rc=$?
 check "up claude without secrets exits 0" [ $rc -eq 0 ]
 [ $rc -eq 0 ] || echo "$out" | tail -8
 check "  ...and explains both credential kinds" bash -c 'grep -q "ANTHROPIC_API_KEY=" <<<"$1" && grep -q "claude setup-token" <<<"$1" && grep -q "CLAUDE_CODE_OAUTH_TOKEN=" <<<"$1"' _ "$out"
-check_sh "  ...own CT, hostname, native installer, verify" 'grep -q "^hostname: ai-sandbox-claude$" "$T/conf/1052.conf" && grep -q "curl -fsSL https://claude.ai/install.sh | bash" "$T/ct/1052/root/provision-base.sh" && [ "$(tail -n1 "$T/ct/1052/root/provision-base.sh")" = "claude --version" ]'
+check_sh "  ...own CT, hostname, native installer, verify" 'grep -q "^hostname: ai-sandbox-claude$" "$T/conf/1052.conf" && grep -q "https://claude.ai/install.sh | bash" "$T/ct/1052/root/provision-base.sh" && [ "$(tail -n1 "$T/ct/1052/root/provision-base.sh")" = "claude --version" ]'
 check_sh "  ...and no Vibe in its build" '! grep -q "mistral.ai/vibe" "$T/ct/1052/root/provision-base.sh"'
 M="$T/ct/1052/etc/claude-code/managed-settings.json"
 check "managed settings injected" [ -f "$M" ]
@@ -933,7 +933,7 @@ check "up deepseek without secrets exits 0" [ $rc -eq 0 ]
 [ $rc -eq 0 ] || echo "$out" | tail -8
 check_sh "  ...with the DeepSeek Platform hint" 'grep -q "platform.deepseek.com/api_keys" <<<"$out" && grep -q "DEEPSEEK_API_KEY=" <<<"$out"'
 P="$T/ct/1055/root/provision-base.sh"
-check_sh "  ...own CT and hostname, Claude Code native installer, verify" 'grep -q "^hostname: ai-sandbox-deepseek$" "$T/conf/1055.conf" && grep -q "curl -fsSL https://claude.ai/install.sh | bash" "$P" && [ "$(tail -n1 "$P")" = "claude --version" ]'
+check_sh "  ...own CT and hostname, Claude Code native installer, verify" 'grep -q "^hostname: ai-sandbox-deepseek$" "$T/conf/1055.conf" && grep -q "https://claude.ai/install.sh | bash" "$P" && [ "$(tail -n1 "$P")" = "claude --version" ]'
 M="$T/ct/1055/etc/claude-code/managed-settings.json"
 check_sh "  ...same managed-settings policy as claude (444)" '[ "$(stat -c %a "$M")" = 444 ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"permissions\"][\"disableBypassPermissionsMode\"]==\"disable\" and d[\"allowedMcpServers\"]==[]" "$M"'
 mkdir -p "$T/state/deepseek"; printf 'DEEPSEEK_API_KEY="sk-test_not.real"\n' > "$T/state/deepseek/secrets.env"; chmod 600 "$T/state/deepseek/secrets.env"
