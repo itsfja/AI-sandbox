@@ -7,7 +7,7 @@
 T="${MOCK_T:?}"
 echo "systemctl $*" >> "$T/calls.log"
 case "$1" in
-  daemon-reload|enable|disable) exit 0 ;;
+  daemon-reload|enable|disable|reload) exit 0 ;;
   list-timers) echo "NEXT                        LEFT LAST PASSED UNIT                 ACTIVATES"; echo "Sun 2026-11-29 03:12:00 GMT 4d   -    -      ai-sandbox-bake.timer ai-sandbox-bake.service"; exit 0 ;;
   show)   # Result is "success" even for a unit that never ran, as on a real host
     case "$*" in
@@ -21,6 +21,8 @@ quiet=0; [ "${2:-}" = --quiet ] && quiet=1
 unit="${*: -1}"
 state=inactive
 case "$unit" in
+  pve-firewall|pve-firewall.service)
+    [ -e "$T/pve-firewall-inactive" ] || state=active ;;
   ai-sandbox-park-*)
     f="$T/park-active/$unit"
     [ -e "$f" ] && { state="$(cat "$f")"; state="${state:-active}"; } ;;

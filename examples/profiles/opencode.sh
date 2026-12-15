@@ -96,13 +96,24 @@ EOF
       || die "invalid LOCAL_LLM_URL '$url' (expected http://<address>:<port>/v1)"
     host="${BASH_REMATCH[1]}"
     port="${BASH_REMATCH[2]#:}"
-    [ -n "$port" ] || { [[ "$url" == https:* ]] && port=443 || port=80; }
+    if [ -n "$port" ]; then
+      [[ "$port" =~ ^[1-9][0-9]*$ ]] && [ "$port" -le 65535 ] \
+        || die "invalid port '$port' in LOCAL_LLM_URL"
+    else
+      [[ "$url" == https:* ]] && port=443 || port=80
+    fi
     [[ "$lmodel" =~ ^[A-Za-z0-9_.:-]+$ ]] || die "invalid LOCAL_LLM_MODEL '$lmodel'"
-    case "$host" in
-      localhost|127.*|0.0.0.0)
-        die "LOCAL_LLM_URL points at the sandbox itself ($host); use the address of the machine that runs llama-server" ;;
-    esac
-    profile_opencode_egress_note "$host" "$((10#$port))"
+    if declare -F is_loopback_host >/dev/null; then
+      if is_loopback_host "$host"; then
+        die "LOCAL_LLM_URL points at the sandbox itself ($host); use the address of the machine that runs llama-server"
+      fi
+    else
+      case "${host,,}" in
+        localhost|localhost.|*.localhost|*.localhost.|127.*|0.0.0.0)
+          die "LOCAL_LLM_URL points at the sandbox itself ($host); use the address of the machine that runs llama-server" ;;
+      esac
+    fi
+    profile_opencode_egress_note "$host" "$port"
     providers+=("$(cat <<EOF
     "local": {
       "name": "Local llama-server",
@@ -141,19 +152,21 @@ EOF
 }
 
 # Warn when the sandbox firewall will drop traffic to LOCAL_LLM_URL's host
-# and port: EGRESS_POLICY=strict drops everything not in EGRESS_ALLOW,
-# lan-block drops private, loopback, link-local and CGNAT IPv4 (and names
-# that resolve to them, which the host cannot check here). An EGRESS_ALLOW
-# entry covers it when its address or CIDR does and it has no port or this
-# port (over TCP).
+# and port: delegates to ai-sandbox.sh's shared 10#-safe profile_egress_note
+# helper when available.
 profile_opencode_egress_note() {   # $1 = host from LOCAL_LLM_URL, $2 = its port
+  if declare -F profile_egress_note >/dev/null; then
+    profile_egress_note "$1" "$2" LOCAL_LLM_URL OpenCode 1
+    return 0
+  fi
   local h="$1" port="$2" o1 o2 o3 o4 a e bits n1 n2 n3 n4 b mask private=0
-  [ "${EGRESS_POLICY:-lan-block}" != off ] || return 0
+  [ "${FIREWALL:-on}" = on ] && [ "${EGRESS_POLICY:-lan-block}" != off ] || return 0
   if [[ ! "$h" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
     echo "note: LOCAL_LLM_URL uses a name ($h); if it resolves to a LAN address, the sandbox firewall drops it unless EGRESS_ALLOW lists that address and port (ADDRESS:$port)" >&2
     return 0
   fi
-  o1="${BASH_REMATCH[1]}"; o2="${BASH_REMATCH[2]}"; o3="${BASH_REMATCH[3]}"; o4="${BASH_REMATCH[4]}"
+  o1=$((10#${BASH_REMATCH[1]})); o2=$((10#${BASH_REMATCH[2]}))
+  o3=$((10#${BASH_REMATCH[3]})); o4=$((10#${BASH_REMATCH[4]}))
   a=$(( (o1 << 24) | (o2 << 16) | (o3 << 8) | o4 ))
   if [ "$o1" -eq 10 ] || { [ "$o1" -eq 172 ] && [ "$o2" -ge 16 ] && [ "$o2" -le 31 ]; } \
      || { [ "$o1" -eq 192 ] && [ "$o2" -eq 168 ]; } || { [ "$o1" -eq 169 ] && [ "$o2" -eq 254 ]; } \
@@ -163,9 +176,10 @@ profile_opencode_egress_note() {   # $1 = host from LOCAL_LLM_URL, $2 = its port
   [ "$EGRESS_POLICY" = strict ] || [ "$private" -eq 1 ] || return 0
   while IFS= read -r e; do
     [[ "$e" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?(:([0-9]{1,5})(/(tcp|udp))?)?$ ]] || continue
-    n1="${BASH_REMATCH[1]}"; n2="${BASH_REMATCH[2]}"; n3="${BASH_REMATCH[3]}"; n4="${BASH_REMATCH[4]}"
-    bits="${BASH_REMATCH[6]:-32}"
-    if [ -n "${BASH_REMATCH[8]}" ]; then   # narrowed to one port: this one, over TCP?
+    n1=$((10#${BASH_REMATCH[1]})); n2=$((10#${BASH_REMATCH[2]}))
+    n3=$((10#${BASH_REMATCH[3]})); n4=$((10#${BASH_REMATCH[4]}))
+    bits=$((10#${BASH_REMATCH[6]:-32}))
+    if [ -n "${BASH_REMATCH[8]}" ]; then
       [ "$((10#${BASH_REMATCH[8]}))" -eq "$port" ] && [ "${BASH_REMATCH[10]:-tcp}" = tcp ] || continue
     fi
     b=$(( (n1 << 24) | (n2 << 16) | (n3 << 8) | n4 ))

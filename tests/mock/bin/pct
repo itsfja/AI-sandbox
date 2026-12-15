@@ -102,9 +102,14 @@ case "$cmd" in
       shift; [ "$1" = -i ] && shift
       while [[ "${1:-}" == *=* ]]; do shift; done
     fi
+    if [ -n "${MOCK_CT_RUN_FAIL:-}" ]; then
+      echo "mock lxc-attach failure" >&2; exit 1
+    fi
     case "$1" in
       mkdir) shift; for a in "$@"; do [ "$a" = -p ] || mkdir -p "$T/ct/$id$a"; done ;;
       chown) : ;;
+      rm)    shift; for a in "$@"; do case "$a" in -*) ;; /*) rm -f "$T/ct/$id$a" ;; esac; done ;;
+      mv)    shift; while [[ "${1:-}" == -* ]]; do shift; done; mv -f "$T/ct/$id$1" "$T/ct/$id$2" ;;
       ip)    # `ip -6 -o addr show scope global`: addresses from MOCK_IPV6
         for a in ${MOCK_IPV6:-}; do
           echo "2: eth0    inet6 $a/64 scope global dynamic mngtmpaddr \       valid_lft 85956sec"
@@ -126,12 +131,30 @@ case "$cmd" in
         if [ "$2" = "-c" ] && [ -n "${MOCK_SSHD_FAIL:-}" ] && [[ "$3" == *"systemctl restart ssh"* ]]; then
           echo "Job for ssh.service failed because start of the service was attempted too often." >&2; exit 1
         fi
+        # golden_leak_check: check paths & symlinks under $T/ct/<id>
+        if [ "$2" = "-c" ] && [[ "$3" == *"# ai-sandbox-leak-check"* ]]; then
+          r="$T/ct/$id"
+          shift 4   # drop: bash -c <script> bash
+          shopt -s nullglob
+          for spec in "$@"; do
+            a="${spec%%:*}"; p="${spec#*:}"
+            if [ -e "$r$p" ] || [ -L "$r$p" ]; then
+              printf '  %s: %s\n' "$a" "$p"
+            fi
+          done
+          for g in "$r"/root/.ssh/id_* "$r"/etc/ssh/ssh_host_*; do
+            if [ -e "$g" ] || [ -L "$g" ]; then
+              printf '  common: %s\n' "${g#"$r"}"
+            fi
+          done
+          exit 0
+        fi
         # MOCK_WORK=<lines>: the work guard's git scan finds unextracted work
-        if [ "$2" = "-c" ] && [ -n "${MOCK_WORK:-}" ] && [[ "$3" == *"git rev-list"* ]]; then
+        if [ "$2" = "-c" ] && [ -n "${MOCK_WORK:-}" ] && [[ "$3" == *"git rev-list"* || "$3" == *"rev-list"* ]]; then
           printf '%s\n' "$MOCK_WORK"; exit 0
         fi
         # MOCK_GITSCAN=1: run the real git scan on the CT's files under $T/ct/<id>
-        if [ "$2" = "-c" ] && [ -n "${MOCK_GITSCAN:-}" ] && [[ "$3" == *"git rev-list"* ]]; then
+        if [ "$2" = "-c" ] && [ -n "${MOCK_GITSCAN:-}" ] && [[ "$3" == *"rev-list"* ]]; then
           r="$T/ct/$id"
           bash -c "${3//\/root \/home/$r/root $r/home}" | sed "s|$r||"
           exit 0
@@ -144,6 +167,10 @@ case "$cmd" in
         # MOCK_LEAK_PATH=<path>: provisioning leaves that file in the CT
         if [ -n "${MOCK_LEAK_PATH:-}" ] && [ "$2" = /root/provision-base.sh ]; then
           mkdir -p "$(dirname "$T/ct/$id$MOCK_LEAK_PATH")"; echo leaked > "$T/ct/$id$MOCK_LEAK_PATH"
+        fi
+        # MOCK_LEAK_SYMLINK=<path>: provisioning leaves a dangling symlink in the CT
+        if [ -n "${MOCK_LEAK_SYMLINK:-}" ] && [ "$2" = /root/provision-base.sh ]; then
+          mkdir -p "$(dirname "$T/ct/$id$MOCK_LEAK_SYMLINK")"; ln -s /nonexistent "$T/ct/$id$MOCK_LEAK_SYMLINK"
         fi
         echo "(mock: would run $2 in CT $id)" ;;
       *) echo "(mock exec: $*)" ;;

@@ -60,7 +60,7 @@ profile_goosedeepseek_credentials() {
   model="${GOOSE_MODEL:-deepseek-v4-pro}"
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid GOOSE_MODEL '$model' (expected a model id such as deepseek-flash)"
   ctx="${DEEPSEEK_CONTEXT_TOKENS:-1000000}"
-  [[ "$ctx" =~ ^[0-9]{1,9}$ ]] && [ "$ctx" -gt 0 ] || die "invalid DEEPSEEK_CONTEXT_TOKENS '$ctx' (expected a token count)"
+  [[ "$ctx" =~ ^[1-9][0-9]{0,8}$ ]] || die "invalid DEEPSEEK_CONTEXT_TOKENS '$ctx' (expected a token count)"
   ids=(deepseek-v4-pro deepseek-flash)
   case " ${ids[*]} " in *" $model "*) ;; *) ids+=("$model") ;; esac
   printf 'DEEPSEEK_API_KEY: %s\n' "$key" \

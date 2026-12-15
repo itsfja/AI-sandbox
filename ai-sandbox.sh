@@ -75,11 +75,21 @@ die() { echo "error: $*" >&2; exit 1; }
 
 # Files this script reads (config.env) or sources (drop-in profiles) run with
 # root's authority, so only root may be able to change them.
+is_root_safe() {   # $1 = path; rc 0 when not a symlink, root-owned, and not group/other-writable
+  local uid mode
+  [ -e "$1" ] && [ ! -L "$1" ] || return 1
+  uid="$(stat -c %u "$1" 2>/dev/null)" || return 1
+  mode="$(stat -c %a "$1" 2>/dev/null)" || return 1
+  [ "$uid" = "0" ] && [[ "$mode" =~ ^[0-7]+$ ]] && (( (8#$mode & 8#022) == 0 ))
+}
+
 require_root_safe() {   # $1 = path
+  local mode
+  [ ! -L "$1" ] || die "refusing $1: a symlink"
   [ "$(stat -c %u "$1")" = "0" ] || die "refusing $1: not owned by root"
-  case "$(stat -c %a "$1")" in
-    *[2367]?|*?[2367]) die "refusing $1: group/other-writable" ;;
-  esac
+  mode="$(stat -c %a "$1")"
+  [[ "$mode" =~ ^[0-7]+$ ]] && (( (8#$mode & 8#022) == 0 )) \
+    || die "refusing $1: group/other-writable"
 }
 
 # Read KEY=value lines from a config file WITHOUT executing it. A key already
@@ -88,8 +98,11 @@ require_root_safe() {   # $1 = path
 # script-wide default (script_default, below) counts as unset here.
 load_config_file() {   # $1 = path
   local file="$1" line key val
-  [ -f "$file" ] || return 0
+  [ -e "$file" ] || [ -L "$file" ] || return 0
+  [ ! -L "$file" ] || die "refusing $file: a symlink"
+  [ -f "$file" ] || die "refusing $file: not a regular file"
   require_root_safe "$file"
+  require_root_safe "$(dirname "$file")"
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
     case "$line" in ''|'#'*) continue ;; esac
@@ -150,10 +163,11 @@ list_profiles() {
 # drop-in file as trusted host-root code (which is why REMOTE_PROFILES is off
 # by default).
 DROPIN_GUARDED_VARS=(
-  STATE_DIR PROFILES_DIR FW_DIR PVE_LXC_DIR SYSTEMD_UNIT_DIR SANDBOX_TAG
+  STATE_DIR PROFILES_DIR FW_DIR PVE_HOST_FW PVE_LXC_DIR SYSTEMD_UNIT_DIR SANDBOX_TAG
   HOOK_VOL_ID HOOK_SNIPPET_DIR STORAGE_CFG LOCK_DIR SHARED_LOCK RAW_URL
-  AUTO_UPDATE SSH_KEY_FILE SSH_PUBKEY FIREWALL AGENT_HARDEN EGRESS_POLICY
-  EGRESS_ALLOW EGRESS_DENY EGRESS_DNS SCRIPT_DEFAULTED BUILTIN_PROFILES PATH
+  AUTO_UPDATE SSH_KEY_FILE SSH_PUBKEY FIREWALL FIREWALL_REQUIRE_HOST AGENT_HARDEN
+  EGRESS_POLICY EGRESS_ALLOW EGRESS_DENY EGRESS_DNS INGRESS_SSH_ALLOW
+  SCRIPT_DEFAULTED BUILTIN_PROFILES PATH
 )
 PROFILE_PARTS=(meta install verify credentials policy credential_paths)
 # Agents that shipped as example drop-ins and are now built in. A leftover
@@ -266,14 +280,19 @@ HOOK_VOL_ID="local:snippets/ai-sandbox-hook.sh"
 script_default HOOK_SNIPPET_DIR /var/lib/vz/snippets
 script_default AUTO_UPDATE check        # check = up/bake report when main differs; on = also install it; off = never check
 script_default RAW_URL https://raw.githubusercontent.com/itsfja/AI-sandbox/main/ai-sandbox.sh
-script_default LOCK_DIR /run/lock
-SHARED_LOCK="${SHARED_LOCK:-${LOCK_DIR}/ai-sandbox.shared.lock}"   # template/key/hook setup across instances
+script_default LOCK_DIR /run/ai-sandbox
+SHARED_LOCK="${SHARED_LOCK:-}"   # derived in resolve_lock_paths() after config.env loads
 script_default STORAGE_CFG /etc/pve/storage.cfg   # storage definitions (content/path lookup)
 script_default FW_DIR /etc/pve/firewall           # Proxmox firewall config dir (contains cluster.fw & <CTID>.fw)
+PVE_HOST_FW="${PVE_HOST_FW:-}"                    # optional override for node host.fw path
 script_default PVE_LXC_DIR /etc/pve/lxc           # this node's CT configs (read directly; see ct_conf)
 script_default SYSTEMD_UNIT_DIR /etc/systemd/system   # where `timer on` writes its units
 BAKE_UNIT="ai-sandbox-bake"
 UNIT_MARKER="# Managed by ai-sandbox.sh (timer on/off) - edits are overwritten"
+
+resolve_lock_paths() {
+  SHARED_LOCK="${SHARED_LOCK:-${LOCK_DIR}/ai-sandbox.shared.lock}"
+}
 
 apply_defaults() {
   CTID="${CTID:-$PROFILE_CTID}"        # fixed ID per agent = one sandbox per agent
@@ -294,6 +313,7 @@ apply_defaults() {
   HOOK="${HOOK:-on}"                   # on = attach PVE hookscript (GUI trap)
   CLOBBER="${CLOBBER:-discard}"        # discard | zero | off - post-stop rootfs wipe
   EXPORT_DIR="${EXPORT_DIR:-/root/ai-sandbox-export/${AGENT}}"
+  resolve_lock_paths
   LOCK_FILE="${LOCK_DIR}/ai-sandbox.${AGENT}.lock"
   GUARD_STAMP="${LOCK_DIR}/ai-sandbox.${AGENT}.workguard-ok"
   STUB_MARKER="${INSTANCE_DIR}/pristine-stub"   # "this stopped CT has never booted"
@@ -308,10 +328,12 @@ apply_defaults() {
   AGENT_MCP="${AGENT_MCP:-off}"                   # MCP servers
   AGENT_AUTO_APPROVE="${AGENT_AUTO_APPROVE:-off}" # auto-approve / YOLO / bypass modes
   FIREWALL="${FIREWALL:-on}"           # on = attach PVE firewall=1 and write per-CT rules
+  FIREWALL_REQUIRE_HOST="${FIREWALL_REQUIRE_HOST:-on}"  # on = fail closed if Datacenter/node/pve-firewall is inactive
   EGRESS_POLICY="${EGRESS_POLICY:-lan-block}"     # lan-block | strict | off
   EGRESS_ALLOW="${EGRESS_ALLOW:-}"     # optional comma-separated IP[/CIDR][:PORT[/udp]] allowed outbound
   EGRESS_DENY="${EGRESS_DENY:-}"       # extra CIDRs lan-block drops: your site's PUBLIC IPv6 range(s)
   EGRESS_DNS="${EGRESS_DNS:-}"         # resolver IP(s) that alone get port 53; empty = any address
+  INGRESS_SSH_ALLOW="${INGRESS_SSH_ALLOW:-}"      # optional comma-separated IP[/CIDR] allowed inbound to SSH (22)
   MODE="${MODE:-auto}"                 # auto | clone | rebuild - how sessions are built (see spawn_mode)
   TOPUP="${TOPUP:-off}"                # on = re-run the agent's CLI installer on a clone at spawn
   DEEPSEEK_KEY_CHECK="${DEEPSEEK_KEY_CHECK:-on}"  # on = ask DeepSeek at spawn whether it accepts DEEPSEEK_API_KEY
@@ -364,11 +386,16 @@ profile_mistral_credentials() {
   local mk ds
   mk="$(secrets_get MISTRAL_API_KEY "$SECRETS_FILE")"
   ds="$(secrets_get DEEPSEEK_API_KEY "$SECRETS_FILE")"
+  [ -n "$mk" ] || [ -n "$ds" ] \
+    || die "no MISTRAL_API_KEY or DEEPSEEK_API_KEY line in $SECRETS_FILE"
   [ -z "$mk" ] || [[ "$mk" =~ ^[A-Za-z0-9_.+/=-]+$ ]] \
     || die "MISTRAL_API_KEY in $SECRETS_FILE has characters a key never contains"
   [ -z "$ds" ] || [[ "$ds" =~ ^[A-Za-z0-9_.+/=-]+$ ]] \
     || die "DEEPSEEK_API_KEY in $SECRETS_FILE has characters a key never contains"
-  ct_push_file "$SECRETS_FILE" /root/.vibe/.env 600 || return 1
+  {
+    [ -z "$mk" ] || printf 'MISTRAL_API_KEY=%s\n' "$mk"
+    [ -z "$ds" ] || printf 'DEEPSEEK_API_KEY=%s\n' "$ds"
+  } | ct_push_stdin /root/.vibe/.env 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.vibe/.env)"
   [ -z "$ds" ] || deepseek_key_check "$ds" "DeepSeek's models in Vibe"
   # the DeepSeek models are config.toml settings, which the policy step
@@ -671,7 +698,7 @@ profile_deepseek_credentials() {
     [[ "$v" =~ ^[A-Za-z0-9_.:/-]+(\[1m\])?$ ]] || die "invalid DeepSeek model name '$v'"
   done
   for v in "$ctx" "$out"; do
-    [[ "$v" =~ ^[0-9]{1,9}$ ]] || die "DEEPSEEK_CONTEXT_TOKENS / DEEPSEEK_MAX_OUTPUT_TOKENS must be plain token counts"
+    [[ "$v" =~ ^[1-9][0-9]{0,8}$ ]] || die "DEEPSEEK_CONTEXT_TOKENS / DEEPSEEK_MAX_OUTPUT_TOKENS must be plain token counts"
   done
   ct_push_stdin /root/.claude/settings.json 600 <<EOF || return 1
 {
@@ -761,16 +788,19 @@ profile_vibedeepseek_install()          { profile_mistral_install; }
 profile_vibedeepseek_verify()           { profile_mistral_verify; }
 profile_vibedeepseek_credential_paths() { profile_mistral_credential_paths; }
 
-# secrets.env holds DEEPSEEK_API_KEY=sk-...; pushed whole as Vibe's
-# /root/.vibe/.env, as the mistral profile does. Without that key Vibe would
-# start on Mistral and ask for a Mistral sign-in, so its absence is an error.
+# secrets.env holds DEEPSEEK_API_KEY=sk-... (plus optional MISTRAL_API_KEY);
+# synthesized from validated keys into /root/.vibe/.env. Without that key Vibe
+# would start on Mistral and ask for a Mistral sign-in, so its absence is an error.
 profile_vibedeepseek_credentials() {
   local ds mk
   ds="$(require_api_key DEEPSEEK_API_KEY)" || return 1
   mk="$(secrets_get MISTRAL_API_KEY "$SECRETS_FILE")"
   [ -z "$mk" ] || [[ "$mk" =~ ^[A-Za-z0-9_.+/=-]+$ ]] \
     || die "MISTRAL_API_KEY in $SECRETS_FILE has characters a key never contains"
-  ct_push_file "$SECRETS_FILE" /root/.vibe/.env 600 || return 1
+  {
+    printf 'DEEPSEEK_API_KEY=%s\n' "$ds"
+    [ -z "$mk" ] || printf 'MISTRAL_API_KEY=%s\n' "$mk"
+  } | ct_push_stdin /root/.vibe/.env 600 || return 1
   echo "credentials injected (host: $SECRETS_FILE -> CT: /root/.vibe/.env)"
   deepseek_key_check "$ds"
   # the models are config.toml settings, which the policy step writes; with
@@ -815,7 +845,7 @@ install_node22_snippet() {   # [$1 = minimum major version, default 20]
   local min="${1:-20}"
   cat <<EOF
 if ! command -v node >/dev/null 2>&1 || [ "\$(node -p 'process.versions.node.split(".")[0]')" -lt $min ]; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 nodejs
 fi
 EOF
@@ -831,11 +861,105 @@ json_object() {   # "$@" = JSON member strings
   echo "}"
 }
 
+# Shared profile helper: rc 0 if $1 refers to the sandbox itself (case-insensitive,
+# stripping a trailing DNS root dot).
+is_loopback_host() {   # $1 = hostname or IP
+  local h="${1,,}"
+  h="${h%.}"
+  case "$h" in
+    localhost|*.localhost|127.*|0.0.0.0|::1|::) return 0 ;;
+  esac
+  return 1
+}
+
+# Shared profile helper: warn when the sandbox firewall will drop traffic to a
+# profile's upstream host:port. Base-10 (10#) safe against leading-zero octets.
+profile_egress_note() {   # $1 = host, $2 = port, $3 = URL var name, $4 = agent label, [$5 = hostname-note-on-lan-block (0|1)]
+  local h="$1" port="$2" url_var="${3:-UPSTREAM_URL}" label="${4:-$AGENT}" host_note="${5:-0}"
+  local o1 o2 o3 o4 a e bits n1 n2 n3 n4 b mask private=0
+  firewall_active || return 0
+  if [[ ! "$h" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    if [ "$EGRESS_POLICY" = strict ]; then
+      echo "note: EGRESS_POLICY=strict drops traffic to $h unless its address and port are listed in EGRESS_ALLOW" >&2
+    elif [ "$host_note" = 1 ]; then
+      echo "note: $url_var uses a name ($h); if it resolves to a LAN address, the sandbox firewall drops it unless EGRESS_ALLOW lists that address and port (ADDRESS:$port)" >&2
+    fi
+    return 0
+  fi
+  o1=$((10#${BASH_REMATCH[1]})); o2=$((10#${BASH_REMATCH[2]}))
+  o3=$((10#${BASH_REMATCH[3]})); o4=$((10#${BASH_REMATCH[4]}))
+  if [ "$o1" -gt 255 ] || [ "$o2" -gt 255 ] || [ "$o3" -gt 255 ] || [ "$o4" -gt 255 ]; then
+    return 0
+  fi
+  a=$(( (o1 << 24) | (o2 << 16) | (o3 << 8) | o4 ))
+  if [ "$o1" -eq 10 ] || { [ "$o1" -eq 172 ] && [ "$o2" -ge 16 ] && [ "$o2" -le 31 ]; } \
+     || { [ "$o1" -eq 192 ] && [ "$o2" -eq 168 ]; } || { [ "$o1" -eq 169 ] && [ "$o2" -eq 254 ]; } \
+     || { [ "$o1" -eq 100 ] && [ "$o2" -ge 64 ] && [ "$o2" -le 127 ]; } \
+     || [ "$o1" -eq 0 ] || [ "$o1" -ge 224 ]; then
+    private=1
+  fi
+  [ "$EGRESS_POLICY" = strict ] || [ "$private" -eq 1 ] || return 0
+  while IFS= read -r e; do
+    [[ "$e" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?(:([0-9]{1,5})(/(tcp|udp))?)?$ ]] || continue
+    n1=$((10#${BASH_REMATCH[1]})); n2=$((10#${BASH_REMATCH[2]}))
+    n3=$((10#${BASH_REMATCH[3]})); n4=$((10#${BASH_REMATCH[4]}))
+    bits=$((10#${BASH_REMATCH[6]:-32}))
+    if [ "$n1" -gt 255 ] || [ "$n2" -gt 255 ] || [ "$n3" -gt 255 ] || [ "$n4" -gt 255 ] || [ "$bits" -gt 32 ]; then
+      continue
+    fi
+    if [ -n "${BASH_REMATCH[8]}" ]; then
+      [ "$((10#${BASH_REMATCH[8]}))" -eq "$port" ] && [ "${BASH_REMATCH[10]:-tcp}" = tcp ] || continue
+    fi
+    b=$(( (n1 << 24) | (n2 << 16) | (n3 << 8) | n4 ))
+    mask=$(( bits == 0 ? 0 : (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF ))
+    [ $(( a & mask )) -eq $(( b & mask )) ] && return 0
+  done < <(csv_entries "${EGRESS_ALLOW:-}")
+  echo "warning: EGRESS_POLICY=$EGRESS_POLICY drops traffic to $h port $port, so $label cannot reach $url_var." >&2
+  echo "  to allow just that port, add EGRESS_ALLOW=$h:$port to ${STATE_DIR}/${AGENT}/config.env, then run: up $AGENT" >&2
+}
+
 # --------------------------- helpers ---------------------------------------
 
-lock_or_die() {
-  exec 9>"$LOCK_FILE"
-  flock -n 9 && return 0
+ensure_lock_dir() {
+  if [ ! -e "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ]; then
+    install -d -m 700 "$LOCK_DIR" || die "cannot create LOCK_DIR $LOCK_DIR"
+  fi
+  [ ! -L "$LOCK_DIR" ] || die "refusing LOCK_DIR $LOCK_DIR: a symlink"
+  [ -d "$LOCK_DIR" ] || die "refusing LOCK_DIR $LOCK_DIR: not a directory"
+  require_root_safe "$LOCK_DIR"
+}
+
+pid_is_ancestor() {   # $1 = candidate ancestor PID, [$2 = starting PID (default $$)]
+  local target="$1" cur="${2:-$$}" s ppid depth=0
+  local -a stat_fields=()
+  [[ "$target" =~ ^[0-9]+$ && "$cur" =~ ^[0-9]+$ ]] || return 1
+  while [ "$cur" -gt 1 ] && [ "$depth" -lt 64 ]; do
+    [ "$cur" = "$target" ] && return 0
+    s="$(cat "/proc/$cur/stat" 2>/dev/null)" || return 1
+    s="${s##*) }"
+    read -r -a stat_fields <<<"$s"
+    ppid="${stat_fields[1]:-}"
+    [[ "$ppid" =~ ^[0-9]+$ ]] && [ "$ppid" != "$cur" ] || return 1
+    cur="$ppid"
+    depth=$((depth + 1))
+  done
+  [ "$cur" = "$target" ]
+}
+
+lock_write_holder() {   # $1 = operation/phase; caller holds exclusive flock on fd 9
+  local start
+  start="$(proc_start "$$")" || start="0"
+  printf '%s %s %s\n' "$$" "$start" "${1:-op}" > "$LOCK_FILE"
+}
+
+lock_or_die() {   # [$1 = op name]
+  ensure_lock_dir
+  [ ! -L "$LOCK_FILE" ] || die "refusing $LOCK_FILE: a symlink"
+  exec 9<>"$LOCK_FILE"
+  if flock -n 9; then
+    lock_write_holder "${1:-op}"
+    return 0
+  fi
   park_job_active && die "the $AGENT sandbox is still being parked after a GUI Stop (unit $PARK_UNIT); wait a minute and retry. Progress: journalctl -u $PARK_UNIT"
   die "another ai-sandbox operation is running on the $AGENT sandbox (serial per agent)"
 }
@@ -844,19 +968,37 @@ lock_or_die() {
 # holds the serial lock: `up` runs `pct create --start` (pre-start and
 # post-start fire under up's lock), `down`/`purge` run `pct stop`
 # (post-stop fires under theirs), a GUI Start/Stop runs under nobody's.
-# A hook phase must therefore never DEMAND the lock (lock_or_die) — when
-# `up` builds, the pre-start hook would abort the very start it is part
-# of. Instead: lock free = standalone/GUI task, take it and do the
-# phase's work; lock held = the holder IS the operation whose pct call
-# triggered this hook and it does that work itself — pass through
-# quietly with exit 0.
+# Only pass through when the lock holder is a verified live ANCESTOR of this
+# hook running a lifecycle operation (up|down|purge|park|bake|refresh-stub).
+# An unrelated lock holder (e.g. `export` or an interactive `down` prompt)
+# must NEVER bypass pre-start checks (fail closed) or skip post-start/stop
+# work (wait for the lock).
 hook_lock() {   # $1 = phase; rc 0 = lock acquired (do the work), rc 1 = passthrough
-  exec 9>"$LOCK_FILE"
+  local phase="$1" hpid="" hstart="" hop="" now=""
+  ensure_lock_dir
+  [ ! -L "$LOCK_FILE" ] || die "refusing $LOCK_FILE: a symlink"
+  exec 9<>"$LOCK_FILE"
   if flock -n 9; then
+    lock_write_holder "hook-${phase}"
     return 0
   fi
-  echo "ai-sandbox: $AGENT operation in progress - $1 hook passthrough" >&2
-  return 1
+  read -r hpid hstart hop < "$LOCK_FILE" 2>/dev/null || true
+  if [[ "$hpid" =~ ^[0-9]+$ && "$hstart" =~ ^[0-9]+$ ]]; then
+    now="$(proc_start "$hpid" 2>/dev/null)" || now=""
+    case "$hop" in
+      up|down|purge|park|bake|refresh-stub)
+        if [ "$now" = "$hstart" ] && pid_is_ancestor "$hpid" "$$"; then
+          echo "ai-sandbox: $AGENT operation in progress - $phase hook passthrough" >&2
+          return 1
+        fi ;;
+    esac
+  fi
+  if [ "$phase" = pre-start ]; then
+    die "pre-start: another ai-sandbox operation (${hop:-unknown}, pid ${hpid:-?}) holds the $AGENT lock; retry once it finishes"
+  fi
+  flock -w 300 9 || die "$phase: timed out waiting for the $AGENT lock (held by ${hop:-unknown}, pid ${hpid:-?})"
+  lock_write_holder "hook-${phase}"
+  return 0
 }
 
 # Self-check: the script is installed by hand (curl one-liner), so local
@@ -882,17 +1024,30 @@ hook_lock() {   # $1 = phase; rc 0 = lock acquired (do the work), rc 1 = passthr
 #     main's copy on demand, whatever AUTO_UPDATE says.
 
 fetch_current_script() {   # $1 = dest path, $2 = curl timeout (s)
-  curl -fsSL -m "${2:-15}" "$RAW_URL" > "$1" 2>/dev/null && bash -n "$1"
+  [[ "$RAW_URL" == https://* ]] || return 1
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 3 --max-filesize 2097152 -m "${2:-15}" "$RAW_URL" > "$1" 2>/dev/null \
+    && [ -s "$1" ] && bash -n "$1"
 }
 
-install_current_script() {   # $1 = temp file holding the new script; echoes backup path
+install_current_script() {   # $1 = temp file holding the new script (in dirname $self); echoes backup path
   local self new mode
   self="$(readlink -f "$0")"
   new="$1"
+  resolve_lock_paths
+  ensure_lock_dir
+  [ ! -L "$SHARED_LOCK" ] || die "refusing $SHARED_LOCK: a symlink"
+  exec 8<>"$SHARED_LOCK"
+  flock -w 120 8 || die "timed out waiting for shared lock $SHARED_LOCK"
+  if [ -L "${self}.bak" ]; then
+    flock -u 8; exec 8>&-
+    die "refusing ${self}.bak: a symlink"
+  fi
   mode="$(stat -c %a "$self")"
-  cp -a "$self" "${self}.bak"
+  cp -a --remove-destination "$self" "${self}.bak"
   chmod "$mode" "$new"
   mv -f "$new" "$self"
+  flock -u 8
+  exec 8>&-
   echo "${self}.bak"
 }
 
@@ -922,14 +1077,16 @@ self_check() {   # "$@" = full original argv; reports drift, or (AUTO_UPDATE=on)
     echo "self-check: skipped - running from the git checkout at $repo (update it with git pull)"
     return 0
   fi
-  local tmp bak
-  tmp="$(mktemp 2>/dev/null)" || { echo "self-check: mktemp failed - skipping" >&2; return 0; }
+  local self self_dir tmp bak
+  self="$(readlink -f "$0")"
+  self_dir="$(dirname "$self")"
+  tmp="$(mktemp "${self_dir}/.ai-sandbox.update.XXXXXX" 2>/dev/null)" || { echo "self-check: mktemp failed - skipping" >&2; return 0; }
   if ! fetch_current_script "$tmp" 15; then
     rm -f "$tmp"
     echo "self-check: could not fetch/validate $RAW_URL - continuing with the current script" >&2
     return 0
   fi
-  if [ "$(sha256sum "$(readlink -f "$0")" | awk '{print $1}')" = "$(sha256sum "$tmp" | awk '{print $1}')" ]; then
+  if [ "$(sha256sum "$self" | awk '{print $1}')" = "$(sha256sum "$tmp" | awk '{print $1}')" ]; then
     rm -f "$tmp"
     return 0
   fi
@@ -939,11 +1096,11 @@ self_check() {   # "$@" = full original argv; reports drift, or (AUTO_UPDATE=on)
     echo "  review what changed on main, then run: $0 update   (AUTO_UPDATE=off silences this check)" >&2
     return 0
   fi
-  bak="$(install_current_script "$tmp")"
+  bak="$(install_current_script "$tmp")" || { rm -f "$tmp"; return 1; }
   echo "self-update: local script was stale - installed the current copy from main"
   echo "  (previous copy: $bak); re-running on the new script"
   export AI_SANDBOX_SELF_UPDATED=1
-  exec "$(readlink -f "$0")" "$@"
+  exec "$self" "$@"
 }
 
 # Permanent, script-managed SSH keypair, retained on the HOST across
@@ -992,12 +1149,19 @@ ensure_mac() {
 # (vmid, phase) to this script's internal `hook` subcommand.
 ensure_hook_snippet() {
   [ "$HOOK" = "on" ] || return 0
-  local self
+  local self dest tmp
   self="$(readlink -f "$0")"
   mkdir -p "$HOOK_SNIPPET_DIR"
-  printf '#!/usr/bin/env bash\n# ai-sandbox PVE hookscript shim - auto-generated, safe to overwrite\n# one shim serves every agent instance; the script maps vmid -> agent\nvmid="$1"; phase="$2"\nexec %q hook "$vmid" "$phase"\n' \
-    "$self" > "${HOOK_SNIPPET_DIR}/ai-sandbox-hook.sh"
-  chmod +x "${HOOK_SNIPPET_DIR}/ai-sandbox-hook.sh"
+  dest="${HOOK_SNIPPET_DIR}/ai-sandbox-hook.sh"
+  [ ! -L "$dest" ] || die "refusing $dest: a symlink"
+  tmp="$(mktemp "${HOOK_SNIPPET_DIR}/.ai-sandbox-hook.XXXXXX")"
+  if ! printf '#!/usr/bin/env bash\n# ai-sandbox PVE hookscript shim - auto-generated, safe to overwrite\n# one shim serves every agent instance; the script maps vmid -> agent\nvmid="$1"; phase="$2"\nexec %q hook "$vmid" "$phase"\n' \
+    "$self" > "$tmp"; then
+    rm -f "$tmp"
+    die "failed to write hook snippet $dest"
+  fi
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$dest"
 }
 
 # Setup shared by every instance (keypair, template download, hook shim),
@@ -1006,7 +1170,10 @@ ensure_hook_snippet() {
 # keypair generation or the same template download. Holds no pct calls,
 # so a hook phase can never wait on it from inside its own operation.
 shared_setup() {
-  exec 8>"$SHARED_LOCK"
+  resolve_lock_paths
+  ensure_lock_dir
+  [ ! -L "$SHARED_LOCK" ] || die "refusing $SHARED_LOCK: a symlink"
+  exec 8<>"$SHARED_LOCK"
   flock -w 900 8 || die "timed out waiting for shared setup lock $SHARED_LOCK"
   ensure_ssh_key
   ensure_hook_snippet
@@ -1125,7 +1292,10 @@ volid_dev() {   # $1 = <storage>:<volume>
 # looking it up costs several pveam (Perl) calls and a network refresh.
 ensure_template() {
   [ -n "$TEMPLATE" ] && return 0
-  exec 8>"$SHARED_LOCK"
+  resolve_lock_paths
+  ensure_lock_dir
+  [ ! -L "$SHARED_LOCK" ] || die "refusing $SHARED_LOCK: a symlink"
+  exec 8<>"$SHARED_LOCK"
   flock -w 900 8 || die "timed out waiting for shared setup lock $SHARED_LOCK"
   TEMPLATE="$(template_auto)"
   flock -u 8
@@ -1149,7 +1319,7 @@ wait_for_ip() {
 # that exists nowhere outside the CT: modified or staged files, meaningful
 # new files, or commits not on any remote. Findings abort the teardown —
 # interactive default-No confirm, fail-closed when unattended — unless
-# FORCE=1. A pass is stamped in /run: the hookscript's pre-stop runs as a
+# FORCE=1. A pass is stamped in $LOCK_DIR: the hookscript's pre-stop runs as a
 # separate PVE process WITHOUT the caller's environment, so the stamp is
 # the only way it can know the guard already checked (or got a yes) for
 # the operation whose own pct stop / vzdump fired it. The stamp names that
@@ -1164,33 +1334,65 @@ wait_for_ip() {
 # The scan runs as root, and Git refuses a repo another user owns
 # ("detected dubious ownership") unless safe.directory allows it: with
 # that error discarded, such a repo looked clean. Git honours -c
-# safe.directory from 2.38 (Debian 12 has 2.39). A repo git still cannot
-# read is a finding, never a pass, since nothing in it was checked.
+# safe.directory from 2.38 (Debian 12 has 2.39). Repo-controlled hooks,
+# fsmonitor, pagers, and external protocols are disabled on every git call,
+# each call is bounded by a timeout, and a failed scan fails closed.
 sandbox_work_findings() {   # echoes findings for a running CT; empty = clean
   ct_running || return 0
-  ct_run bash -c '
+  local out rc=0
+  out="$(ct_run bash -c '
     command -v git >/dev/null 2>&1 || exit 0
-    git() { command git -c safe.directory="*" "$@"; }
+    if command -v timeout >/dev/null 2>&1; then
+      git_safe() {
+        timeout 10 command git \
+          -c safe.directory="*" \
+          -c core.fsmonitor=false \
+          -c core.hooksPath=/dev/null \
+          -c core.pager=cat \
+          -c core.sshCommand=false \
+          -c protocol.ext.allow=never \
+          "$@"
+      }
+    else
+      git_safe() {
+        command git \
+          -c safe.directory="*" \
+          -c core.fsmonitor=false \
+          -c core.hooksPath=/dev/null \
+          -c core.pager=cat \
+          -c core.sshCommand=false \
+          -c protocol.ext.allow=never \
+          "$@"
+      }
+    fi
     find /root /home -maxdepth 4 \( -name node_modules -o -name .cache -o -name .tmp \) -prune \
-      -o -type d -name .git -print 2>/dev/null |
+      -o \( -type d -o -type f \) -name .git -print 2>/dev/null |
     while IFS= read -r g; do
       repo="${g%/.git}"
-      cd "$repo" 2>/dev/null || continue
-      if ! git status --porcelain >/dev/null 2>&1; then
-        printf "  %s: git cannot read it, so it was not checked\n" "$repo"
+      safe_repo="$(printf "%s" "$repo" | tr -cd "[:print:]")"
+      cd "$repo" 2>/dev/null || { printf "  %s: cannot enter directory, so it was not checked\n" "$safe_repo"; continue; }
+      if ! status_out="$(git_safe status --porcelain 2>/dev/null)"; then
+        printf "  %s: git cannot read it (or timed out), so it was not checked\n" "$safe_repo"
         continue
       fi
-      dirty="$(git status --porcelain 2>/dev/null | grep -cv "^??")"
-      new="$(git status --porcelain 2>/dev/null | grep "^??" |
-        grep -cvE "(\.pytest_cache|__pycache__|node_modules|\.venv|\.mypy_cache|\.ruff_cache|/dist/|/build/|\.DS_Store)")"
-      unpushed="$(git rev-list --count --all --not --remotes 2>/dev/null)" ||
-        unpushed=0
+      dirty="$(printf "%s\n" "$status_out" | grep -cvE "^(\?\?|$)")" || true
+      new="$(printf "%s\n" "$status_out" | grep "^??" |
+        grep -cvE "(\.pytest_cache|__pycache__|node_modules|\.venv|\.mypy_cache|\.ruff_cache|/dist/|/build/|\.DS_Store)")" || true
+      if ! unpushed="$(git_safe rev-list --count --all HEAD --not --remotes 2>/dev/null)"; then
+        unpushed="$(git_safe rev-list --count --all --not --remotes 2>/dev/null)" || unpushed=0
+      fi
       [ "${dirty:-0}" -gt 0 ] || [ "${new:-0}" -gt 0 ] ||
         [ "${unpushed:-0}" -gt 0 ] || continue
       printf "  %s: %s modified, %s new, %s unpushed\n" \
-        "$repo" "$dirty" "$new" "$unpushed"
+        "$safe_repo" "${dirty:-0}" "${new:-0}" "${unpushed:-0}"
     done
-  ' 2>/dev/null
+  ' 2>/dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf '  CT %s: work-guard scan failed (exit %s); refusing to assume clean\n' "$CTID" "$rc"
+    return 0
+  fi
+  [ -n "$out" ] && printf '%s\n' "$out" | tr -d '\000-\010\013-\037\177'
+  return 0
 }
 
 storage_cfg_value() {   # $1 = storage name, $2 = key (content|path) from $STORAGE_CFG
@@ -1224,11 +1426,10 @@ rescue_storage_autodetect() {   # first non-local storage with backup content; l
 }
 
 rescue_storage() {   # rescue backup storage: ordered preference list of IDs / "auto"
-  local list="${RESCUE_STORAGE:-auto}" candidate contents pick saved_ifs
-  saved_ifs="$IFS"
-  IFS=','
-  for candidate in $list; do
-    IFS="$saved_ifs"
+  local list="${RESCUE_STORAGE:-auto}" candidate contents pick
+  local -a candidates=()
+  IFS=',' read -r -a candidates <<<"$list"
+  for candidate in "${candidates[@]}"; do
     candidate="$(printf '%s' "$candidate" | tr -d ' \t')"
     [ -n "$candidate" ] || continue
     if [ "$candidate" = "auto" ]; then
@@ -1249,7 +1450,6 @@ rescue_storage() {   # rescue backup storage: ordered preference list of IDs / "
     esac
     echo "rescue: '$candidate' has no backup content ($STORAGE_CFG says '${contents:-nothing}'), skipping" >&2
   done
-  IFS="$saved_ifs"
   echo "rescue: no usable storage in RESCUE_STORAGE='$list'; use an ordered list of storage IDs with backup content, or add 'auto'" >&2
   return 1
 }
@@ -1340,15 +1540,24 @@ proc_start() {   # $1 = PID; that process's start time (field 22 of /proc/<PID>/
   printf '%s\n' "${stat_fields[19]}"
 }
 guard_stamp_write() {
-  local start
+  local start tmp
+  is_root_safe "$LOCK_DIR" || ensure_lock_dir
+  [ ! -L "$GUARD_STAMP" ] || die "refusing $GUARD_STAMP: a symlink"
   start="$(proc_start "$$")" || start=""
-  printf '%s %s\n' "$$" "$start" > "$GUARD_STAMP" 2>/dev/null || true
+  tmp="$(mktemp "${LOCK_DIR}/.workguard.XXXXXX" 2>/dev/null)" || return 0
+  chmod 600 "$tmp" 2>/dev/null || true
+  if printf '%s %s\n' "$$" "$start" > "$tmp" 2>/dev/null; then
+    mv -f "$tmp" "$GUARD_STAMP" 2>/dev/null || rm -f "$tmp"
+  else
+    rm -f "$tmp"
+  fi
 }
-clear_guard_stamp() { rm -f "$GUARD_STAMP" 2>/dev/null || true; }
+clear_guard_stamp() { [ ! -L "$GUARD_STAMP" ] && rm -f "$GUARD_STAMP" 2>/dev/null || true; }
 
 guard_stamp_ok() {   # true while the process that passed the guard still runs
   local pid="" start="" now
-  [ -f "$GUARD_STAMP" ] || return 1
+  is_root_safe "$LOCK_DIR" || return 1
+  [ -f "$GUARD_STAMP" ] && is_root_safe "$GUARD_STAMP" || return 1
   read -r pid start 2>/dev/null < "$GUARD_STAMP" || return 1
   [[ "$pid" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ ]] || return 1
   now="$(proc_start "$pid")" || return 1
@@ -1432,6 +1641,7 @@ destroy_sandbox() {
   clear_provisioned
   if ct_exists; then
     ct_running && pct stop "$CTID"
+    clobber_disk
     pct destroy "$CTID" --purge
     echo "destroyed CT $CTID"
   fi
@@ -1544,17 +1754,18 @@ validate_hardening_config() {
   validate_on_off AGENT_MCP "$AGENT_MCP"
   validate_on_off AGENT_AUTO_APPROVE "$AGENT_AUTO_APPROVE"
   validate_on_off FIREWALL "$FIREWALL"
+  validate_on_off FIREWALL_REQUIRE_HOST "$FIREWALL_REQUIRE_HOST"
   case "$EGRESS_POLICY" in
     lan-block|strict|off) ;;
     *) die "invalid EGRESS_POLICY='$EGRESS_POLICY' (expected 'lan-block', 'strict', or 'off')" ;;
   esac
-  local var saved_ifs entry
-  for var in EGRESS_ALLOW EGRESS_DENY; do
+  local var entry
+  local -a entries=()
+  for var in EGRESS_ALLOW EGRESS_DENY INGRESS_SSH_ALLOW; do
     [ -n "${!var}" ] || continue
-    saved_ifs="$IFS"
-    IFS=','
-    for entry in ${!var}; do
-      IFS="$saved_ifs"
+    [[ "${!var}" != *$'\n'* ]] || die "invalid newline in $var"
+    IFS=',' read -r -a entries <<<"${!var}"
+    for entry in "${entries[@]}"; do
       entry="$(printf '%s' "$entry" | tr -d ' \t')"
       [ -n "$entry" ] || continue
       if [ "$var" = EGRESS_ALLOW ]; then
@@ -1564,23 +1775,23 @@ validate_hardening_config() {
         validate_cidr_or_ip "$entry" || die "invalid IP/CIDR '$entry' in $var"
       fi
     done
-    IFS="$saved_ifs"
   done
+  [[ "$EGRESS_DNS" != *$'\n'* ]] || die "invalid newline in EGRESS_DNS"
   while IFS= read -r entry; do
     [[ "$entry" != */* ]] && validate_cidr_or_ip "$entry" \
       || die "invalid entry '$entry' in EGRESS_DNS (expected a resolver's IP address, e.g. 192.168.3.1)"
   done < <(csv_entries "$EGRESS_DNS")
 }
 
-csv_entries() {   # $1 = comma-separated list; prints one trimmed entry per line
-  local saved_ifs="$IFS" entry
-  IFS=','
-  for entry in $1; do
-    IFS="$saved_ifs"
+csv_entries() {   # $1 = comma-separated list; prints one trimmed entry per line (never globs)
+  local entry
+  local -a parts=()
+  [ -n "${1:-}" ] || return 0
+  IFS=',' read -r -a parts <<<"$1"
+  for entry in "${parts[@]}"; do
     entry="$(printf '%s' "$entry" | tr -d ' \t')"
     [ -n "$entry" ] && printf '%s\n' "$entry"
   done
-  IFS="$saved_ifs"
 }
 
 bool_word() {   # on|off -> true|false (valid in TOML and JSON alike)
@@ -1599,6 +1810,32 @@ datacenter_firewall_enabled() {
     in_opt && /^[[:space:]]*enable:[[:space:]]*1([[:space:]]*(#.*)?)?$/ { found = 1; exit }
     END { exit(found ? 0 : 1) }
   ' "$cluster_fw" 2>/dev/null
+}
+
+node_host_fw_path() {
+  if [ -n "${PVE_HOST_FW:-}" ]; then
+    printf '%s\n' "$PVE_HOST_FW"
+  elif [ "$FW_DIR" = "/etc/pve/firewall" ]; then
+    printf '/etc/pve/nodes/%s/host.fw\n' "$(hostname -s 2>/dev/null || hostname)"
+  else
+    printf '%s/host.fw\n' "$FW_DIR"
+  fi
+}
+
+# In Proxmox VE, the node firewall defaults to enabled unless host.fw sets enable: 0.
+node_firewall_enabled() {
+  local host_fw
+  host_fw="$(node_host_fw_path)"
+  [ -f "$host_fw" ] || return 0
+  ! awk '
+    /^\[/ { in_opt = ($0 ~ /^\[OPTIONS\][[:space:]]*$/); next }
+    in_opt && /^[[:space:]]*enable:[[:space:]]*0([[:space:]]*(#.*)?)?$/ { disabled = 1; exit }
+    END { exit(disabled ? 0 : 1) }
+  ' "$host_fw" 2>/dev/null
+}
+
+pve_firewall_service_active() {
+  systemctl is-active --quiet pve-firewall.service 2>/dev/null
 }
 
 # lan-block's built-in ranges are all private; a sandbox holding a PUBLIC
@@ -1620,10 +1857,10 @@ warn_public_ipv6() {
 }
 
 # DNS is port 53, TCP and UDP. Without EGRESS_DNS it is open to every
-# address: under strict, a way out for more than lookups. With EGRESS_DNS,
-# a sandbox whose resolv.conf names another resolver can look nothing up,
-# so say so before provisioning needs it. Both are said again after
-# "sandbox ready".
+# address: under strict, a way out for more than lookups; under lan-block,
+# port 53 remains open to every LAN address. With EGRESS_DNS, a sandbox whose
+# resolv.conf names another resolver can look nothing up, so say so before
+# provisioning needs it. Both are said again after "sandbox ready".
 egress_dns_unlisted() {   # echoes the sandbox's resolvers EGRESS_DNS does not list
   local ns
   while read -r ns; do
@@ -1634,8 +1871,11 @@ egress_dns_unlisted() {   # echoes the sandbox's resolvers EGRESS_DNS does not l
 warn_egress_dns() {
   firewall_active || return 0
   if [ -z "$EGRESS_DNS" ]; then
-    [ "$EGRESS_POLICY" = strict ] || return 0
-    key_warning "EGRESS_POLICY=strict still lets the $AGENT sandbox reach port 53 (TCP and UDP) on ANY address, a way out for more than DNS lookups: set EGRESS_DNS to your resolver(s) in ${STATE_DIR}/config.env"
+    if [ "$EGRESS_POLICY" = strict ]; then
+      key_warning "EGRESS_POLICY=strict still lets the $AGENT sandbox reach port 53 (TCP and UDP) on ANY address, a way out for more than DNS lookups: set EGRESS_DNS to your resolver(s) in ${STATE_DIR}/config.env"
+    elif [ "$EGRESS_POLICY" = lan-block ]; then
+      key_warning "EGRESS_POLICY=lan-block without EGRESS_DNS lets the $AGENT sandbox reach port 53 (TCP and UDP) on every LAN address: set EGRESS_DNS to your resolver(s) in ${STATE_DIR}/config.env"
+    fi
     return 0
   fi
   local missing
@@ -1647,9 +1887,16 @@ warn_egress_dns() {
 
 warn_datacenter_firewall() {
   firewall_active || return 0
-  datacenter_firewall_enabled && return 0
-  echo "warning: Proxmox Datacenter firewall is disabled (${FW_DIR}/cluster.fw) - per-CT egress rules in ${FW_DIR}/${CTID}.fw are NOT enforced yet." >&2
-  echo "  to enable safely: ensure host SSH (22) & PVE UI (8006) access, then set Datacenter > Firewall > Options > Firewall: Yes." >&2
+  if ! datacenter_firewall_enabled; then
+    echo "warning: Proxmox Datacenter firewall is disabled (${FW_DIR}/cluster.fw) - per-CT egress rules in ${FW_DIR}/${CTID}.fw are NOT enforced yet." >&2
+    echo "  to enable safely: ensure host SSH (22) & PVE UI (8006) access, then set Datacenter > Firewall > Options > Firewall: Yes." >&2
+  fi
+  if ! node_firewall_enabled; then
+    echo "warning: Proxmox node firewall is disabled ($(node_host_fw_path)) - per-CT egress rules in ${FW_DIR}/${CTID}.fw are NOT enforced." >&2
+  fi
+  if ! pve_firewall_service_active; then
+    echo "warning: pve-firewall.service is not active - per-CT egress rules in ${FW_DIR}/${CTID}.fw are NOT enforced." >&2
+  fi
 }
 
 render_firewall_rules() {
@@ -1660,13 +1907,21 @@ ${FW_MARKER} (CT ${CTID}, EGRESS_POLICY=${EGRESS_POLICY})
 [OPTIONS]
 enable: 1
 dhcp: 1
+ndp: 1
 policy_in: DROP
 policy_out: ${policy_out}
 
 [RULES]
-IN ACCEPT -p tcp -dport 22 -log nolog # sandbox SSH
-OUT ACCEPT -p udp -sport 68 -dport 67 -log nolog # DHCP client
 EOF
+  local src
+  if [ -n "$INGRESS_SSH_ALLOW" ]; then
+    while IFS= read -r src; do
+      validate_cidr_or_ip "$src" || continue
+      printf 'IN ACCEPT -source %s -p tcp -dport 22 -log nolog # sandbox SSH (INGRESS_SSH_ALLOW)\n' "$src"
+    done < <(csv_entries "$INGRESS_SSH_ALLOW")
+  else
+    echo 'IN ACCEPT -p tcp -dport 22 -log nolog # sandbox SSH'
+  fi
   local dns
   if [ -n "$EGRESS_DNS" ]; then
     while IFS= read -r dns; do
@@ -1696,16 +1951,21 @@ EOF
       printf 'OUT DROP -dest %s -log nolog # EGRESS_DENY (site range)\n' "$entry"
     done < <(csv_entries "$EGRESS_DENY")
     cat <<'EOF'
+OUT DROP -dest 0.0.0.0/8 -log nolog # block unspecified / this-network
 OUT DROP -dest 10.0.0.0/8 -log nolog # block RFC1918 LAN
 OUT DROP -dest 172.16.0.0/12 -log nolog # block RFC1918 LAN
 OUT DROP -dest 192.168.0.0/16 -log nolog # block RFC1918 LAN
 OUT DROP -dest 169.254.0.0/16 -log nolog # block link-local / metadata
 OUT DROP -dest 100.64.0.0/10 -log nolog # block CGNAT
+OUT DROP -dest 224.0.0.0/4 -log nolog # block LAN multicast (mDNS, SSDP, LLMNR)
+OUT DROP -dest 240.0.0.0/4 -log nolog # block reserved IPv4 range
+OUT DROP -dest 255.255.255.255 -log nolog # block LAN broadcast (dhcp: 1 allows DHCP)
 OUT DROP -dest fc00::/7 -log nolog # block IPv6 ULA
 OUT DROP -dest fe80::/10 -log nolog # block IPv6 link-local
-OUT DROP -dest 224.0.0.0/4 -log nolog # block LAN multicast (mDNS, SSDP, LLMNR)
-OUT DROP -dest 255.255.255.255 -log nolog # block LAN broadcast (after the DHCP client rule)
-OUT DROP -dest ff00::/8 -p udp -log nolog # block IPv6 multicast (mDNS, SSDP, LLMNR); UDP only, as neighbour discovery is ICMPv6
+OUT DROP -dest 64:ff9b::/96 -log nolog # block NAT64 well-known prefix
+OUT DROP -dest 64:ff9b:1::/48 -log nolog # block NAT64 local-use prefix
+OUT DROP -dest ::ffff:0:0/96 -log nolog # block IPv4-mapped IPv6
+OUT DROP -dest ff00::/8 -log nolog # block IPv6 multicast (ndp: 1 allows neighbour discovery)
 EOF
   fi
 }
@@ -1757,10 +2017,14 @@ print_hardening_summary() {
   if firewall_active && ! grep -qsF "$FW_MARKER" "${FW_DIR}/${CTID}.fw"; then
     fw_state="${EGRESS_POLICY} (RULESET MISSING: ${FW_DIR}/${CTID}.fw)"
   elif firewall_active; then
-    if datacenter_firewall_enabled; then
-      fw_state="${EGRESS_POLICY} (active)"
-    else
+    if ! datacenter_firewall_enabled; then
       fw_state="${EGRESS_POLICY} (pending Datacenter firewall)"
+    elif ! node_firewall_enabled; then
+      fw_state="${EGRESS_POLICY} (node host.fw disabled)"
+    elif ! pve_firewall_service_active; then
+      fw_state="${EGRESS_POLICY} (pve-firewall.service inactive)"
+    else
+      fw_state="${EGRESS_POLICY} (active)"
     fi
   fi
   if [ "$AGENT_HARDEN" = "on" ]; then
@@ -1776,7 +2040,7 @@ print_hardening_summary() {
 # When firewall_active, the host-side PVE ruleset is written BEFORE pct create
 # and net0 carries firewall=1 so there is no unfiltered boot window.
 create_sandbox() {
-  local hookargs=() startargs=() net0_opts golden
+  local hookargs=() startargs=() net0_opts golden mode="${1:-start}"
   validate_hardening_config
   ensure_mac
   configure_firewall
@@ -1785,12 +2049,13 @@ create_sandbox() {
   [ "$HOOK" = "on" ] && hookargs=(--hookscript "$HOOK_VOL_ID")
   golden="$(spawn_mode)"
   if [ -n "$golden" ]; then
-    clone_sandbox "$golden" "${1:-start}" "$net0_opts" "${hookargs[@]}"
+    clone_sandbox "$golden" "$mode" "$net0_opts" "${hookargs[@]}"
     return 0
   fi
   ensure_template
+  assert_firewall_in_place "$mode"
   echo "full build from $TEMPLATE ..."
-  [ "${1:-start}" = "start" ] && startargs=(--start 1)
+  [ "$mode" = "start" ] && startargs=(--start 1)
   pct create "$CTID" "$TEMPLATE" \
     --hostname "$CTHOST" \
     --cores "$CORES" --memory "$RAM_MB" --swap "$SWAP_MB" \
@@ -1869,7 +2134,7 @@ clone_sandbox() {   # $1 = golden CTID, $2 = start|stopped, $3 = net0, "${@:4}" 
   elif [ -n "$size" ] && [ "$DISK_GB" -lt "$size" ]; then
     echo "note: DISK_GB=$DISK_GB is below the golden's ${size}G; a clone cannot shrink, keeping ${size}G" >&2
   fi
-  assert_firewall_in_place
+  assert_firewall_in_place "$mode"
   [ "$mode" = start ] && pct start "$CTID"
   return 0
 }
@@ -1893,12 +2158,27 @@ ct_golden_base() {   # $1 = CTID (default $CTID); echoes the template CTID, if a
   return 0
 }
 
-# Fail closed: never start a sandbox whose host-side ruleset is missing.
-assert_firewall_in_place() {
+# Fail closed: never start a sandbox whose host-side ruleset or host firewall
+# enforcement is missing (set FIREWALL_REQUIRE_HOST=off to allow booting while
+# Datacenter/node/pve-firewall is disabled). Reloads pve-firewall before boot
+# so freshly written rules take effect immediately without the ~10s poll window.
+assert_firewall_in_place() {   # [$1 = start|stopped, default start]
   firewall_active || return 0
-  local fw="${FW_DIR}/${CTID}.fw"
+  local mode="${1:-start}" fw="${FW_DIR}/${CTID}.fw"
   [ -f "$fw" ] && grep -qF "$FW_MARKER" "$fw" \
     || die "firewall: managed ruleset $fw is missing - refusing to start an unfiltered sandbox"
+  [ "$mode" = start ] || return 0
+  if [ "$FIREWALL_REQUIRE_HOST" = on ]; then
+    datacenter_firewall_enabled \
+      || die "firewall: Proxmox Datacenter firewall is disabled (${FW_DIR}/cluster.fw) - refusing to start an unfiltered sandbox (enable Datacenter > Firewall > Options > Firewall: Yes, or set FIREWALL_REQUIRE_HOST=off)"
+    node_firewall_enabled \
+      || die "firewall: Proxmox node firewall is disabled ($(node_host_fw_path)) - refusing to start an unfiltered sandbox (enable host.fw or set FIREWALL_REQUIRE_HOST=off)"
+    pve_firewall_service_active \
+      || die "firewall: pve-firewall.service is inactive - refusing to start an unfiltered sandbox (start pve-firewall.service or set FIREWALL_REQUIRE_HOST=off)"
+  fi
+  if pve_firewall_service_active; then
+    systemctl reload pve-firewall.service >/dev/null 2>&1 || true
+  fi
 }
 
 # Per-session provisioning of a clone (everything else is baked in).
@@ -1938,8 +2218,11 @@ systemctl is-active --quiet ssh' \
 # moving it frees the old golden slot for the next bake.
 cmd_refresh_stub() {
   [ "$MODE" != rebuild ] || return 0
-  exec 9>"$LOCK_FILE"
+  ensure_lock_dir
+  [ ! -L "$LOCK_FILE" ] || die "refusing $LOCK_FILE: a symlink"
+  exec 9<>"$LOCK_FILE"
   flock -n 9 || { echo "refresh: $AGENT is busy - its stub moves at its next park"; return 0; }
+  lock_write_holder refresh-stub
   stub_is_pristine || return 0
   local cur base
   cur="$(golden_current)"
@@ -1955,8 +2238,11 @@ cmd_refresh_stub() {
 clobber_disk() {
   [ "$CLOBBER" = "off" ] && return 0
   guard_ct   # ownership interlock: never wipe a CT that is not ours
-  local line volid dev
-  line="$(ct_conf "$CTID" | awk '/^rootfs:/')" || true
+  local cfg line volid dev
+  cfg="$(ct_conf "$CTID")" || return 0
+  # templates have read-only base volumes; never discard them
+  ! grep -q '^template: 1$' <<<"$cfg" || return 0
+  line="$(awk '/^rootfs:/' <<<"$cfg")" || true
   volid="$(echo "$line" | cut -d' ' -f2 | cut -d, -f1)"
   [ -n "$volid" ] || { echo "clobber: no rootfs volid found, skipping"; return 0; }
   dev="$(volid_dev "$volid" || true)"
@@ -1977,12 +2263,11 @@ clobber_disk() {
   fi
 }
 
-# Stop-then-park: clobber the disk, destroy the CT, recreate a pristine
-# stopped stub (Start-able in the GUI, hook attached).
+# Stop-then-park: stop, clobber the disk (inside destroy_sandbox), destroy the
+# CT, and recreate a pristine stopped stub (Start-able in the GUI, hook attached).
 park_sandbox() {
   guard_ct
   ct_running && pct stop "$CTID"
-  clobber_disk
   destroy_sandbox
   shared_setup
   create_sandbox stopped
@@ -2023,8 +2308,11 @@ schedule_park() {
 # INTERNAL: body of $PARK_UNIT (run by systemd, outside any PVE task, with
 # no shell environment: settings come from the config files, as in hooks).
 cmd_park_deferred() {
-  exec 9>"$LOCK_FILE"
+  ensure_lock_dir
+  [ ! -L "$LOCK_FILE" ] || die "refusing $LOCK_FILE: a symlink"
+  exec 9<>"$LOCK_FILE"
   flock -w 600 9 || die "park: timed out waiting for the $AGENT serial lock"
+  lock_write_holder park
   local waited=0
   while systemctl is-active --quiet "pve-container@${CTID}" 2>/dev/null; do
     [ "$waited" -lt 180 ] || die "park: CT $CTID still not fully stopped after 3 minutes. On the host, run: $0 down $AGENT"
@@ -2201,7 +2489,11 @@ provision_and_report() {
 
   # user hooks (deterministic per-use extras), if present
   for hook in "${PROVISION_HOOKS[@]}"; do
-    [ -f "$hook" ] || continue
+    [ -e "$hook" ] || [ -L "$hook" ] || continue
+    [ ! -L "$hook" ] || die "refusing user provisioning hook $hook: a symlink"
+    [ -f "$hook" ] || die "refusing user provisioning hook $hook: not a regular file"
+    require_root_safe "$hook"
+    require_root_safe "$(dirname "$hook")"
     echo "running user provisioning hook $hook ..."
     ct_push_file "$hook" /root/provision.sh 700
     ct_run bash /root/provision.sh
@@ -2349,24 +2641,49 @@ printf '[Service]\nExecStartPre=\nExecStartPre=/usr/bin/ssh-keygen -A\nExecStart
   > /etc/systemd/system/ssh.service.d/10-ai-sandbox-hostkeys.conf
 : > /etc/machine-id
 rm -f /var/lib/dbus/machine-id
+rm -f /var/lib/systemd/random-seed /var/lib/dhcp/* /var/lib/dhclient/*
 rm -f /root/.ssh/authorized_keys /root/provision-base.sh /root/.bash_history
 apt-get clean
-rm -rf /tmp/* /var/tmp/* /root/.cache
+find /tmp /var/tmp -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+# Preserve /root/.cache/copilot (~360 MB Copilot CLI runtime baked during verify)
+if [ -d /root/.cache ]; then
+  find /root/.cache -mindepth 1 -maxdepth 1 ! -name copilot -exec rm -rf -- {} +
+fi
 journalctl --rotate --vacuum-time=1s >/dev/null 2>&1 || true
 EOF
 }
 
-# Fail closed if any agent's credential is in the image. Nothing injects
-# credentials during a bake; this proves it rather than assuming it.
+# Fail closed if any agent's credential (or common secret/SSH key file or
+# symlink) is present in the image, or if the check itself fails to run.
 golden_leak_check() {
-  local a p leaks=""
-  for a in "${BAKE_AGENT_LIST[@]}"; do
+  local a p out rc=0
+  local -a specs=()
+  for a in $(list_profiles); do
+    declare -F "profile_${a}_credential_paths" >/dev/null || continue
     while IFS= read -r p; do
-      [ -n "$p" ] || continue
-      ct_run test -e "$p" && leaks="${leaks}  $a: $p"$'\n'
+      [ -n "$p" ] && specs+=("${a}:${p}")
     done < <("profile_${a}_credential_paths")
   done
-  [ -z "$leaks" ] || die "bake: credential path(s) present in the golden image - refusing to template it:"$'\n'"${leaks}CT $CTID is left stopped for inspection; the current golden is unchanged"
+  for p in /root/.netrc /root/.git-credentials /root/.npmrc /root/.ssh/authorized_keys; do
+    specs+=("common:${p}")
+  done
+  out="$(ct_run bash -c '
+    # ai-sandbox-leak-check
+    shopt -s nullglob
+    for spec in "$@"; do
+      a="${spec%%:*}"; p="${spec#*:}"
+      if [ -e "$p" ] || [ -L "$p" ]; then
+        printf "  %s: %s\n" "$a" "$p"
+      fi
+    done
+    for g in /root/.ssh/id_* /etc/ssh/ssh_host_*; do
+      if [ -e "$g" ] || [ -L "$g" ]; then
+        printf "  common: %s\n" "$g"
+      fi
+    done
+  ' bash "${specs[@]}")" || rc=$?
+  [ "$rc" -eq 0 ] || die "bake: credential leak check failed (exit $rc) - refusing to template CT $CTID"
+  [ -z "$out" ] || die "bake: credential path(s) present in the golden image - refusing to template it:"$'\n'"${out}"$'\n'"CT $CTID is left stopped for inspection; the current golden is unchanged"
 }
 
 report_bake_failure() {
@@ -2379,9 +2696,9 @@ report_bake_failure() {
 }
 
 cmd_bake() {
-  self_check bake
   [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
-  lock_or_die
+  self_check bake
+  lock_or_die bake
   validate_hardening_config
   golden_storage_ok
   local prev a v stamp tmp
@@ -2392,6 +2709,7 @@ cmd_bake() {
   echo "baking golden template in CT $CTID for: ${BAKE_AGENT_LIST[*]} (from $TEMPLATE) ..."
   trap report_bake_failure EXIT
   configure_firewall
+  assert_firewall_in_place start
   local net0="name=eth0,bridge=${BRIDGE},ip=dhcp"
   firewall_active && net0="${net0},firewall=1"
   pct create "$CTID" "$TEMPLATE" \
@@ -2462,10 +2780,18 @@ timer_schedule_ok() {   # $1 = OnCalendar expression; reject anything that could
 }
 
 timer_unit_write() {   # $1 = path, stdin = content; never overwrite a unit we did not write
-  if [ -f "$1" ] && ! grep -qF "$UNIT_MARKER" "$1"; then
-    die "refusing to overwrite $1: not written by this script"
+  local dest="$1" tmp
+  [ ! -L "$dest" ] || die "refusing to overwrite $dest: a symlink"
+  if [ -f "$dest" ] && ! grep -qF "$UNIT_MARKER" "$dest"; then
+    die "refusing to overwrite $dest: not written by this script"
   fi
-  cat > "$1"
+  tmp="$(mktemp "$(dirname "$dest")/.ai-sandbox-unit.XXXXXX")"
+  if ! cat > "$tmp"; then
+    rm -f "$tmp"
+    die "failed to write unit $dest"
+  fi
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$dest"
 }
 
 cmd_timer() {   # $1 = on | off | (empty: show)
@@ -2561,9 +2887,9 @@ print_golden_summary() {   # one line per golden slot that exists, for `status`
 
 # --------------------------- subcommands ------------------------------------
 cmd_up() {
-  self_check up "$AGENT"
   [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
-  lock_or_die
+  self_check up "$AGENT"
+  lock_or_die up
   validate_hardening_config
   # AUTO REBUILD: never resume — tear down any prior sandbox first
   destroy_sandbox
@@ -2594,7 +2920,7 @@ cmd_up() {
 
 cmd_down() {
   [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
-  lock_or_die
+  lock_or_die down
   guard_ct
   validate_hardening_config
   work_guard down || die "work guard: refusing to park CT $CTID"
@@ -2605,7 +2931,7 @@ cmd_down() {
 
 cmd_purge() {
   [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
-  lock_or_die
+  lock_or_die purge
   guard_ct
   work_guard purge || die "work guard: refusing to purge CT $CTID"
   ct_running && pct stop "$CTID"
@@ -2624,7 +2950,7 @@ cmd_purge() {
 # desktop — delete the export dir after fetching the tarball.
 cmd_export() {
   [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
-  lock_or_die
+  lock_or_die export
   ct_running || die "sandbox not running; run 'up' first (export embeds the current IP)"
   guard_ct
   [ -n "$SSH_KEY_FILE" ] || die "export needs the managed keypair; SSH_PUBKEY-override keys live outside this script"
@@ -2810,6 +3136,7 @@ cmd_hook() {
       stub_is_pristine || die "pre-start: CT $CTID is not a fresh stub (it has booted since it was built, or was not parked by 'down' / GUI Stop). GUI Start cannot rebuild it, because Proxmox holds the CT's lock during Start. On the host, run: $0 up $AGENT"
       stub_firewall_consistent || die "pre-start: firewall settings changed since CT $CTID was parked (FIREWALL=$FIREWALL, EGRESS_POLICY=$EGRESS_POLICY). On the host, run: $0 up $AGENT"
       configure_firewall   # refresh the host-side ruleset (a file under /etc/pve/firewall, not the CT config)
+      assert_firewall_in_place start
       clear_stub_marker    # booting now: from here on this is a used disk
       clear_provisioned
       echo "pre-start: CT $CTID is a fresh, never-booted stub - starting it"
@@ -2858,10 +3185,14 @@ cmd_status() {
   if [ -f "$fw_file" ]; then
     local pol
     pol="$(sed -n 's/.*EGRESS_POLICY=\([^)]*\)).*/\1/p' "$fw_file" | head -n 1)"
-    if datacenter_firewall_enabled; then
-      fw_info="${pol:-custom} (enforced)"
-    else
+    if ! datacenter_firewall_enabled; then
       fw_info="${pol:-custom} (Datacenter firewall OFF)"
+    elif ! node_firewall_enabled; then
+      fw_info="${pol:-custom} (node host.fw OFF)"
+    elif ! pve_firewall_service_active; then
+      fw_info="${pol:-custom} (pve-firewall.service inactive)"
+    else
+      fw_info="${pol:-custom} (enforced)"
     fi
   fi
   if ! ct_exists; then echo "$AGENT: no sandbox (CT $CTID absent)"; exit 0; fi
@@ -2869,7 +3200,7 @@ cmd_status() {
     local prov
     if is_provisioned; then
       prov="provisioned"
-    elif ! flock -n "$LOCK_FILE" true 2>/dev/null; then
+    elif [ -f "$LOCK_FILE" ] && ! flock -n "$LOCK_FILE" true 2>/dev/null; then
       prov="provisioning in progress"
     else
       prov="NOT provisioned (see the Start task log, or run '$0 up $AGENT')"
@@ -2984,19 +3315,23 @@ cmd_sshinfo() {
 # no-op is quiet.
 cmd_update() {
   [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
-  local self tmp bak repo
+  local self self_dir tmp bak repo
   if repo="$(script_git_checkout)"; then
     die "this copy lives in the git checkout at $repo - update it with: git -C $repo pull"
   fi
   self="$(readlink -f "$0")"
-  tmp="$(mktemp)" || die "mktemp failed"
-  fetch_current_script "$tmp" 60 || die "could not fetch/validate $RAW_URL"
+  self_dir="$(dirname "$self")"
+  tmp="$(mktemp "${self_dir}/.ai-sandbox.update.XXXXXX")" || die "mktemp failed"
+  if ! fetch_current_script "$tmp" 60; then
+    rm -f "$tmp"
+    die "could not fetch/validate $RAW_URL"
+  fi
   if cmp -s "$self" "$tmp"; then
     rm -f "$tmp"
     echo "script already current: $self"
     return 0
   fi
-  bak="$(install_current_script "$tmp")"
+  bak="$(install_current_script "$tmp")" || { rm -f "$tmp"; exit 1; }
   echo "updated $self from main (previous copy: $bak)"
 }
 
@@ -3011,10 +3346,10 @@ case "$cmd" in
   ssh)    # ssh <agent> [command...]; the agent may come from AGENT= instead
     if [ $# -gt 0 ] && profile_exists "$1"; then select_agent "$1"; shift
     else select_agent ""; fi ;;
-  status) if [ -n "${1:-${AGENT:-}}" ]; then select_agent "${1:-}"; else load_config_file "${STATE_DIR}/config.env"; fi ;;
+  status) if [ -n "${1:-${AGENT:-}}" ]; then select_agent "${1:-}"; else load_config_file "${STATE_DIR}/config.env"; resolve_lock_paths; fi ;;
   bake)   select_golden ;;
   refresh-stub) select_agent "${1:-}" ;;
-  timer|update) load_config_file "${STATE_DIR}/config.env" ;;
+  timer|update) load_config_file "${STATE_DIR}/config.env"; resolve_lock_paths ;;
   park-deferred)   # <agent> <vmid>: the vmid wins over config, as in hooks
     [[ "${2:-}" =~ ^[0-9]+$ ]] || die "park-deferred: usage: $0 park-deferred <agent> <vmid>"
     CTID="$2"; select_agent "${1:-}" ;;

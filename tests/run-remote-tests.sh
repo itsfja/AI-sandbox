@@ -291,10 +291,17 @@ printf 'SECRETS_FILE=relative/x.env\n' > "$T/state/claude/config.env"
 out="$(R "secret claude ANTHROPIC_API_KEY" "sk-x-value" 2>&1)"; rc=$?
 check_sh "a SECRETS_FILE that is not a plain absolute path is refused" '[ $rc -ne 0 ] && grep -q "not a plain absolute path" <<<"$out"'
 rm -f "$T/state/claude/config.env"
-printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\ncustom\n-----END OPENSSH PRIVATE KEY-----\n' > "$T/custom/key"
-printf 'SSH_KEY_FILE=%s/custom/key\n' "$T" > "$T/state/config.env"; chmod 600 "$T/state/config.env"
+mkdir -p "$T/state/custom"
+printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\ncustom\n-----END OPENSSH PRIVATE KEY-----\n' > "$T/state/custom/key"
+chmod 600 "$T/state/custom/key"
+printf 'SSH_KEY_FILE=%s/state/custom/key\n' "$T" > "$T/state/config.env"; chmod 600 "$T/state/config.env"
 out="$(R "key claude" 2>&1)"; rc=$?
-check_sh "key returns SSH_KEY_FILE from config.env" '[ $rc -eq 0 ] && grep -q custom <<<"$out"'
+check_sh "key returns SSH_KEY_FILE from config.env when inside STATE_DIR" '[ $rc -eq 0 ] && grep -q custom <<<"$out"'
+printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\noutside\n-----END OPENSSH PRIVATE KEY-----\n' > "$T/custom/outside-key"
+chmod 600 "$T/custom/outside-key"
+printf 'SSH_KEY_FILE=%s/custom/outside-key\n' "$T" > "$T/state/config.env"
+out="$(R "key claude" 2>&1)"; rc=$?
+check_sh "key refuses SSH_KEY_FILE outside STATE_DIR (#80)" '[ $rc -ne 0 ] && grep -q "must stay inside" <<<"$out"'
 printf 'SSH_PUBKEY=/root/.ssh/id_ed25519.pub\n' > "$T/state/config.env"
 out="$(R "key claude" 2>&1)"; rc=$?
 check_sh "key refuses under SSH_PUBKEY (no managed key to hand out)" '[ $rc -ne 0 ] && grep -q "sets SSH_PUBKEY" <<<"$out"'
@@ -488,6 +495,61 @@ EOF
   out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" ssh claude 2>&1)"; rc=$?
   check_sh "desktop ssh with zero extra args works cleanly under set -u (#76)" '[ $rc -eq 0 ] && grep -q -- "-- ai-sandbox-claude$" "$T/dssh.log"'
 fi
+
+echo "== wave 6: remote dispatcher hardening (#80)"
+fresh
+mkdir -p "$T/state/claude" "$T/state/ssh"
+printf 'REMOTE_PROFILES=off\n' > "$T/state/config.env"; chmod 0002 "$T/state/config.env"
+out="$(R "key claude" 2>&1)"; rc=$?
+check_sh "config_value refuses single-digit octal mode 0002 (#80)" '[ $rc -ne 0 ] && grep -q "group/other-writable" <<<"$out"'
+chmod 600 "$T/state/config.env"
+ln -s "$T/state/config.env" "$T/state/claude/config.env"
+out="$(R "key claude" 2>&1)"; rc=$?
+check_sh "config_value refuses symlinked config.env (#80)" '[ $rc -ne 0 ] && grep -q "a symlink" <<<"$out"'
+rm -f "$T/state/claude/config.env" "$T/state/config.env"
+
+ln -s /etc/hosts "$T/state/ssh/ai-sandbox"
+out="$(R "key claude" 2>&1)"; rc=$?
+check_sh "remote_key refuses symlinked private key (#80)" '[ $rc -ne 0 ] && grep -q "a symlink" <<<"$out"'
+rm -f "$T/state/ssh/ai-sandbox"
+
+ln -s "$T/target.env" "$T/state/claude/secrets.env"
+out="$(R "secret claude ANTHROPIC_API_KEY" "sk-test-valid" 2>&1)"; rc=$?
+check_sh "remote_secret refuses symlinked secrets.env (#80)" '[ $rc -ne 0 ] && grep -q "a symlink" <<<"$out"'
+rm -f "$T/state/claude/secrets.env"
+
+printf 'SECRETS_FILE=%s/state/../escape.env\n' "$T" > "$T/state/claude/config.env"; chmod 600 "$T/state/claude/config.env"
+out="$(R "secret claude ANTHROPIC_API_KEY" "sk-test-valid" 2>&1)"; rc=$?
+check_sh "remote_secret refuses .. traversal in SECRETS_FILE (#80)" '[ $rc -ne 0 ] && grep -q "not a plain absolute path" <<<"$out"'
+rm -f "$T/state/claude/config.env"
+
+big="$(python3 -c 'print("a" * 5000)')"
+out="$(R "secret claude ANTHROPIC_API_KEY" "$big" 2>&1)"; rc=$?
+check_sh "remote_secret rejects oversized value via bounded read (#80)" '[ $rc -ne 0 ] && grep -q "longer than 4096 bytes" <<<"$out"'
+
+python3 -c 'print("\n".join(f"K{i}=" + "x"*1000 for i in range(66)))' > "$T/state/claude/secrets.env"
+chmod 600 "$T/state/claude/secrets.env"
+out="$(R "secret claude ANTHROPIC_API_KEY" "sk-test-valid" 2>&1)"; rc=$?
+check_sh "remote_secret caps total secrets.env size (#80)" '[ $rc -ne 0 ] && grep -q "would exceed 65536 bytes" <<<"$out"'
+rm -f "$T/state/claude/secrets.env"
+
+printf 'restrict,pty,command="evil; /root/ai-sandbox-remote.sh --remote" %s ai-sandbox-remote\n' "${K% *}" > "$T/home/.ssh/authorized_keys"
+out="$(L list-keys 2>&1)"
+check_sh "restricted_re rejects command prefix before ai-sandbox-remote.sh (#80)" '[ "$out" = "(no restricted keys)" ]'
+out="$(L install-key <<<"$K" 2>&1)"; rc=$?
+check_sh "install-key refuses key with injected command prefix (#80)" '[ $rc -ne 0 ] && grep -q "other access" <<<"$out"'
+
+fresh_root
+out="$(IS "$T/copy.sh" "$T/root/../copy.sh" 2>&1)"; rc=$?
+check_sh "install-script rejects .. traversal in target path (#80)" '[ $rc -ne 0 ] && grep -q "invalid path" <<<"$out"'
+chmod 666 "$T/copy.sh"
+out="$(IS "$T/copy.sh" "" 2>&1)"; rc=$?
+check_sh "install-script refuses world-writable copy (#80)" '[ $rc -ne 0 ] && grep -q "group/other-writable" <<<"$out"'
+chmod 644 "$T/copy.sh"
+make_clone badclone
+chmod 666 "$T/root/badclone/ai-sandbox.sh"
+out="$(IS "$T/copy.sh" "" 2>&1)"; rc=$?
+check_sh "install-script ignores world-writable git clone (#80)" '[ $rc -eq 0 ] && [ ! -L "$T/root/ai-sandbox.sh" ] && grep -q fresh-copy "$T/root/ai-sandbox.sh"'
 
 echo
 echo "passed: $pass  failed: $fail"
