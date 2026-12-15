@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Mock ip, the host's own view of an address:
+#   ip route get <ip>                "local ..." when $MOCK_T/hostips lists it
+#   ip neigh show to <ip> dev <br>   what $MOCK_T/neigh holds for it, one
+#                                    "<ip> <br> <mac> <STATE>" per line
+T="${MOCK_T:?}"
+echo "ip $*" >> "$T/calls.log"
+case "$1 $2" in
+  "route get")
+    if grep -qxF -- "$3" "$T/hostips" 2>/dev/null; then echo "local $3 dev lo src $3 uid 0"
+    else echo "$3 dev vmbr0 src 192.168.3.2 uid 0"; fi ;;
+  "neigh show")
+    awk -v ip="$4" -v br="$6" '$1 == ip && $2 == br {print $1, "lladdr", $3, $4}' "$T/neigh" 2>/dev/null ;;
+  *) echo "mock ip: unhandled $*" >&2; exit 3 ;;
+esac
+exit 0

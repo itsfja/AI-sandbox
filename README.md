@@ -93,7 +93,9 @@ For day-to-day commands on one page, see [cheatsheet.md](cheatsheet.md).
   a running sandbox is scanned for git repos, whoever owns them, with
   uncommitted changes, meaningful new files, or unpushed commits (tool
   caches under `node_modules`, `.cache` or `.tmp` are skipped; a repo git
-  cannot read counts as work). Findings abort the teardown
+  cannot read, or whose commits it cannot count, counts as work). In a home
+  directory under `/home`, git runs as that directory's owner, not as root.
+  Findings abort the teardown
   (interactive default-No; fail-closed when unattended) unless
   `FORCE=1`, and an approved teardown is rescue-archived with `vzdump`
   first.
@@ -210,8 +212,10 @@ the message above them and check [Troubleshooting](#troubleshooting).
 /root/ai-sandbox.sh ssh mistral
 ```
 
-That is shorthand for `ssh -i /root/.ai-sandbox/ssh/ai-sandbox root@<ip>`;
-add a command to run just that (`/root/ai-sandbox.sh ssh mistral vibe --version`).
+That is shorthand for `ssh -i /root/.ai-sandbox/ssh/ai-sandbox root@<ip>`,
+except that it first reads the sandbox's SSH host key from inside the
+container, and connects to nothing that answers with another key. Add a
+command to run just that (`/root/ai-sandbox.sh ssh mistral vibe --version`).
 There is no root password: a plain `ssh root@<ip>` without the key asks
 for one and never gets in. Then start the agent (`vibe` for Mistral).
 Other doors in:
@@ -1187,9 +1191,9 @@ References: [Vibe Work Connectors](https://docs.mistral.ai/vibe/work/connectors)
 | `purge <agent>` | destroy completely — no stub, gone from the tree |
 | `reset <agent>` | `down` then `up` — fresh rebuild mid-work |
 | `status [agent]` | one agent's CTID, state, provisioned or not, IP and firewall; every ai-sandbox CT when no agent is given |
-| `ip <agent>` | the current IP (empty if not running) |
+| `ip <agent>` | the current IP (empty if not running, or if the address it reports is another machine's; a warning says so) |
 | `sshinfo <agent>` | the IP, the SSH host key read from inside the CT, and the sandbox's public key, for desktop scripts that pin the host key |
-| `ssh <agent> [command]` | ssh in with the managed key (or run one command) |
+| `ssh <agent> [command]` | ssh in with the managed key (or run one command); only the host key read from inside the CT is accepted |
 | `shell <agent>` | root shell inside the CT (`pct enter`) |
 | `export <agent>` | desktop bundle (keypair copy + ssh-config + per-OS instructions) |
 | `agents` | list the agent profiles and their default CTIDs |
@@ -1294,6 +1298,13 @@ PVE hookscript.)
 - `ssh ai-sandbox-<agent>` connects to nothing after a rebuild — the IP
   went stale (DHCP). Re-run `export`, use `vscode-connect`, or set a DHCP
   reservation for the agent's MAC.
+- `warning: CT <id> reports <ip>, but on vmbr0 that address answers from
+  <mac>, not from the sandbox` — another machine on your network has that
+  address, or the sandbox claims one that is not its own. The script does
+  not log in there. Try again after ten seconds, in case the address has
+  only just moved to the sandbox; if the warning stays, look for a second
+  machine with that address (a DHCP reservation per agent avoids it), or
+  rebuild with `up <agent>`.
 - GUI Start shows `OK` but the sandbox is not usable (no ssh line,
   `vibe: command not found` inside) — post-start found no IP or
   provisioning failed, and Proxmox marks the Start task `OK` whatever the
