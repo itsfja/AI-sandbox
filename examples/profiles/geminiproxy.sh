@@ -888,12 +888,17 @@ After=network.target
 
 [Service]
 Type=simple
+User=_geminiproxy
+Group=_geminiproxy
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=/etc/ai-sandbox-gemini-proxy/upstream.env
 ExecStart=/usr/bin/env node /usr/local/lib/ai-sandbox/gemini-openai-proxy.mjs
 Restart=on-failure
 RestartSec=1
 NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
 MemoryMax=512M
 TasksMax=64
 
@@ -917,6 +922,10 @@ EOF
   ct_run bash -c '
     set -euo pipefail
     port="$1"
+    id -u _geminiproxy >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin _geminiproxy
+    chown -R _geminiproxy:_geminiproxy /etc/ai-sandbox-gemini-proxy
+    chmod 700 /etc/ai-sandbox-gemini-proxy
+    chmod 600 /etc/ai-sandbox-gemini-proxy/upstream.env
     touch /etc/environment
     grep -v "^GOOGLE_GEMINI_BASE_URL=" /etc/environment > /etc/environment.tmp || true
     printf "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:%s\n" "$port" >> /etc/environment.tmp

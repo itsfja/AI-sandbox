@@ -58,11 +58,7 @@ EOS
       exit 0 ;;
   esac
 done
-# not DeepSeek: hand over to the first real curl on PATH
-self="$(readlink -f "$0")"
-IFS=: read -ra dirs <<<"$PATH"
-for d in "${dirs[@]}"; do
-  [ -x "$d/curl" ] && [ "$(readlink -f "$d/curl")" != "$self" ] && exec "$d/curl" "$@"
-done
-echo "mock curl: no real curl on PATH" >&2
-exit 127
+# Never fall through to live system curl during dry-run tests: unmocked URLs
+# fail closed so tests stay hermetically offline.
+echo "mock curl: refusing unmocked request ($*)" >&2
+exit 22

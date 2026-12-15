@@ -511,6 +511,102 @@ try {
     assert.equal(r.status, 502);
   });
 
+  await test('malformed JSON body returns 400 and keeps proxy healthy (#84)', async () => {
+    const r = await fetch(`${baseUrl}/v1beta/models/deepseek-v4-pro:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': PROXY_TOKEN },
+      body: '{not valid json',
+    });
+    assert.equal(r.status, 400);
+    const h = await fetch(`${baseUrl}/healthz`);
+    assert.equal(h.status, 200);
+  });
+
+  await test('oversized upstream SSE line (>4 MB) fails cleanly without crashing proxy (#84)', async () => {
+    upstreamHandler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      const big = 'x'.repeat(4 * 1024 * 1024 + 1024);
+      res.write(`data: ${big}\n\n`);
+      res.end();
+    };
+    const r = await fetch(`${baseUrl}/v1beta/models/deepseek-v4-pro:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': PROXY_TOKEN },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'big sse' }] }] }),
+    });
+    assert.equal(r.status, 200);
+    const body = await r.text();
+    assert.match(body, /Upstream SSE line too large/);
+    const h = await fetch(`${baseUrl}/healthz`);
+    assert.equal(h.status, 200);
+  });
+
+  await test('upstream stream exceeding MAX_TOOL_CALLS (128) emits error event without crashing proxy (#84)', async () => {
+    upstreamHandler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      for (let i = 0; i <= 130; i++) {
+        res.write(`data: ${JSON.stringify({
+          model: 'deepseek-v4-pro',
+          choices: [{ delta: { tool_calls: [{ index: i, id: `call_${i}`, function: { name: 't', arguments: '{}' } }] } }],
+        })}\n\n`);
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+    };
+    const r = await fetch(`${baseUrl}/v1beta/models/deepseek-v4-pro:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': PROXY_TOKEN },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'many tools' }] }] }),
+    });
+    assert.equal(r.status, 200);
+    const body = await r.text();
+    assert.match(body, /Too many tool calls/);
+    const h = await fetch(`${baseUrl}/healthz`);
+    assert.equal(h.status, 200);
+  });
+
+  await test('non-image inlineData mimeType falls back safely to text marker (#84)', async () => {
+    upstreamHandler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      }));
+    };
+    const r = await fetch(`${baseUrl}/v1beta/models/deepseek-v4-pro:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': PROXY_TOKEN },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'application/pdf', data: 'JVBERi0=' } }] }],
+      }),
+    });
+    assert.equal(r.status, 200);
+    assert.match(String(lastUpstreamReq.body.messages[0].content), /application\/pdf/);
+  });
+
+  await test('client disconnect mid-stream aborts cleanly and keeps proxy healthy (#84)', async () => {
+    let upstreamClosed = false;
+    upstreamHandler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      res.write(`data: ${JSON.stringify({ model: 'deepseek-v4-pro', choices: [{ delta: { content: 'chunk1' } }] })}\n\n`);
+      res.on('close', () => { upstreamClosed = true; });
+    };
+    const ac = new AbortController();
+    const r = await fetch(`${baseUrl}/v1beta/models/deepseek-v4-pro:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': PROXY_TOKEN },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'stream' }] }] }),
+      signal: ac.signal,
+    });
+    const reader = r.body.getReader();
+    const first = await reader.read();
+    assert.equal(first.done, false);
+    ac.abort();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(upstreamClosed, true);
+    const h = await fetch(`${baseUrl}/healthz`);
+    assert.equal(h.status, 200);
+  });
+
   await test('empty PROXY_TOKEN fails closed on startup (#78)', async () => {
     const failPort = await getFreePort();
     const exitCode = await new Promise((resolve) => {

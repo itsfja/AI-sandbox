@@ -49,7 +49,6 @@ SCRIPT_DIR="$(resolve_self "$0")"
 CFG_DIR="${HOME}/.ai-sandbox"
 CFG_FILE="${CFG_DIR}/desktop.env"
 SSH_DIR="${HOME}/.ssh"
-SANDBOX_KEY="${SSH_DIR}/ai-sandbox"
 SSH_CONFIG="${SSH_DIR}/config"
 
 die()  { echo "ai-sandbox: $*" >&2; exit 1; }
@@ -209,8 +208,8 @@ uri_encode_path() {   # $1 = POSIX path; percent-encode URI-breaking characters
 # so an earlier Host * cannot override host-key pinning) and in
 # ~/.ssh/ai-sandbox-<agent>.known_hosts. Prints the alias on stdout.
 update_sandbox_entry() {   # $1 = agent, [$2 = soft]
-  local agent="$1" soft="${2:-}" alias="ai-sandbox-$1" info ip hostkey userkey
-  local fetch=0 have_blob want_blob key known_hosts begin end tmp rest errf
+  local agent="$1" soft="${2:-}" alias="ai-sandbox-$1" info ip hostkey userkey ssh_user keyscope
+  local fetch=0 have_blob want_blob key key_name key_path known_hosts begin end tmp rest errf
   local hostkey_re='^ssh-ed25519 [A-Za-z0-9+/]+=*$'
   errf="$(umask 077 && mktemp)"
   if ! info="$(pve_ssh "sshinfo $agent" 2>"$errf")"; then
@@ -223,18 +222,35 @@ update_sandbox_entry() {   # $1 = agent, [$2 = soft]
   ip="$(sed -n 's/^ip=//p' <<<"$info" | head -n 1)"
   hostkey="$(sed -n 's/^hostkey=//p' <<<"$info" | head -n 1)"
   userkey="$(sed -n 's/^userkey=//p' <<<"$info" | head -n 1)"
+  ssh_user="$(sed -n 's/^user=//p' <<<"$info" | head -n 1)"
+  keyscope="$(sed -n 's/^keyscope=//p' <<<"$info" | head -n 1)"
   if [ -z "$ip" ] || ! [[ "$ip" =~ ^[0-9A-Fa-f:.]+$ ]] || ! [[ "$hostkey" =~ $hostkey_re ]]; then
     [ "$soft" = soft ] && return 1
     die "unexpected sshinfo for $agent (is the sandbox running?)"
   fi
+  if [ -n "$ssh_user" ] && ! [[ "$ssh_user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    [ "$soft" = soft ] && return 1
+    die "invalid SSH user in sshinfo for $agent: $ssh_user"
+  fi
+  if [ -n "$keyscope" ] && ! [[ "$keyscope" =~ ^(shared|per-agent)$ ]]; then
+    [ "$soft" = soft ] && return 1
+    die "invalid SSH keyscope in sshinfo for $agent: $keyscope"
+  fi
+  : "${ssh_user:=root}"
+  if [ "$keyscope" = per-agent ]; then
+    key_name="ai-sandbox-${agent}"
+  else
+    key_name="ai-sandbox"
+  fi
+  key_path="${SSH_DIR}/${key_name}"
   install -d -m 700 "$SSH_DIR"
-  if [ ! -f "$SANDBOX_KEY" ]; then
+  if [ ! -f "$key_path" ]; then
     fetch=1
   elif [ -n "$userkey" ]; then
-    have_blob="$(key_blob_of_file "$SANDBOX_KEY")"
+    have_blob="$(key_blob_of_file "$key_path")"
     want_blob="$(awk '{print $2}' <<<"$userkey")"
     if [ "$have_blob" != "$want_blob" ]; then
-      note "the sandbox key at $SANDBOX_KEY does not match the host's any more; fetching the current one" >&2
+      note "the sandbox key at $key_path does not match the host's any more; fetching the current one" >&2
       fetch=1
     fi
   fi
@@ -252,8 +268,8 @@ update_sandbox_entry() {   # $1 = agent, [$2 = soft]
     tmp="$(umask 077 && mktemp "${SSH_DIR}/.ai-sandbox-key.XXXXXX")"
     printf '%s\n' "$key" > "$tmp"
     chmod 600 "$tmp"
-    mv -f "$tmp" "$SANDBOX_KEY"
-    note "sandbox key saved at $SANDBOX_KEY (rebuilds reuse it)" >&2
+    mv -f "$tmp" "$key_path"
+    note "sandbox key saved at $key_path (rebuilds reuse it)" >&2
   fi
   known_hosts="${SSH_DIR}/${alias}.known_hosts"
   tmp="$(umask 077 && mktemp "${SSH_DIR}/.known_hosts.XXXXXX")"
@@ -290,8 +306,8 @@ update_sandbox_entry() {   # $1 = agent, [$2 = soft]
     echo "$begin"
     echo "Host $alias"
     echo "    HostName $ip"
-    echo "    User root"
-    echo "    IdentityFile ~/.ssh/ai-sandbox"
+    echo "    User $ssh_user"
+    echo "    IdentityFile ~/.ssh/${key_name}"
     echo "    IdentitiesOnly yes"
     echo "    HostKeyAlias $alias"
     echo "    UserKnownHostsFile ~/.ssh/${alias}.known_hosts"

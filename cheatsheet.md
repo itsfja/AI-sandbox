@@ -4,12 +4,22 @@ One page for day-to-day use from a Windows (`ai-sandbox.ps1`) or Linux/macOS
 (`ai-sandbox-desktop.sh`, with `--code` / `--name` flags) desktop. The
 [README](README.md) has the details.
 
-## Every day (PowerShell, in your clone of this repo)
+## Every day (in your clone of this repo)
+
+**Windows (PowerShell):**
 
 ```powershell
 cd $HOME\AI-sandbox
 .\ai-sandbox.ps1 up deepseek -Code      # fresh sandbox, VS Code opens inside it
 .\ai-sandbox.ps1 down deepseek          # wipe it when you're done
+```
+
+**Linux / macOS (Bash):**
+
+```bash
+cd ~/AI-sandbox
+./ai-sandbox-desktop.sh up deepseek --code
+./ai-sandbox-desktop.sh down deepseek
 ```
 
 - **Push your work before `down`.** Every sandbox starts clean and `down`
@@ -18,20 +28,21 @@ cd $HOME\AI-sandbox
   **Claude Code**, the ✱ icon; mistral and vibedeepseek: **Mistral Vibe**).
   Close any other agent's panel that asks you to sign in.
 - **After a rebuild from the Proxmox GUI**, run
-  `.\ai-sandbox.ps1 connect <agent>` before reopening VS Code from its recent
-  list. Every rebuild has a new SSH host key, which `connect` pins; until
-  then VS Code says `Host key verification failed`.
+  `.\ai-sandbox.ps1 connect <agent>` (or `./ai-sandbox-desktop.sh connect <agent>`)
+  before reopening VS Code from its recent list. Every rebuild has a new SSH
+  host key, which `connect` pins; until then VS Code says
+  `Host key verification failed`.
 
-| Command | Does |
-| --- | --- |
-| `.\ai-sandbox.ps1 agents` | list the agents |
-| `.\ai-sandbox.ps1 status [agent]` | one sandbox, or all of them |
-| `.\ai-sandbox.ps1 up <agent> [-Code]` | build a fresh sandbox (and open VS Code) |
-| `.\ai-sandbox.ps1 connect <agent> [folder]` | VS Code into a running sandbox |
-| `.\ai-sandbox.ps1 ssh <agent> [cmd...]` | terminal (or command) into a running sandbox |
-| `.\ai-sandbox.ps1 reset <agent> [-Code]` | `down` then `up`: start over mid-work |
-| `.\ai-sandbox.ps1 down <agent>` | wipe it |
-| `.\ai-sandbox.ps1 secret <agent>` | set or change the agent's API key (pasted hidden) |
+| Windows (`ai-sandbox.ps1`) | Linux/macOS (`ai-sandbox-desktop.sh`) | Does |
+| --- | --- | --- |
+| `.\ai-sandbox.ps1 agents` | `./ai-sandbox-desktop.sh agents [--meta]` | list the agents |
+| `.\ai-sandbox.ps1 status [agent]` | `./ai-sandbox-desktop.sh status [agent]` | one sandbox, or all of them |
+| `.\ai-sandbox.ps1 up <agent> [-Code]` | `./ai-sandbox-desktop.sh up <agent> [--code]` | build a fresh sandbox (and open VS Code) |
+| `.\ai-sandbox.ps1 connect <agent> [folder]` | `./ai-sandbox-desktop.sh connect <agent> [folder]` | VS Code into a running sandbox |
+| `.\ai-sandbox.ps1 ssh <agent> [cmd...]` | `./ai-sandbox-desktop.sh ssh <agent> [cmd...]` | terminal (or command) into a running sandbox |
+| `.\ai-sandbox.ps1 reset <agent> [-Code]` | `./ai-sandbox-desktop.sh reset <agent> [--code]` | `down` then `up`: start over mid-work |
+| `.\ai-sandbox.ps1 down <agent>` | `./ai-sandbox-desktop.sh down <agent>` | wipe it |
+| `.\ai-sandbox.ps1 secret <agent>` | `./ai-sandbox-desktop.sh secret <agent>` | set or change the agent's API key (pasted hidden) |
 
 ## Agents
 
@@ -147,7 +158,7 @@ There's no Restart: use Stop, then Start.
 | host `/root/AI-sandbox` | the git clone everything runs from |
 | host `/root/.ai-sandbox/<agent>/` | `secrets.env` (key), `config.env` (settings) |
 | host `/root/.ai-sandbox/profiles/` | drop-in agents you added (`codex.sh`, `opencode.sh`, ...) |
-| desktop `%USERPROFILE%\.ai-sandbox\desktop.env` | Proxmox address, written by `init` |
-| desktop `~\.ssh\ai-sandbox-pve` | desktop key (opens only the sandbox commands) |
-| desktop `~\.ssh\ai-sandbox` | sandbox key (fetched on first `connect`, and again if the host's changes) |
+| desktop `%USERPROFILE%\.ai-sandbox\desktop.env` (or `~/.ai-sandbox/desktop.env`) | Proxmox address, written by `init` |
+| desktop `~\.ssh\ai-sandbox-pve` (or `~/.ssh/ai-sandbox-pve`) | desktop key (opens only the sandbox commands) |
+| desktop `~\.ssh\ai-sandbox` (or `ai-sandbox-<agent>` under `SSH_KEY_SCOPE=per-agent`) | sandbox key (fetched on first `connect`, and again if the host's changes) |
 | desktop `~\.ssh\ai-sandbox-<agent>.known_hosts` | the sandbox's pinned SSH host key (rewritten by `connect`, `ssh` and `up`) |

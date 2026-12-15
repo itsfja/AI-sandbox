@@ -50,6 +50,12 @@ $MarkEnd    = "# END $SshAlias"
 $Utf8NoBom  = New-Object Text.UTF8Encoding $false
 
 function Lock-KeyFile([string]$path) {
+  if ($IsLinux -or $IsMacOS) {
+    $ErrorActionPreference = 'Continue'
+    & chmod 600 -- $path 2>$null
+    if ($LASTEXITCODE -ne 0) { Die "could not lock permissions on ${path}" }
+    return
+  }
   try {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $acl = New-Object Security.AccessControl.FileSecurity
@@ -150,17 +156,25 @@ if (Test-PinnedKeyInAgent (Join-Path $SshDir 'ai-sandbox-pve.pub')) {
 }
 
 # one call: the sandbox's IP, the SSH host key the host read from inside
-# the container, and the public half of the sandbox key
+# the container, and the public half of the sandbox key (plus optional user/keyscope)
 $lines = ssh @PveOpts -- $PveHost "$PveScript sshinfo $Agent"
 if ($LASTEXITCODE -ne 0) { Die "could not get the $Agent sandbox's address and host key from $PveHost (output above). Not running? Run '$PveScript up $Agent' on the Proxmox host. A host script older than 'sshinfo'? Update it there (git pull)." }
 $info = @{}
 foreach ($line in $lines) {
-  if ("$line" -match '^(ip|hostkey|userkey)=(.*)\z') { $info[$Matches[1]] = $Matches[2].Trim() }
+  if ("$line" -match '^(ip|hostkey|userkey|user|keyscope)=(.*)\z') { $info[$Matches[1]] = $Matches[2].Trim() }
 }
 $newIp = $info['ip']
 if (-not $newIp) { Die "the $Agent sandbox is not running (no IP). Run '$PveScript up $Agent' on the Proxmox host first." }
 if ($newIp -notmatch '^[0-9A-Fa-f:.]+\z') { Die "unexpected IP from '$PveScript sshinfo $Agent': $newIp" }
 if ($info['hostkey'] -cnotmatch '^ssh-ed25519 [A-Za-z0-9+/]+=*\z') { Die "the host returned no valid SSH host key for the $Agent sandbox" }
+if ($info['user'] -and $info['user'] -cnotmatch '^[a-z_][a-z0-9_-]{0,31}\z') { Die "the host returned an invalid SSH user for the $Agent sandbox: $($info['user'])" }
+if ($info['keyscope'] -and $info['keyscope'] -cnotmatch '^(shared|per-agent)\z') { Die "the host returned an invalid SSH key scope for the $Agent sandbox: $($info['keyscope'])" }
+$sshUser = if ($info['user']) { $info['user'] } else { 'root' }
+$keyName = if ($info['keyscope'] -ceq 'per-agent') { "ai-sandbox-$Agent" } else { 'ai-sandbox' }
+$KeyFile = Join-Path $SshDir $keyName
+if ($info['keyscope'] -ceq 'per-agent' -and -not $env:PVE_KEY) {
+  $PveKey = "/root/.ai-sandbox/$Agent/ssh/ai-sandbox"
+}
 Note "current sandbox IP: $newIp"
 
 New-Item -ItemType Directory -Force -Path $SshDir | Out-Null
@@ -198,8 +212,8 @@ $block = @"
 $MarkBegin
 Host $SshAlias
     HostName $newIp
-    User root
-    IdentityFile ~/.ssh/ai-sandbox
+    User $sshUser
+    IdentityFile ~/.ssh/$keyName
     IdentitiesOnly yes
     # host key pinned: the one the Proxmox host read from the container on
     # the last refresh; a rebuild's new key is pinned the same way

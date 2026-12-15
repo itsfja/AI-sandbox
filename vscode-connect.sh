@@ -48,6 +48,7 @@ AGENT="${1:-${AGENT:-}}"
   || die "usage: bash vscode-connect.sh <agent> [folder]  (e.g. mistral; '/root/ai-sandbox.sh agents' on the host lists them)"
 PVE_HOST="${PVE_HOST:-}"
 PVE_SCRIPT="${PVE_SCRIPT:-/root/ai-sandbox.sh}"
+PVE_KEY_EXPLICIT="${PVE_KEY:+1}"
 PVE_KEY="${PVE_KEY:-/root/.ai-sandbox/ssh/ai-sandbox}"
 SSH_ALIAS="${SSH_ALIAS:-ai-sandbox-$AGENT}"
 WORKSPACE="${2:-/root}"
@@ -123,10 +124,26 @@ info="$(ssh ${pve_ident_opts[@]+"${pve_ident_opts[@]}"} -- "$PVE_HOST" "$PVE_SCR
 new_ip="$(sed -n 's/^ip=//p' <<<"$info" | head -n 1)"
 host_key="$(sed -n 's/^hostkey=//p' <<<"$info" | head -n 1)"
 user_key="$(sed -n 's/^userkey=//p' <<<"$info" | head -n 1)"
+ssh_user="$(sed -n 's/^user=//p' <<<"$info" | head -n 1)"
+key_scope="$(sed -n 's/^keyscope=//p' <<<"$info" | head -n 1)"
 [ -n "$new_ip" ] || die "the $AGENT sandbox is not running (no IP). Run '$PVE_SCRIPT up $AGENT' on the Proxmox host first."
 [[ "$new_ip" =~ ^[0-9A-Fa-f:.]+$ ]] || die "unexpected IP from '$PVE_SCRIPT sshinfo $AGENT': $new_ip"
 key_re='^ssh-ed25519 [A-Za-z0-9+/]+=*$'
 [[ "$host_key" =~ $key_re ]] || die "the host returned no valid SSH host key for the $AGENT sandbox"
+if [ -n "$ssh_user" ] && ! [[ "$ssh_user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+  die "the host returned an invalid SSH user for the $AGENT sandbox: $ssh_user"
+fi
+if [ -n "$key_scope" ] && ! [[ "$key_scope" =~ ^(shared|per-agent)$ ]]; then
+  die "the host returned an invalid SSH key scope for the $AGENT sandbox: $key_scope"
+fi
+: "${ssh_user:=root}"
+if [ "$key_scope" = per-agent ]; then
+  key_name="ai-sandbox-${AGENT}"
+  [ -n "$PVE_KEY_EXPLICIT" ] || PVE_KEY="/root/.ai-sandbox/${AGENT}/ssh/ai-sandbox"
+else
+  key_name="ai-sandbox"
+fi
+KEY_FILE="$SSH_DIR/$key_name"
 note "current sandbox IP: $new_ip"
 
 install -d -m 700 "$SSH_DIR"
@@ -191,8 +208,8 @@ TMP_CLEAN+=("$tmp")
   printf '%s\n' "$MARK_BEGIN"
   printf 'Host %s\n' "$SSH_ALIAS"
   printf '    HostName %s\n' "$new_ip"
-  printf '    User root\n'
-  printf '    IdentityFile ~/.ssh/ai-sandbox\n'
+  printf '    User %s\n' "$ssh_user"
+  printf '    IdentityFile ~/.ssh/%s\n' "$key_name"
   printf '    IdentitiesOnly yes\n'
   printf '    # host key pinned: the one the Proxmox host read from the container on\n'
   printf '    # the last refresh; a rebuild%ss new key is pinned the same way\n' "'"

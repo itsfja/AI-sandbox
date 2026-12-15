@@ -170,12 +170,21 @@ config_on() {   # $1 = KEY; rc 0 when config.env sets KEY=on
 # host does not manage, so there is nothing to hand out. Restricted to live
 # inside $STATE_DIR so a misconfigured config.env can never read arbitrary files.
 remote_key() {   # $1 = optional agent (its config.env is read first)
-  local agent="${1:-}" k state_real k_real
+  local agent="${1:-}" k scope state_real k_real
   [ -z "$agent" ] || need_agent "$agent"
   [ -z "$(config_value SSH_PUBKEY "$agent")" ] \
     || die "this host sets SSH_PUBKEY: sandboxes trust your own key, not a managed one. Put its private half at ~/.ssh/ai-sandbox on the desktop yourself"
   k="$(config_value SSH_KEY_FILE "$agent")"
-  k="${k:-${STATE_DIR}/ssh/ai-sandbox}"
+  if [ -z "$k" ]; then
+    scope="$(config_value SSH_KEY_SCOPE "$agent")"
+    case "${scope:-shared}" in
+      shared)    k="${STATE_DIR}/ssh/ai-sandbox" ;;
+      per-agent)
+        [ -n "$agent" ] || die "SSH_KEY_SCOPE=per-agent requires an agent name: key <agent>"
+        k="${STATE_DIR}/${agent}/ssh/ai-sandbox" ;;
+      *) die "invalid SSH_KEY_SCOPE='$scope' in config.env (expected 'shared' or 'per-agent')" ;;
+    esac
+  fi
   ! has_dotdot "$k" || die "refusing $k: path traversal not allowed"
   [ ! -L "$k" ] || die "refusing $k: a symlink"
   [ -f "$k" ] || die "no sandbox keypair yet at $k; run 'up <agent>' once first"

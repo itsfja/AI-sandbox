@@ -111,7 +111,6 @@ if ($Command -cne 'ssh' -and $pos.Count -gt 1) { $Folder = $pos[1] }
 $CfgDir  = Join-Path $env:USERPROFILE '.ai-sandbox'
 $CfgFile = Join-Path $CfgDir 'desktop.env'
 $SshDir  = Join-Path $env:USERPROFILE '.ssh'
-$SandboxKey = Join-Path $SshDir 'ai-sandbox'
 $SshConfig  = Join-Path $SshDir 'config'
 $Utf8NoBom  = New-Object Text.UTF8Encoding $false
 
@@ -269,6 +268,12 @@ function Invoke-SshWithInput([string[]]$sshArgs, [string]$text) {
 }
 
 function Lock-KeyFile([string]$path) {
+  if ($IsLinux -or $IsMacOS) {
+    $ErrorActionPreference = 'Continue'
+    & chmod 600 -- $path 2>$null
+    if ($LASTEXITCODE -ne 0) { Die "could not lock permissions on ${path}" }
+    return
+  }
   # Restrict to the current user's SID only (works on local, AD domain, and
   # Entra ID accounts, and removes both inherited and pre-existing explicit ACEs).
   try {
@@ -300,8 +305,8 @@ function Get-KeyBlob([string]$path) {
 
 # One host call (sshinfo) returns the sandbox's IP, the SSH host key the
 # host read from inside the container, and the public half of the sandbox
-# key. Returns them as a hashtable (ip, hostkey, userkey); with -Soft, a
-# failed call returns $null instead of stopping the script.
+# key (plus optional user and keyscope). Returns them as a hashtable; with
+# -Soft, a failed call returns $null instead of stopping the script.
 function Get-SandboxInfo($s, [string]$agent, [switch]$Soft) {
   $a = PveArgs $s
   $lines = & ssh @a "sshinfo $agent"
@@ -315,7 +320,7 @@ function Get-SandboxInfo($s, [string]$agent, [switch]$Soft) {
   }
   $info = @{}
   foreach ($line in $lines) {
-    if ("$line" -match '^(ip|hostkey|userkey)=(.*)\z') { $info[$Matches[1]] = $Matches[2].Trim() }
+    if ("$line" -match '^(ip|hostkey|userkey|user|keyscope)=(.*)\z') { $info[$Matches[1]] = $Matches[2].Trim() }
   }
   if (-not $info['ip']) {
     if ($Soft) { return $null }
@@ -328,6 +333,14 @@ function Get-SandboxInfo($s, [string]$agent, [switch]$Soft) {
   if ($info['hostkey'] -cnotmatch '^ssh-ed25519 [A-Za-z0-9+/]+=*\z') {
     if ($Soft) { return $null }
     Die "the host returned no valid SSH host key for the $agent sandbox"
+  }
+  if ($info['user'] -and $info['user'] -cnotmatch '^[a-z_][a-z0-9_-]{0,31}\z') {
+    if ($Soft) { return $null }
+    Die "the host returned an invalid SSH user for the $agent sandbox: $($info['user'])"
+  }
+  if ($info['keyscope'] -and $info['keyscope'] -cnotmatch '^(shared|per-agent)\z') {
+    if ($Soft) { return $null }
+    Die "the host returned an invalid SSH key scope for the $agent sandbox: $($info['keyscope'])"
   }
   return $info
 }
@@ -348,10 +361,13 @@ function Update-SandboxEntry($s, [string]$agent, [switch]$Soft) {
   $info = Get-SandboxInfo $s $agent -Soft:$Soft
   if ($null -eq $info) { return $null }
   $ip = $info['ip']
+  $sshUser = if ($info['user']) { $info['user'] } else { 'root' }
+  $keyName = if ($info['keyscope'] -ceq 'per-agent') { "ai-sandbox-$agent" } else { 'ai-sandbox' }
+  $keyPath = Join-Path $SshDir $keyName
   New-Item -ItemType Directory -Force -Path $SshDir | Out-Null
-  $fetch = -not (Test-Path $SandboxKey)
-  if (-not $fetch -and $info['userkey'] -and ((Get-KeyBlob $SandboxKey) -cne ($info['userkey'] -split ' ')[1])) {
-    Note "the sandbox key at $SandboxKey does not match the host's any more; fetching the current one"
+  $fetch = -not (Test-Path $keyPath)
+  if (-not $fetch -and $info['userkey'] -and ((Get-KeyBlob $keyPath) -cne ($info['userkey'] -split ' ')[1])) {
+    Note "the sandbox key at $keyPath does not match the host's any more; fetching the current one"
     $fetch = $true
   }
   if ($fetch) {
@@ -362,10 +378,10 @@ function Update-SandboxEntry($s, [string]$agent, [switch]$Soft) {
       if ($Soft) { return $null }
       Die "the host did not return a private key"
     }
-    if (-not (Test-Path $SandboxKey)) { [IO.File]::WriteAllText($SandboxKey, '') }
-    Lock-KeyFile $SandboxKey
-    [IO.File]::WriteAllText($SandboxKey, $key + "`n", $Utf8NoBom)
-    Note "sandbox key saved at $SandboxKey (rebuilds reuse it)"
+    if (-not (Test-Path $keyPath)) { [IO.File]::WriteAllText($keyPath, '') }
+    Lock-KeyFile $keyPath
+    [IO.File]::WriteAllText($keyPath, $key + "`n", $Utf8NoBom)
+    Note "sandbox key saved at $keyPath (rebuilds reuse it)"
   }
   $knownHosts = Join-Path $SshDir "$alias.known_hosts"
   [IO.File]::WriteAllText($knownHosts, "$alias $($info['hostkey'])`n", $Utf8NoBom)
@@ -375,8 +391,8 @@ function Update-SandboxEntry($s, [string]$agent, [switch]$Soft) {
 $begin
 Host $alias
     HostName $ip
-    User root
-    IdentityFile ~/.ssh/ai-sandbox
+    User $sshUser
+    IdentityFile ~/.ssh/$keyName
     IdentitiesOnly yes
     # host key pinned: the one the Proxmox host read from the container on the
     # last connect, ssh or up; a rebuild's new key is pinned the same way

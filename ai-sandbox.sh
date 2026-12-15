@@ -165,9 +165,9 @@ list_profiles() {
 DROPIN_GUARDED_VARS=(
   STATE_DIR PROFILES_DIR FW_DIR PVE_HOST_FW PVE_LXC_DIR SYSTEMD_UNIT_DIR SANDBOX_TAG
   HOOK_VOL_ID HOOK_SNIPPET_DIR STORAGE_CFG LOCK_DIR SHARED_LOCK RAW_URL
-  AUTO_UPDATE SSH_KEY_FILE SSH_PUBKEY FIREWALL FIREWALL_REQUIRE_HOST AGENT_HARDEN
-  EGRESS_POLICY EGRESS_ALLOW EGRESS_DENY EGRESS_DNS INGRESS_SSH_ALLOW
-  SCRIPT_DEFAULTED BUILTIN_PROFILES PATH
+  AUTO_UPDATE SSH_KEY_FILE SSH_KEY_SCOPE SSH_PUBKEY FIREWALL FIREWALL_REQUIRE_HOST
+  AGENT_HARDEN EGRESS_POLICY EGRESS_ALLOW EGRESS_DENY EGRESS_DNS INGRESS_SSH_ALLOW
+  PIDS_MAX SANDBOX_USER SCRIPT_DEFAULTED BUILTIN_PROFILES PATH
 )
 PROFILE_PARTS=(meta install verify credentials policy credential_paths)
 # Agents that shipped as example drop-ins and are now built in. A leftover
@@ -305,7 +305,19 @@ apply_defaults() {
   BRIDGE="${BRIDGE:-vmbr0}"
   TEMPLATE="${TEMPLATE:-}"             # empty = auto-pick newest Debian 12 template
   SSH_PUBKEY="${SSH_PUBKEY:-}"         # optional override; empty = managed keypair
-  SSH_KEY_FILE="${SSH_KEY_FILE:-${STATE_DIR}/ssh/ai-sandbox}"   # shared by all instances
+  SSH_KEY_SCOPE="${SSH_KEY_SCOPE:-shared}"   # shared | per-agent
+  case "$SSH_KEY_SCOPE" in
+    shared)    SSH_KEY_FILE="${SSH_KEY_FILE:-${STATE_DIR}/ssh/ai-sandbox}" ;;
+    per-agent)
+      if [ "$AGENT" = golden ]; then
+        SSH_KEY_FILE="${SSH_KEY_FILE:-${STATE_DIR}/ssh/ai-sandbox}"
+      else
+        SSH_KEY_FILE="${SSH_KEY_FILE:-${STATE_DIR}/${AGENT}/ssh/ai-sandbox}"
+      fi ;;
+    *) die "invalid SSH_KEY_SCOPE='$SSH_KEY_SCOPE' (expected 'shared' or 'per-agent')" ;;
+  esac
+  PIDS_MAX="${PIDS_MAX:-512}"          # cgroup2 pids.max per CT (32..65535 or off)
+  SANDBOX_USER="${SANDBOX_USER:-root}" # root (default) or an unprivileged Linux user inside the CT (e.g. agent)
   INSTANCE_DIR="${STATE_DIR}/${AGENT}"
   MAC_FILE="${MAC_FILE:-${INSTANCE_DIR}/mac}"
   CT_MAC="${CT_MAC:-}"                 # optional override; empty = managed MAC
@@ -1467,9 +1479,22 @@ rescue_archive() {   # vzdump the CT to rescue storage before an approved teardo
     /root/.netrc /root/.git-credentials /root/.npmrc; do
     exclude_args+=(--exclude-path "$p")
   done
+  if [ "$SANDBOX_USER" != root ]; then
+    for p in \
+      "/home/${SANDBOX_USER}/.ssh/authorized_keys" \
+      "/home/${SANDBOX_USER}/.netrc" \
+      "/home/${SANDBOX_USER}/.git-credentials" \
+      "/home/${SANDBOX_USER}/.npmrc"; do
+      exclude_args+=(--exclude-path "$p")
+    done
+  fi
   if declare -F "profile_${AGENT}_credential_paths" >/dev/null 2>&1; then
     while IFS= read -r p; do
-      [ -n "$p" ] && exclude_args+=(--exclude-path "$p")
+      [ -n "$p" ] || continue
+      exclude_args+=(--exclude-path "$p")
+      if [ "$SANDBOX_USER" != root ] && [[ "$p" == /root/* ]]; then
+        exclude_args+=(--exclude-path "/home/${SANDBOX_USER}/${p#/root/}")
+      fi
     done < <("profile_${AGENT}_credential_paths")
   fi
   storage="$(rescue_storage)" || return 1
@@ -1781,6 +1806,18 @@ validate_hardening_config() {
     [[ "$entry" != */* ]] && validate_cidr_or_ip "$entry" \
       || die "invalid entry '$entry' in EGRESS_DNS (expected a resolver's IP address, e.g. 192.168.3.1)"
   done < <(csv_entries "$EGRESS_DNS")
+  case "$SSH_KEY_SCOPE" in
+    shared|per-agent) ;;
+    *) die "invalid SSH_KEY_SCOPE='$SSH_KEY_SCOPE' (expected 'shared' or 'per-agent')" ;;
+  esac
+  if [ "$PIDS_MAX" != off ]; then
+    [[ "$PIDS_MAX" =~ ^[1-9][0-9]{1,4}$ ]] && [ "$PIDS_MAX" -ge 32 ] && [ "$PIDS_MAX" -le 65535 ] \
+      || die "invalid PIDS_MAX='$PIDS_MAX' (expected 'off' or an integer from 32 to 65535)"
+  fi
+  if [ "$SANDBOX_USER" != root ]; then
+    [[ "$SANDBOX_USER" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] && [ "$SANDBOX_USER" != nobody ] \
+      || die "invalid SANDBOX_USER='$SANDBOX_USER' (expected 'root' or a lowercase Linux username like 'agent')"
+  fi
 }
 
 csv_entries() {   # $1 = comma-separated list; prints one trimmed entry per line (never globs)
@@ -2033,6 +2070,21 @@ print_hardening_summary() {
   echo "hardening: firewall=${fw_state}; ${AGENT}=(${agent_state})"
 }
 
+# Apply host-side cgroup2 resource limits (pids.max) to the CT config before
+# boot so a fork bomb inside the sandbox cannot exhaust host PIDs. Uses a
+# /tmp staging file + direct overwrite so it works on pmxcfs (/etc/pve/lxc).
+apply_ct_limits() {
+  local conf="${PVE_LXC_DIR}/${CTID}.conf" tmp
+  [ -f "$conf" ] || return 0
+  tmp="$(mktemp)"
+  grep -v '^lxc\.cgroup2\.pids\.max:' "$conf" > "$tmp" || true
+  if [ "$PIDS_MAX" != off ]; then
+    printf 'lxc.cgroup2.pids.max: %s\n' "$PIDS_MAX" >> "$tmp"
+  fi
+  cat "$tmp" > "$conf"
+  rm -f "$tmp"
+}
+
 # Create the sandbox CT. $1 = start | stopped. The hookscript is attached
 # whenever HOOK=on so the GUI trap works on every incarnation, stub included.
 # The ownership tag is set here; guard_ct() enforces it before any destroy.
@@ -2040,7 +2092,7 @@ print_hardening_summary() {
 # When firewall_active, the host-side PVE ruleset is written BEFORE pct create
 # and net0 carries firewall=1 so there is no unfiltered boot window.
 create_sandbox() {
-  local hookargs=() startargs=() net0_opts golden mode="${1:-start}"
+  local hookargs=() net0_opts golden mode="${1:-start}"
   validate_hardening_config
   ensure_mac
   configure_firewall
@@ -2055,7 +2107,6 @@ create_sandbox() {
   ensure_template
   assert_firewall_in_place "$mode"
   echo "full build from $TEMPLATE ..."
-  [ "$mode" = "start" ] && startargs=(--start 1)
   pct create "$CTID" "$TEMPLATE" \
     --hostname "$CTHOST" \
     --cores "$CORES" --memory "$RAM_MB" --swap "$SWAP_MB" \
@@ -2066,8 +2117,10 @@ create_sandbox() {
     --ssh-public-keys "$SSH_PUBKEY" \
     --tags "$SANDBOX_TAG" \
     --onboot 0 \
-    "${hookargs[@]}" \
-    "${startargs[@]}"
+    "${hookargs[@]}"
+  apply_ct_limits
+  [ "$mode" = "start" ] && pct start "$CTID"
+  return 0
 }
 
 # --------------------------- spawn from the golden (#9, part 2) ----------------
@@ -2134,6 +2187,7 @@ clone_sandbox() {   # $1 = golden CTID, $2 = start|stopped, $3 = net0, "${@:4}" 
   elif [ -n "$size" ] && [ "$DISK_GB" -lt "$size" ]; then
     echo "note: DISK_GB=$DISK_GB is below the golden's ${size}G; a clone cannot shrink, keeping ${size}G" >&2
   fi
+  apply_ct_limits
   assert_firewall_in_place "$mode"
   [ "$mode" = start ] && pct start "$CTID"
   return 0
@@ -2464,8 +2518,63 @@ inject_credentials() {
   "profile_${AGENT}_credentials" || die "failed to inject credentials for $PROFILE_LABEL"
 }
 
+# Optional least-privilege in-CT user (SANDBOX_USER != root, e.g. agent):
+# creates the unprivileged user with no sudo access, relocates per-user CLIs
+# and credentials from /root/ to /home/$SANDBOX_USER/, moves SSH access to that
+# user, disables root SSH login, and leaves /etc/* managed policies (mode 444)
+# and service-owned secrets (e.g. _geminiproxy) tamper-resistant.
+setup_sandbox_user() {
+  [ "$SANDBOX_USER" != root ] || return 0
+  local u="$SANDBOX_USER" pub="${SSH_PUBKEY:-${SSH_KEY_FILE}.pub}" p
+  local -a move_rel=(.local .vibe .claude .claude.json .gemini .codex)
+  if declare -F "profile_${AGENT}_credential_paths" >/dev/null 2>&1; then
+    while IFS= read -r p; do
+      [[ "$p" == /root/* ]] && move_rel+=("${p#/root/}")
+    done < <("profile_${AGENT}_credential_paths")
+  fi
+  echo "sandbox user: isolating agent session under unprivileged user '$u' (PermitRootLogin no) ..."
+  [ -f "$pub" ] || die "sandbox user: no SSH public key at $pub"
+  ct_push_file "$pub" "/home/${u}/.ssh/authorized_keys" 600
+  ct_push_stdin /etc/ssh/sshd_config.d/20-ai-sandbox-user.conf 644 <<EOF
+PermitRootLogin no
+AllowUsers ${u}
+EOF
+  ct_run bash -c '
+    set -euo pipefail
+    u="$1"; shift
+    id -u "$u" >/dev/null 2>&1 || useradd -m -s /bin/bash "$u"
+    home_dir="/home/${u}"
+    mkdir -p "${home_dir}/.ssh"
+    chmod 700 "${home_dir}/.ssh"
+    [ ! -f "${home_dir}/.ssh/authorized_keys" ] || chmod 600 "${home_dir}/.ssh/authorized_keys"
+    rm -f /root/.ssh/authorized_keys
+    for rel in "$@"; do
+      src="/root/${rel}"
+      dst="${home_dir}/${rel}"
+      [ -e "$src" ] || continue
+      mkdir -p "$(dirname "$dst")"
+      if [ -d "$src" ]; then
+        mkdir -p "$dst"
+        cp -a "$src/." "$dst/"
+        rm -rf "$src"
+      else
+        cp -a "$src" "$dst"
+        rm -f "$src"
+      fi
+    done
+    for rc in "${home_dir}/.profile" "${home_dir}/.bashrc"; do
+      touch "$rc"
+      grep -qF ".local/bin" "$rc" || printf "\nexport PATH=\"\$HOME/.local/bin:\$PATH\"\n" >> "$rc"
+    done
+    chown -R "${u}:${u}" "$home_dir"
+    chmod 700 "${home_dir}/.ssh"
+    [ ! -f "${home_dir}/.ssh/authorized_keys" ] || chmod 600 "${home_dir}/.ssh/authorized_keys"
+    sshd -t && systemctl reload ssh >/dev/null 2>&1 || true
+  ' bash "$u" "${move_rel[@]}"
+}
+
 # Shared post-build provisioning: baseline + agent CLI + credentials +
-# policy + optional user hooks (script dir, then the instance dir).
+# policy + optional non-root user isolation + optional user hooks.
 provision_and_report() {
   clear_provisioned
   local prov hook
@@ -2487,6 +2596,9 @@ provision_and_report() {
   # default-deny agent config (connectors, MCP, auto-approve)
   inject_agent_policy
 
+  # optional least-privilege in-CT user (keeps /etc/* policies root-owned 444)
+  setup_sandbox_user
+
   # user hooks (deterministic per-use extras), if present
   for hook in "${PROVISION_HOOKS[@]}"; do
     [ -e "$hook" ] || [ -L "$hook" ] || continue
@@ -2505,9 +2617,9 @@ provision_and_report() {
 print_ssh_line() {
   local ip="${1:-$(sandbox_ip)}"
   if [ -n "$SSH_KEY_FILE" ]; then
-    echo "  ssh -i ${SSH_KEY_FILE} root@${ip}"
+    echo "  ssh -i ${SSH_KEY_FILE} ${SANDBOX_USER}@${ip}"
   else
-    echo "  ssh root@${ip}"
+    echo "  ssh ${SANDBOX_USER}@${ip}"
   fi
   echo "  (or on this host: $(readlink -f "$0") ssh ${AGENT})"
 }
@@ -2720,8 +2832,9 @@ cmd_bake() {
     --unprivileged 1 \
     --features nesting=1 \
     --tags "${SANDBOX_TAG};golden" \
-    --onboot 0 \
-    --start 1
+    --onboot 0
+  apply_ct_limits
+  pct start "$CTID"
   wait_for_ip >/dev/null || die "bake: CT $CTID started but got no IP (check ${BRIDGE}/DHCP)"
 
   echo "provisioning base toolchain and ${BAKE_AGENT_LIST[*]} ..."
@@ -2954,34 +3067,56 @@ cmd_export() {
   ct_running || die "sandbox not running; run 'up' first (export embeds the current IP)"
   guard_ct
   [ -n "$SSH_KEY_FILE" ] || die "export needs the managed keypair; SSH_PUBKEY-override keys live outside this script"
-  local ip mac hostip
+  local ip mac hostip key_name hostkey="" pinned=0 re='^ssh-ed25519 [A-Za-z0-9+/]+=*( .*)?$'
+  local -a tar_files=()
   ip="$(sandbox_ip)"
   [ -n "$ip" ] || die "no IP for the sandbox (check ${BRIDGE}/DHCP)"
   mac="$(ct_conf "$CTID" | awk -F'[,=]' '/^net0:/ {for (i=1;i<=NF;i++) if ($i=="hwaddr") print $(i+1)}')"
   hostip="${HOST_IP:-$(hostname -I | awk '{print $1}')}"
+  if [ "$SSH_KEY_SCOPE" = per-agent ]; then
+    key_name="ai-sandbox-${AGENT}"
+  else
+    key_name="ai-sandbox"
+  fi
+  hostkey="$(ct_run cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | head -n 1)" || true
 
   mkdir -p "$EXPORT_DIR"
   chmod 700 "$EXPORT_DIR"
-  cp "$SSH_KEY_FILE" "$EXPORT_DIR/ai-sandbox"
-  cp "${SSH_KEY_FILE}.pub" "$EXPORT_DIR/ai-sandbox.pub"
-  chmod 600 "$EXPORT_DIR/ai-sandbox"
-  chmod 644 "$EXPORT_DIR/ai-sandbox.pub"
+  cp "$SSH_KEY_FILE" "$EXPORT_DIR/${key_name}"
+  cp "${SSH_KEY_FILE}.pub" "$EXPORT_DIR/${key_name}.pub"
+  chmod 600 "$EXPORT_DIR/${key_name}"
+  chmod 644 "$EXPORT_DIR/${key_name}.pub"
+  tar_files=("${key_name}" "${key_name}.pub" ssh-config README.txt)
 
-  cat > "$EXPORT_DIR/ssh-config" <<EOF
-# ${CTHOST} — append to ~/.ssh/config (Linux/macOS)
-# or %USERPROFILE%\.ssh\config (Windows). HostName goes stale after each
-# rebuild UNLESS you set a DHCP reservation for the sandbox MAC (see
-# README.txt) — the MAC is permanent, so the reservation holds forever.
-Host ${CTHOST}
-    HostName $ip
-    User root
-    IdentityFile ~/.ssh/ai-sandbox
-    # disposable sandbox: every rebuild mints a FRESH host key, so
-    # strict known-hosts checking would block the 2nd+ rebuild connect.
-    # Scoped to this Host alias only — never copy it to other hosts.
-    StrictHostKeyChecking no
-    UserKnownHostsFile /dev/null
-EOF
+  if [[ "$hostkey" =~ $re ]]; then
+    pinned=1
+    printf '%s %s\n' "$CTHOST" "$(cut -d' ' -f1,2 <<<"$hostkey")" > "$EXPORT_DIR/${CTHOST}.known_hosts"
+    chmod 600 "$EXPORT_DIR/${CTHOST}.known_hosts"
+    tar_files+=("${CTHOST}.known_hosts")
+  fi
+
+  {
+    printf '# %s — prepend or add to ~/.ssh/config (Linux/macOS)\n' "$CTHOST"
+    printf '# or %%USERPROFILE%%\\.ssh\\config (Windows). HostName goes stale after each\n'
+    printf '# rebuild UNLESS you set a DHCP reservation for the sandbox MAC (see\n'
+    printf '# README.txt) — the MAC is permanent, so the reservation holds forever.\n'
+    printf 'Host %s\n' "$CTHOST"
+    printf '    HostName %s\n' "$ip"
+    printf '    User %s\n' "$SANDBOX_USER"
+    printf '    IdentityFile ~/.ssh/%s\n' "$key_name"
+    printf '    IdentitiesOnly yes\n'
+    if [ "$pinned" -eq 1 ]; then
+      printf '    # host key pinned from inside CT %s; re-export (or use\n' "$CTID"
+      printf '    # ai-sandbox-desktop.sh / ai-sandbox.ps1) after a rebuild\n'
+      printf '    HostKeyAlias %s\n' "$CTHOST"
+      printf '    UserKnownHostsFile ~/.ssh/%s.known_hosts\n' "$CTHOST"
+      printf '    StrictHostKeyChecking yes\n'
+    else
+      printf '    # container ed25519 host key was not readable during export;\n'
+      printf '    # accept-new trusts on first connect and rejects later changes\n'
+      printf '    StrictHostKeyChecking accept-new\n'
+    fi
+  } > "$EXPORT_DIR/ssh-config"
 
   cat > "$EXPORT_DIR/README.txt" <<EOF
 ${CTHOST} desktop bundle (exported $(date '+%Y-%m-%d %H:%M'), CT $CTID)
@@ -2990,41 +3125,32 @@ ${CTHOST} desktop bundle (exported $(date '+%Y-%m-%d %H:%M'), CT $CTID)
 Use the sandbox from your desktop instead of the Proxmox console.
 
 Contents:
-  ai-sandbox        private key (copy of the host-managed sandbox keypair)
-  ai-sandbox.pub      public key
+  ${key_name}          private key (copy of the host-managed sandbox keypair)
+  ${key_name}.pub      public key
   ssh-config          ssh config snippet -> 'ssh ${CTHOST}'
-  README.txt          this file
-
-The keypair is permanent and shared by every ai-sandbox agent instance:
-one export unlocks every future rebuild; exports for other agents only
-add their own Host block to ssh-config.
+$( [ "$pinned" -eq 1 ] && printf '  %s.known_hosts  pinned container ed25519 host key\n' "$CTHOST" )  README.txt          this file
 
 FIX THE IP (recommended)
 ------------------------
-  The sandbox MAC is also permanent - retained on the host across
-  rebuilds - so reserve the IP for it on your DHCP server (router,
-  pfSense/OPNsense, Pi-hole, whatever hands out addresses):
+  The sandbox MAC is permanent - retained on the host across rebuilds -
+  so reserve the IP for it on your DHCP server:
     ${mac:-unknown}
-  With that reservation, the IP below never goes stale and 'ssh
-  ${CTHOST}' just works after every rebuild. Without it, only the
-  HostName (IP) goes stale per rebuild - re-run 'export' on the host and
-  re-fetch, or edit the HostName line in your ssh config.
-
-Current sandbox IP: $ip
+  Current sandbox IP: $ip
 
 Linux / macOS
 -------------
   mkdir -p ~/.ssh && chmod 700 ~/.ssh
-  cp ai-sandbox ai-sandbox.pub ~/.ssh/
+  cp ${key_name} ${key_name}.pub ~/.ssh/
+$( [ "$pinned" -eq 1 ] && printf '  cp %s.known_hosts ~/.ssh/ && chmod 600 ~/.ssh/%s.known_hosts\n' "$CTHOST" "$CTHOST" )  chmod 600 ~/.ssh/${key_name}
   cat ssh-config >> ~/.ssh/config
   ssh ${CTHOST}
 
 Windows 10+ (built-in OpenSSH; PowerShell or CMD)
 -------------------------------------------------
   if not exist "%USERPROFILE%\.ssh" mkdir "%USERPROFILE%\.ssh"
-  copy ai-sandbox "%USERPROFILE%\.ssh\ai-sandbox"
-  copy ai-sandbox.pub "%USERPROFILE%\.ssh\ai-sandbox.pub"
-  type ssh-config >> "%USERPROFILE%\.ssh\config"
+  copy ${key_name} "%USERPROFILE%\.ssh\\${key_name}"
+  copy ${key_name}.pub "%USERPROFILE%\.ssh\\${key_name}.pub"
+$( [ "$pinned" -eq 1 ] && printf '  copy %s.known_hosts "%%USERPROFILE%%\\.ssh\\%s.known_hosts"\n' "$CTHOST" "$CTHOST" )  type ssh-config >> "%USERPROFILE%\.ssh\config"
   ssh ${CTHOST}
 
   (no 'ssh' command? Settings > Apps > Optional features > OpenSSH Client,
@@ -3032,33 +3158,31 @@ Windows 10+ (built-in OpenSSH; PowerShell or CMD)
 
 REBUILDS AND HOST KEYS
 ----------------------
-  Every rebuild mints a fresh SSH host key for the sandbox. The bundled
-  ssh-config pins StrictHostKeyChecking no + UserKnownHostsFile /dev/null
-  for this one Host, so 'ssh ${CTHOST}' just works after every rebuild.
-  (Windows OpenSSH maps /dev/null to NUL; if your ssh rejects the line,
-  write NUL there instead.) With a hand-rolled config, expect REMOTE HOST
-  IDENTIFICATION HAS CHANGED after each rebuild - expected rotation,
-  not an attack; recover and reconnect:
+  Every rebuild mints a fresh SSH host key for the sandbox. When a host
+  key was pinned in ${CTHOST}.known_hosts, StrictHostKeyChecking yes
+  refuses MITM or stale keys; re-run 'export' (or use ai-sandbox.ps1 /
+  ai-sandbox-desktop.sh, which re-pin automatically via sshinfo) after a
+  rebuild. If you use accept-new instead, recover after a rebuild with:
     ssh-keygen -R $ip
 
 PuTTY instead of OpenSSH
 ------------------------
-  puttygen "%USERPROFILE%\.ssh\ai-sandbox" -o ai-sandbox.ppk
-  Host Name: $ip   Port: 22   User: root
-  (load ai-sandbox.ppk under Connection > SSH > Auth > Credentials)
+  puttygen "%USERPROFILE%\.ssh\\${key_name}" -o ${key_name}.ppk
+  Host Name: $ip   Port: 22   User: ${SANDBOX_USER}
+  (load ${key_name}.ppk under Connection > SSH > Auth > Credentials)
   (each rebuild mints a fresh host key - accept it when PuTTY asks)
 
 Security
 --------
-  The private key now also lives on this desktop. It is a dedicated
-  sandbox keypair - it unlocks every ai-sandbox instance (every future
-  rebuild too), not the Proxmox host. After fetching the tarball, delete the host-side
-  copy so the key lives only on host and desktop:
+  The private key now also lives on this desktop (scope: ${SSH_KEY_SCOPE}).
+  It is a dedicated sandbox keypair, not a Proxmox host key. After fetching
+  the tarball, delete the host-side copy so the key lives only on host and
+  desktop:
     rm -rf $EXPORT_DIR
 EOF
 
   tar -czf "$EXPORT_DIR/ai-sandbox-${AGENT}-desktop.tar.gz" \
-      -C "$EXPORT_DIR" ai-sandbox ai-sandbox.pub ssh-config README.txt
+      -C "$EXPORT_DIR" "${tar_files[@]}"
   chmod 600 "$EXPORT_DIR/ai-sandbox-${AGENT}-desktop.tar.gz"
 
   echo "desktop bundle written to $EXPORT_DIR"
@@ -3279,7 +3403,7 @@ cmd_ssh() {   # "$@" = optional remote command
   ip="$(sandbox_ip)"
   [ -n "$ip" ] || die "no IP for the $AGENT sandbox (check ${BRIDGE}/DHCP)"
   [ -z "$SSH_PUBKEY" ] && keyargs=(-i "$SSH_KEY_FILE" -o IdentitiesOnly=yes)
-  exec ssh "${keyargs[@]}" -o StrictHostKeyChecking=accept-new -- "root@${ip}" "$@"
+  exec ssh "${keyargs[@]}" -o StrictHostKeyChecking=accept-new -- "${SANDBOX_USER}@${ip}" "$@"
 }
 
 cmd_shell() {
@@ -3294,6 +3418,8 @@ cmd_shell() {
 # instead of trusting whatever answers at that IP; and the public half of
 # the managed sandbox key, so the desktop can tell its saved copy is stale.
 # userkey is left out with an SSH_PUBKEY override (no managed key).
+# Optional user= and keyscope= are emitted when non-default (SANDBOX_USER !=
+# root or SSH_KEY_SCOPE != shared).
 cmd_sshinfo() {
   ct_running || die "$AGENT sandbox not running; run '$0 up $AGENT' first"
   guard_ct
@@ -3308,6 +3434,8 @@ cmd_sshinfo() {
   if [ -z "$SSH_PUBKEY" ] && [ -f "${SSH_KEY_FILE}.pub" ]; then
     printf 'userkey=%s\n' "$(head -n 1 "${SSH_KEY_FILE}.pub" | cut -d' ' -f1,2)"
   fi
+  [ "$SANDBOX_USER" = root ] || printf 'user=%s\n' "$SANDBOX_USER"
+  [ "$SSH_KEY_SCOPE" = shared ] || printf 'keyscope=%s\n' "$SSH_KEY_SCOPE"
 }
 
 # Manual self-update: install main's copy explicitly. Works regardless of

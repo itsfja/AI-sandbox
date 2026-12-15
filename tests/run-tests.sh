@@ -15,8 +15,11 @@ check() { local d="$1"; shift; if "$@"; then ok "$d"; else bad "$d"; fi; }
 # Single-quote COND: $out, $rc and $T expand at evaluation time.
 check_sh() { local d="$1"; shift; if eval "$1"; then ok "$d"; else bad "$d"; fi; }
 
+CLEANUP_DIRS=()
+trap 'rm -rf ${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}' EXIT
+
 fresh() {   # new isolated world; sets T and S (script copy)
-  T="$(mktemp -d)"; export MOCK_T="$T"
+  T="$(mktemp -d)"; CLEANUP_DIRS+=("$T"); export MOCK_T="$T"
   mkdir -p "$T/state" "$T/fw" "$T/snip" "$T/home/.ssh" "$T/lock"
   chmod 700 "$T/state" "$T/lock"
   printf '[OPTIONS]\nenable: 1\n' > "$T/fw/cluster.fw"
@@ -1916,6 +1919,87 @@ printf 'LOCAL_LLM_URL=http://192.168.08.50:8080/v1\n' > "$T/state/opencode/confi
 out="$(run FIREWALL=off "$S" up opencode 2>&1)"; rc=$?
 check_sh "opencode handles leading-zero IPv4 without octal crash and skips warning under FIREWALL=off (#83)" '[ $rc -eq 0 ] && ! grep -q "drops traffic to" <<<"$out"'
 rm -f "$PD"/*.sh
+
+echo "== wave 7: PIDS_MAX, per-agent SSH keys, pinned export, SANDBOX_USER, _geminiproxy, mock hardening (#84/#86)"
+# 1. PIDS_MAX default (512), custom (256), off, and invalid
+fresh
+out="$(run "$S" up mistral 2>&1)"; rc=$?
+check_sh "default up writes lxc.cgroup2.pids.max: 512 before boot (#86)" '[ $rc -eq 0 ] && grep -qx "lxc.cgroup2.pids.max: 512" "$T/conf/1051.conf"'
+fresh
+out="$(run PIDS_MAX=256 "$S" up mistral 2>&1)"; rc=$?
+check_sh "custom PIDS_MAX=256 writes lxc.cgroup2.pids.max: 256 (#86)" '[ $rc -eq 0 ] && grep -qx "lxc.cgroup2.pids.max: 256" "$T/conf/1051.conf"'
+fresh
+out="$(run PIDS_MAX=off "$S" up mistral 2>&1)"; rc=$?
+check_sh "PIDS_MAX=off omits lxc.cgroup2.pids.max (#86)" '[ $rc -eq 0 ] && ! grep -q "lxc.cgroup2.pids.max" "$T/conf/1051.conf"'
+fresh
+out="$(run PIDS_MAX=10 "$S" up mistral 2>&1)"; rc=$?
+check_sh "PIDS_MAX=10 rejected (below 32) (#86)" '[ $rc -ne 0 ] && grep -q "invalid PIDS_MAX" <<<"$out"'
+
+# 2. SSH_KEY_SCOPE=per-agent generates distinct per-agent keypairs and emits keyscope=per-agent
+fresh
+out="$(run SSH_KEY_SCOPE=per-agent "$S" up mistral 2>&1)"; rc=$?
+check_sh "SSH_KEY_SCOPE=per-agent creates mistral's dedicated keypair (#86)" '[ $rc -eq 0 ] && [ -f "$T/state/mistral/ssh/ai-sandbox" ]'
+out="$(run SSH_KEY_SCOPE=per-agent "$S" up claude 2>&1)"; rc=$?
+check_sh "SSH_KEY_SCOPE=per-agent creates a distinct keypair for claude (#86)" \
+  '[ $rc -eq 0 ] && [ -f "$T/state/claude/ssh/ai-sandbox" ] && ! cmp -s "$T/state/mistral/ssh/ai-sandbox" "$T/state/claude/ssh/ai-sandbox"'
+mkdir -p "$T/ct/1051/etc/ssh"
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeExportHostKeyForWave70000000000000000 root@ct\n' > "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub"
+out="$(run SSH_KEY_SCOPE=per-agent "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "sshinfo emits keyscope=per-agent when SSH_KEY_SCOPE=per-agent (#86)" '[ $rc -eq 0 ] && grep -qx "keyscope=per-agent" <<<"$out"'
+
+# 3. cmd_export pins container host key (StrictHostKeyChecking yes + .known_hosts) when readable,
+#    and falls back to accept-new (never StrictHostKeyChecking no + /dev/null) when unreadable
+out="$(run SSH_KEY_SCOPE=per-agent "$S" export mistral 2>&1)"; rc=$?
+check_sh "cmd_export pins host key in .known_hosts with StrictHostKeyChecking yes and per-agent key name (#86)" \
+  '[ $rc -eq 0 ] && [ -f "$T/export/ai-sandbox-mistral.known_hosts" ] && grep -q "StrictHostKeyChecking yes" "$T/export/ssh-config" && grep -q "HostKeyAlias ai-sandbox-mistral" "$T/export/ssh-config" && grep -q "IdentityFile ~/.ssh/ai-sandbox-mistral" "$T/export/ssh-config" && ! grep -q "StrictHostKeyChecking no" "$T/export/ssh-config" && tar -tzf "$T/export/ai-sandbox-mistral-desktop.tar.gz" | grep -qx "ai-sandbox-mistral.known_hosts"'
+rm -f "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub" "$T/export/ai-sandbox-mistral.known_hosts"
+out="$(run "$S" export mistral 2>&1)"; rc=$?
+check_sh "cmd_export without readable host key falls back to accept-new (never StrictHostKeyChecking no) (#86)" \
+  '[ $rc -eq 0 ] && grep -q "StrictHostKeyChecking accept-new" "$T/export/ssh-config" && ! grep -q "StrictHostKeyChecking no" "$T/export/ssh-config" && ! grep -q "/dev/null" "$T/export/ssh-config"'
+
+# 4. SANDBOX_USER=agent isolates SSH, emits user=agent in sshinfo, uses agent@ in cmd_ssh, and excludes /home/agent creds in rescue_archive
+fresh
+mkdir -p "$T/state/mistral"
+printf 'MISTRAL_API_KEY=test-key\n' > "$T/state/mistral/secrets.env"; chmod 600 "$T/state/mistral/secrets.env"
+out="$(run SANDBOX_USER=agent "$S" up mistral 2>&1)"; rc=$?
+check_sh "SANDBOX_USER=agent writes PermitRootLogin no, AllowUsers agent, and /home/agent/.ssh/authorized_keys (#86)" \
+  '[ $rc -eq 0 ] && grep -qx "PermitRootLogin no" "$T/ct/1051/etc/ssh/sshd_config.d/20-ai-sandbox-user.conf" && grep -qx "AllowUsers agent" "$T/ct/1051/etc/ssh/sshd_config.d/20-ai-sandbox-user.conf" && [ -f "$T/ct/1051/home/agent/.ssh/authorized_keys" ]'
+mkdir -p "$T/ct/1051/etc/ssh"
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeAgentUserHostKeyWave70000000000000000 root@ct\n' > "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub"
+out="$(run SANDBOX_USER=agent "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "sshinfo emits user=agent under SANDBOX_USER=agent (#86)" '[ $rc -eq 0 ] && grep -qx "user=agent" <<<"$out"'
+: > "$T/calls.log"
+out="$(run SANDBOX_USER=agent "$S" ssh mistral id 2>&1)"; rc=$?
+check_sh "cmd_ssh connects as agent@<ip> under SANDBOX_USER=agent (#86)" '[ $rc -eq 0 ] && grep -q -- "-- agent@192.168.3.77 id$" "$T/calls.log"'
+out="$(run SANDBOX_USER=agent "$S" export mistral 2>&1)"; rc=$?
+check_sh "cmd_export writes User agent under SANDBOX_USER=agent (#86)" '[ $rc -eq 0 ] && grep -q "User agent" "$T/export/ssh-config"'
+printf 'dir: local\n\tpath %s/vz\n\tcontent backup,vztmpl\n' "$T" > "$T/storage.cfg"; mkdir -p "$T/vz/dump"
+: > "$T/calls.log"
+out="$(run SANDBOX_USER=agent STORAGE_CFG="$T/storage.cfg" FORCE=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "rescue_archive excludes /home/agent credential paths under SANDBOX_USER=agent (#86)" \
+  '[ $rc -eq 0 ] && grep -q -- "--exclude-path /home/agent/.ssh/authorized_keys" "$T/calls.log" && grep -q -- "--exclude-path /home/agent/.vibe/.env" "$T/calls.log"'
+out="$(run SANDBOX_USER=nobody "$S" up mistral 2>&1)"; rc=$?
+check_sh "SANDBOX_USER=nobody is rejected (#86)" '[ $rc -ne 0 ] && grep -q "invalid SANDBOX_USER" <<<"$out"'
+
+# 5. geminiproxy runs under dedicated _geminiproxy service user with ProtectSystem/ProtectHome/PrivateTmp
+fresh
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+dropin geminiproxy < "$(cd "$HERE/../.." && pwd)/examples/profiles/geminiproxy.sh"
+mkdir -p "$T/state/geminiproxy"
+printf 'DEEPSEEK_API_KEY=sk-test-wave7\n' > "$T/state/geminiproxy/secrets.env"; chmod 600 "$T/state/geminiproxy/secrets.env"
+out="$(run DEEPSEEK_KEY_CHECK=off "$S" up geminiproxy 2>&1)"; rc=$?
+check_sh "geminiproxy systemd service runs as _geminiproxy with ProtectSystem/ProtectHome/PrivateTmp (#86)" \
+  '[ $rc -eq 0 ] && grep -qx "User=_geminiproxy" "$T/ct/1065/etc/systemd/system/ai-sandbox-gemini-proxy.service" && grep -qx "ProtectSystem=strict" "$T/ct/1065/etc/systemd/system/ai-sandbox-gemini-proxy.service" && grep -qx "ProtectHome=yes" "$T/ct/1065/etc/systemd/system/ai-sandbox-gemini-proxy.service"'
+rm -f "$PD"/*.sh
+
+# 6. Mock hardening: MOCK_VZDUMP_FAIL aborts teardown without destroying CT; mock curl fails closed offline (#84)
+fresh
+printf 'dir: local\n\tpath %s/vz\n\tcontent backup,vztmpl\n' "$T" > "$T/storage.cfg"; mkdir -p "$T/vz/dump"
+run "$S" up mistral >/dev/null 2>&1
+out="$(run MOCK_VZDUMP_FAIL=1 STORAGE_CFG="$T/storage.cfg" FORCE=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "MOCK_VZDUMP_FAIL causes rescue_archive failure and preserves CT (#84)" '[ $rc -ne 0 ] && [ -f "$T/conf/1051.conf" ] && grep -q "nothing was destroyed" <<<"$out"'
+out="$(MOCK_T="$T" "$HERE/bin/curl" -fsS https://example.invalid/unmocked 2>&1)"; rc=$?
+check_sh "mock curl fails closed (exit 22) for unmocked URLs instead of touching live network (#84)" '[ $rc -eq 22 ]'
 
 echo
 echo "passed: $pass  failed: $fail"
