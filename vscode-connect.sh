@@ -51,7 +51,7 @@ PVE_SCRIPT="${PVE_SCRIPT:-/root/ai-sandbox.sh}"
 PVE_KEY_EXPLICIT="${PVE_KEY:+1}"
 PVE_KEY="${PVE_KEY:-/root/.ai-sandbox/ssh/ai-sandbox}"
 SSH_ALIAS="${SSH_ALIAS:-ai-sandbox-$AGENT}"
-WORKSPACE="${2:-/root}"
+WORKSPACE="${2:-}"
 SSH_DIR="$HOME/.ssh"
 KEY_FILE="$SSH_DIR/ai-sandbox"
 CONFIG_FILE="$SSH_DIR/config"
@@ -68,10 +68,27 @@ uri_encode_path() {
   printf '%s' "$s"
 }
 
+managed_ssh_user() {
+  local u=""
+  if [ -f "$CONFIG_FILE" ]; then
+    u="$(awk -v b="# BEGIN $SSH_ALIAS (managed by " -v e="$MARK_END" '
+      index($0, b) == 1 { inb = 1; next }
+      $0 == e { inb = 0 }
+      inb && tolower($1) == "user" { print $2; exit }
+    ' "$CONFIG_FILE")"
+  fi
+  printf '%s' "${u:-root}"
+}
+
 launch() {
-  local encoded
-  encoded="$(uri_encode_path "$WORKSPACE")"
-  note "opening VS Code in ssh-remote+${SSH_ALIAS}${WORKSPACE} ..."
+  local ws="$WORKSPACE" u encoded
+  if [ -z "$ws" ]; then
+    u="$(managed_ssh_user)"
+    if [ "$u" != root ]; then ws="/home/$u"; else ws="/root"; fi
+  fi
+  case "$ws" in /*) ;; *) ws="/$ws" ;; esac
+  encoded="$(uri_encode_path "$ws")"
+  note "opening VS Code in ssh-remote+${SSH_ALIAS}${ws} ..."
   note "first connect after a rebuild downloads vscode-server; the agent's extension reinstalls itself when listed in remote.SSH.defaultExtensions (README: VS Code setup), else one 'Install in SSH: $SSH_ALIAS' click."
   exec code --folder-uri "vscode-remote://ssh-remote+${SSH_ALIAS}${encoded}"
 }
@@ -84,7 +101,7 @@ command -v code >/dev/null 2>&1 || die "'code' CLI not found (in VS Code: Comman
 [[ "$PVE_SCRIPT" =~ ^/[A-Za-z0-9._/-]+$ && "/$PVE_SCRIPT/" != */../* ]] || die "invalid PVE_SCRIPT '$PVE_SCRIPT'"
 [[ "$PVE_KEY" =~ ^/[A-Za-z0-9._/-]+$ && "/$PVE_KEY/" != */../* ]] || die "invalid PVE_KEY '$PVE_KEY'"
 [[ "$SSH_ALIAS" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && "$SSH_ALIAS" != *..* ]] || die "invalid SSH_ALIAS '$SSH_ALIAS'"
-case "$WORKSPACE" in /*) ;; *) WORKSPACE="/$WORKSPACE" ;; esac
+[ -z "$WORKSPACE" ] || case "$WORKSPACE" in /*) ;; *) WORKSPACE="/$WORKSPACE" ;; esac
 
 probe() { ssh "${SSH_OPTS[@]}" -- "$SSH_ALIAS" true >/dev/null 2>&1; }
 

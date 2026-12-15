@@ -1962,8 +1962,8 @@ fresh
 mkdir -p "$T/state/mistral"
 printf 'MISTRAL_API_KEY=test-key\n' > "$T/state/mistral/secrets.env"; chmod 600 "$T/state/mistral/secrets.env"
 out="$(run SANDBOX_USER=agent "$S" up mistral 2>&1)"; rc=$?
-check_sh "SANDBOX_USER=agent writes PermitRootLogin no, AllowUsers agent, and /home/agent/.ssh/authorized_keys (#86)" \
-  '[ $rc -eq 0 ] && grep -qx "PermitRootLogin no" "$T/ct/1051/etc/ssh/sshd_config.d/20-ai-sandbox-user.conf" && grep -qx "AllowUsers agent" "$T/ct/1051/etc/ssh/sshd_config.d/20-ai-sandbox-user.conf" && [ -f "$T/ct/1051/home/agent/.ssh/authorized_keys" ]'
+check_sh "SANDBOX_USER=agent writes PermitRootLogin no, AllowUsers agent, and /home/agent/.ssh/authorized_keys (#86/#94)" \
+  '[ $rc -eq 0 ] && grep -qx "PermitRootLogin no" "$T/ct/1051/etc/ssh/sshd_config.d/05-ai-sandbox-user.conf" && grep -qx "AllowUsers agent" "$T/ct/1051/etc/ssh/sshd_config.d/05-ai-sandbox-user.conf" && [ -f "$T/ct/1051/home/agent/.ssh/authorized_keys" ]'
 mkdir -p "$T/ct/1051/etc/ssh"
 printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeAgentUserHostKeyWave70000000000000000 root@ct\n' > "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub"
 out="$(run SANDBOX_USER=agent "$S" sshinfo mistral 2>&1)"; rc=$?
@@ -2000,6 +2000,72 @@ out="$(run MOCK_VZDUMP_FAIL=1 STORAGE_CFG="$T/storage.cfg" MOCK_DUMPDIR="$T/vz/d
 check_sh "MOCK_VZDUMP_FAIL causes rescue_archive failure and preserves CT (#84)" '[ $rc -ne 0 ] && [ -f "$T/conf/1051.conf" ] && grep -q "nothing was destroyed" <<<"$out"'
 out="$(MOCK_T="$T" "$HERE/bin/curl" -fsS https://example.invalid/unmocked 2>&1)"; rc=$?
 check_sh "mock curl fails closed (exit 22) for unmocked URLs instead of touching live network (#84)" '[ $rc -eq 22 ]'
+
+echo "== wave 8A: detached post-stop hook_lock (#92), ct_push_stdin dir modes (#93), SANDBOX_USER (#94), clobber & firewall timing (#95)"
+# #92: detached post-stop (non-descendant PID, like systemd pve-container@<CTID>) passes through when live lifecycle holder owns lock
+fresh
+run "$S" up mistral >/dev/null 2>&1
+bash -c '
+  lock="$1"
+  exec 9<>"$lock"
+  flock -n 9 || exit 99
+  s="$(cat "/proc/$$/stat")"; s="${s##*) }"; read -r -a sf <<<"$s"
+  printf "%s %s down\n" "$$" "${sf[19]}" > "$lock"
+  sleep 5
+' _ "$T/lock/ai-sandbox.mistral.lock" &
+holder=$!; sleep 0.3
+out="$(run "$S" hook 1051 post-stop 2>&1)"; rc=$?
+check_sh "detached post-stop passes through for live proc_start-verified lifecycle holder without deadlocking (#92)" \
+  '[ $rc -eq 0 ] && grep -q "mistral operation in progress - post-stop hook passthrough" <<<"$out"'
+out="$(run "$S" hook 1051 pre-start 2>&1)"; rc=$?
+check_sh "non-ancestor pre-start still fails closed even for live lifecycle holder (#92)" \
+  '[ $rc -ne 0 ] && grep -q "holds the mistral lock" <<<"$out"'
+kill "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true
+
+# #93: ct_push_stdin creates 0755 parent dirs for 444/644/755 files outside /root and 0700 for private files
+fresh
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+dropin geminiproxy < "$(cd "$HERE/../.." && pwd)/examples/profiles/geminiproxy.sh"
+mkdir -p "$T/state/geminiproxy" "$T/state/claude"
+printf 'DEEPSEEK_API_KEY=sk-test-wave8a\n' > "$T/state/geminiproxy/secrets.env"; chmod 600 "$T/state/geminiproxy/secrets.env"
+printf 'ANTHROPIC_API_KEY=sk-ant-api-test-wave8a\n' > "$T/state/claude/secrets.env"; chmod 600 "$T/state/claude/secrets.env"
+out="$(run DEEPSEEK_KEY_CHECK=off "$S" up geminiproxy 2>&1)"; rc=$?
+check_sh "ct_push_stdin creates /usr/local/lib/ai-sandbox (755), /etc/gemini-cli (755), and /etc/ai-sandbox-gemini-proxy (700) (#93)" \
+  '[ $rc -eq 0 ] && [ "$(stat -c %a "$T/ct/1065/usr/local/lib/ai-sandbox")" = "755" ] && [ "$(stat -c %a "$T/ct/1065/etc/gemini-cli")" = "755" ] && [ "$(stat -c %a "$T/ct/1065/etc/ai-sandbox-gemini-proxy")" = "700" ]'
+out="$(run "$S" up claude 2>&1)"; rc=$?
+check_sh "ct_push_stdin creates /etc/claude-code (755) and /root/.claude (700) (#93)" \
+  '[ $rc -eq 0 ] && [ "$(stat -c %a "$T/ct/1052/etc/claude-code")" = "755" ] && [ "$(stat -c %a "$T/ct/1052/root/.claude")" = "700" ]'
+rm -f "$PD"/*.sh
+
+# #94: codexdeepseek catalog path honors SANDBOX_USER=agent
+fresh
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+dropin codexdeepseek < "$(cd "$HERE/../.." && pwd)/examples/profiles/codexdeepseek.sh"
+mkdir -p "$T/state/codexdeepseek"
+printf 'DEEPSEEK_API_KEY=sk-test-wave8a\n' > "$T/state/codexdeepseek/secrets.env"; chmod 600 "$T/state/codexdeepseek/secrets.env"
+out="$(run SANDBOX_USER=agent DEEPSEEK_KEY_CHECK=off "$S" up codexdeepseek 2>&1)"; rc=$?
+check_sh "codexdeepseek sets model_catalog_json to /home/agent/.codex/models.json under SANDBOX_USER=agent (#94)" \
+  '[ $rc -eq 0 ] && grep -q '\''model_catalog_json = "/home/agent/.codex/models.json"'\'' "$T/ct/1058/root/.codex/config.toml"'
+rm -f "$PD"/*.sh
+
+# #95: CLOBBER validation, CLOBBER=zero refuses non-block path, firewall reload runs AFTER pct create, and proxmox-firewall.service works
+fresh
+out="$(run CLOBBER=bogus "$S" up mistral 2>&1)"; rc=$?
+check_sh "invalid CLOBBER value is rejected (#95)" '[ $rc -ne 0 ] && grep -q "invalid CLOBBER" <<<"$out"'
+: > "$T/calls.log"
+out="$(run "$S" up mistral 2>&1)"; rc=$?
+check_sh "firewall reload runs AFTER pct create and BEFORE pct start on full rebuild (#95)" \
+  '[ $rc -eq 0 ] && awk "/^pct create /{c=NR} /^systemctl reload pve-firewall\\.service$/{r=NR} /^pct start /{s=NR} END{exit !(c>0 && r>c && s>r)}" "$T/calls.log"'
+out="$(run CLOBBER=zero RESCUE=0 FORCE=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "CLOBBER=zero refuses to zero-fill non-block path (prevents devtmpfs file creation) (#95)" \
+  '[ $rc -eq 0 ] && grep -q "not a block device - refusing to zero-fill" <<<"$out"'
+fresh
+: > "$T/pve-firewall-inactive"
+: > "$T/proxmox-firewall-active"
+: > "$T/calls.log"
+out="$(run "$S" up mistral 2>&1)"; rc=$?
+check_sh "proxmox-firewall.service (PVE 8.2+/9) satisfies FIREWALL_REQUIRE_HOST=on and is reloaded before boot (#95)" \
+  '[ $rc -eq 0 ] && grep -qx "systemctl reload proxmox-firewall.service" "$T/calls.log"'
 
 echo
 echo "passed: $pass  failed: $fail"

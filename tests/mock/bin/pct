@@ -124,9 +124,19 @@ case "$cmd" in
           sh -n <<<"$3" || { echo "mock pct: sh syntax error in inline script" >&2; exit 2; }
         fi
         case "$3" in
-          *'cat > "$1"'*)   # ct_push_file: sh -c SCRIPT sh DEST MODE < src
-            dest="$T/ct/$id$5"; mkdir -p "$(dirname "$dest")"
-            cat > "$dest"; chmod "$6" "$dest" ;;
+          *'cat > "$1"'*)   # ct_push_stdin: sh -c SCRIPT sh DEST MODE < src
+            dest="$T/ct/$id$5"
+            dmode=077
+            case "$6" in
+              *[14567]|*[14567]?)
+                case "$5" in
+                  /root/*|/home/*) dmode=077 ;;
+                  *) dmode=022 ;;
+                esac ;;
+            esac
+            ( umask "$dmode"; mkdir -p "$(dirname "$dest")" )
+            ( umask 077; cat > "$dest" )
+            chmod "$6" "$dest" ;;
           *) echo "${MOCK_IP:-192.168.3.77}" ;;
         esac ;;
       bash)

@@ -70,7 +70,13 @@ profile_codexdeepseek_credentials() {
   model="${CODEX_MODEL:-deepseek-v4-pro}"
   # a plain model id, so a config value can never break out of the TOML string
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid CODEX_MODEL '$model' (expected a model id such as deepseek-flash)"
-  if profile_codexdeepseek_catalog; then catalog=/root/.codex/models.json; fi
+  if profile_codexdeepseek_catalog; then
+    if [ "${SANDBOX_USER:-root}" = root ]; then
+      catalog=/root/.codex/models.json
+    else
+      catalog="/home/${SANDBOX_USER}/.codex/models.json"
+    fi
+  fi
   {
     echo "# ai-sandbox: managed by ai-sandbox.sh (codexdeepseek drop-in profile); rewritten at every spawn"
     printf 'model = "%s"\n' "$model"

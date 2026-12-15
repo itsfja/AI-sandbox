@@ -922,8 +922,9 @@ EOF
   ct_run bash -c '
     set -euo pipefail
     port="$1"
-    id -u _geminiproxy >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin _geminiproxy
-    chown -R _geminiproxy:_geminiproxy /etc/ai-sandbox-gemini-proxy
+    id -u _geminiproxy >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin _geminiproxy
+    chmod 755 /usr/local/lib/ai-sandbox
+    chown -R root:root /etc/ai-sandbox-gemini-proxy
     chmod 700 /etc/ai-sandbox-gemini-proxy
     chmod 600 /etc/ai-sandbox-gemini-proxy/upstream.env
     touch /etc/environment
@@ -934,11 +935,11 @@ EOF
     systemctl daemon-reload
     systemctl enable ai-sandbox-gemini-proxy.service
     systemctl restart ai-sandbox-gemini-proxy.service
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
+    for _ in $(seq 1 40); do
       curl -fsS "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1 && exit 0
       sleep 0.2
     done
-    echo "error: ai-sandbox-gemini-proxy did not answer /healthz within 2s" >&2
+    echo "error: ai-sandbox-gemini-proxy did not answer /healthz within 8s" >&2
     journalctl -u ai-sandbox-gemini-proxy.service -n 20 --no-pager >&2 || true
     exit 1
   ' bash "$proxy_port" || return 1

@@ -38,8 +38,8 @@ $PveHost   = "$(if ($env:PVE_HOST)   { $env:PVE_HOST }   else { '' })"
 $PveScript = "$(if ($env:PVE_SCRIPT) { $env:PVE_SCRIPT } else { '/root/ai-sandbox.sh' })"
 $PveKey    = "$(if ($env:PVE_KEY)    { $env:PVE_KEY }    else { '/root/.ai-sandbox/ssh/ai-sandbox' })"
 $SshAlias  = "$(if ($env:SSH_ALIAS)  { $env:SSH_ALIAS }  else { "ai-sandbox-$Agent" })"
-$Workspace = if ($args.Count -gt 1 -and $args[1]) { "$($args[1])" } else { '/root' }
-if (-not $Workspace.StartsWith('/')) { $Workspace = '/' + $Workspace }
+$Workspace = if ($args.Count -gt 1 -and $args[1]) { "$($args[1])" } else { '' }
+if ($Workspace -and -not $Workspace.StartsWith('/')) { $Workspace = '/' + $Workspace }
 
 $SshDir     = Join-Path $env:USERPROFILE '.ssh'
 $KeyFile    = Join-Path $SshDir 'ai-sandbox'
@@ -118,9 +118,24 @@ function Test-PinnedEntry {
   )
 }
 
+function Get-ManagedUser {
+  if (-not (Test-Path $ConfigFile)) { return 'root' }
+  $m = [regex]::Match([IO.File]::ReadAllText($ConfigFile), '(?s)# BEGIN ' + [regex]::Escape($SshAlias) + ' \(managed by [^)]*\)(.*?)' + [regex]::Escape($MarkEnd))
+  if ($m.Success -and ($m.Groups[1].Value -match '(?im)^\s*User\s+(\S+)\s*$')) {
+    return $Matches[1]
+  }
+  return 'root'
+}
+
 function Launch {
-  $encoded = ($Workspace -replace '%', '%25' -replace ' ', '%20' -replace '\?', '%3F' -replace '#', '%23')
-  Note "opening VS Code in ssh-remote+$SshAlias$Workspace ..."
+  $ws = $Workspace
+  if (-not $ws) {
+    $u = Get-ManagedUser
+    $ws = if ($u -cne 'root') { "/home/$u" } else { '/root' }
+  }
+  if (-not $ws.StartsWith('/')) { $ws = '/' + $ws }
+  $encoded = ($ws -replace '%', '%25' -replace ' ', '%20' -replace '\?', '%3F' -replace '#', '%23')
+  Note "opening VS Code in ssh-remote+$SshAlias$ws ..."
   Note "first connect after a rebuild downloads vscode-server; the agent's extension reinstalls itself when listed in remote.SSH.defaultExtensions (README: VS Code setup), else one 'Install in SSH: $SshAlias' click."
   code --folder-uri "vscode-remote://ssh-remote+$SshAlias$encoded"
   exit $LASTEXITCODE
