@@ -1953,7 +1953,7 @@ out="$(run SSH_KEY_SCOPE=per-agent "$S" export mistral 2>&1)"; rc=$?
 check_sh "cmd_export pins host key in .known_hosts with StrictHostKeyChecking yes and per-agent key name (#86)" \
   '[ $rc -eq 0 ] && [ -f "$T/export/ai-sandbox-mistral.known_hosts" ] && grep -q "StrictHostKeyChecking yes" "$T/export/ssh-config" && grep -q "HostKeyAlias ai-sandbox-mistral" "$T/export/ssh-config" && grep -q "IdentityFile ~/.ssh/ai-sandbox-mistral" "$T/export/ssh-config" && ! grep -q "StrictHostKeyChecking no" "$T/export/ssh-config" && tar -tzf "$T/export/ai-sandbox-mistral-desktop.tar.gz" | grep -qx "ai-sandbox-mistral.known_hosts"'
 rm -f "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub" "$T/export/ai-sandbox-mistral.known_hosts"
-out="$(run "$S" export mistral 2>&1)"; rc=$?
+out="$(run SSH_KEY_SCOPE=per-agent "$S" export mistral 2>&1)"; rc=$?
 check_sh "cmd_export without readable host key falls back to accept-new (never StrictHostKeyChecking no) (#86)" \
   '[ $rc -eq 0 ] && grep -q "StrictHostKeyChecking accept-new" "$T/export/ssh-config" && ! grep -q "StrictHostKeyChecking no" "$T/export/ssh-config" && ! grep -q "/dev/null" "$T/export/ssh-config"'
 
@@ -1975,7 +1975,7 @@ out="$(run SANDBOX_USER=agent "$S" export mistral 2>&1)"; rc=$?
 check_sh "cmd_export writes User agent under SANDBOX_USER=agent (#86)" '[ $rc -eq 0 ] && grep -q "User agent" "$T/export/ssh-config"'
 printf 'dir: local\n\tpath %s/vz\n\tcontent backup,vztmpl\n' "$T" > "$T/storage.cfg"; mkdir -p "$T/vz/dump"
 : > "$T/calls.log"
-out="$(run SANDBOX_USER=agent STORAGE_CFG="$T/storage.cfg" FORCE=1 "$S" down mistral 2>&1)"; rc=$?
+out="$(run SANDBOX_USER=agent STORAGE_CFG="$T/storage.cfg" MOCK_DUMPDIR="$T/vz/dump" MOCK_WORK='  /home/agent/proj: 1 modified, 0 new, 0 unpushed' FORCE=1 "$S" down mistral 2>&1)"; rc=$?
 check_sh "rescue_archive excludes /home/agent credential paths under SANDBOX_USER=agent (#86)" \
   '[ $rc -eq 0 ] && grep -q -- "--exclude-path /home/agent/.ssh/authorized_keys" "$T/calls.log" && grep -q -- "--exclude-path /home/agent/.vibe/.env" "$T/calls.log"'
 out="$(run SANDBOX_USER=nobody "$S" up mistral 2>&1)"; rc=$?
@@ -1996,7 +1996,7 @@ rm -f "$PD"/*.sh
 fresh
 printf 'dir: local\n\tpath %s/vz\n\tcontent backup,vztmpl\n' "$T" > "$T/storage.cfg"; mkdir -p "$T/vz/dump"
 run "$S" up mistral >/dev/null 2>&1
-out="$(run MOCK_VZDUMP_FAIL=1 STORAGE_CFG="$T/storage.cfg" FORCE=1 "$S" down mistral 2>&1)"; rc=$?
+out="$(run MOCK_VZDUMP_FAIL=1 STORAGE_CFG="$T/storage.cfg" MOCK_DUMPDIR="$T/vz/dump" MOCK_WORK='  /root/proj: 1 modified, 0 new, 0 unpushed' FORCE=1 "$S" down mistral 2>&1)"; rc=$?
 check_sh "MOCK_VZDUMP_FAIL causes rescue_archive failure and preserves CT (#84)" '[ $rc -ne 0 ] && [ -f "$T/conf/1051.conf" ] && grep -q "nothing was destroyed" <<<"$out"'
 out="$(MOCK_T="$T" "$HERE/bin/curl" -fsS https://example.invalid/unmocked 2>&1)"; rc=$?
 check_sh "mock curl fails closed (exit 22) for unmocked URLs instead of touching live network (#84)" '[ $rc -eq 22 ]'
