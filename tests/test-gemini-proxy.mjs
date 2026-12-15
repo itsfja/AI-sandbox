@@ -607,6 +607,155 @@ try {
     assert.equal(h.status, 200);
   });
 
+  // #97: limits, slow clients, and what is passed on from upstream
+  const POST = { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': PROXY_TOKEN } };
+  const HI = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] });
+  const generate = (opts = {}) => fetch(`${baseUrl}/v1beta/models/deepseek-v4-pro:generateContent`, { ...POST, body: HI, ...opts });
+  const answerOk = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }));
+  };
+  const until = async (cond, what) => {
+    for (let i = 0; i < 200; i++) {
+      if (cond()) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error(`timed out waiting for ${what}`);
+  };
+  // a request whose path and Host header go out exactly as given
+  const rawGet = (target, headers) => new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port: proxyPort, path: target, headers }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    });
+    r.on('error', reject);
+    r.end();
+  });
+
+  await test('only its own Host names are served, and //host/path is not taken for a path (#97)', async () => {
+    assert.equal(await rawGet('/healthz', { host: `127.0.0.1:${proxyPort}` }), 200);
+    assert.equal(await rawGet('/healthz', { host: `localhost:${proxyPort}` }), 200);
+    assert.equal(await rawGet('/healthz', { host: 'evil.example' }), 403);
+    assert.equal(await rawGet('/healthz', { host: `evil.example:${proxyPort}` }), 403);
+    assert.equal(await rawGet('//evil.example/healthz', {}), 400);
+    assert.equal(await rawGet('/\\evil.example/healthz', {}), 400);
+    assert.equal(await rawGet('http://evil.example/healthz', {}), 400);
+  });
+
+  await test('one request too many at once gets 503 with Retry-After, and a slot comes free again (#97)', async () => {
+    const waiting = [];
+    upstreamHandler = (req, res) => { waiting.push([req, res]); };
+    const held = Array.from({ length: 16 }, () => generate());
+    await until(() => waiting.length === 16, '16 requests upstream');
+    const extra = await generate();
+    assert.equal(extra.status, 503);
+    assert.equal(extra.headers.get('retry-after'), '1');
+    assert.equal((await extra.json()).error.status, 'UNAVAILABLE');
+    upstreamHandler = answerOk;
+    for (const [req, res] of waiting) answerOk(req, res);
+    for (const r of await Promise.all(held)) assert.equal(r.status, 200);
+    assert.equal((await generate()).status, 200);
+  });
+
+  await test('request bodies are held up to 40 MB in all; small requests still pass (#97)', async () => {
+    const waiting = [];
+    upstreamHandler = (req, res) => { waiting.push([req, res]); };
+    const big = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'x'.repeat(19 * 1024 * 1024) }] }] });
+    const held = [generate({ body: big }), generate({ body: big })];
+    await until(() => waiting.length === 2, 'two big requests upstream');
+    const third = await generate({ body: big });
+    assert.equal(third.status, 503);
+    upstreamHandler = answerOk;
+    assert.equal((await generate()).status, 200);
+    for (const [req, res] of waiting) answerOk(req, res);
+    for (const r of await Promise.all(held)) assert.equal(r.status, 200);
+    assert.equal((await generate({ body: big })).status, 200);
+  });
+
+  await test('clients that leave halfway through a body do not use up the slots (#97)', async () => {
+    for (let i = 0; i < 20; i++) {
+      await new Promise((resolve) => {
+        const r = http.request({
+          host: '127.0.0.1', port: proxyPort, method: 'POST', path: '/v1beta/models/deepseek-v4-pro:generateContent',
+          headers: { 'x-goog-api-key': PROXY_TOKEN, 'content-length': 100000 },
+        });
+        r.on('error', () => {});
+        r.on('close', resolve);
+        r.write('{"contents":', () => setTimeout(() => r.destroy(), 10));
+      });
+    }
+    upstreamHandler = answerOk;
+    await new Promise((r) => setTimeout(r, 100));
+    const all = await Promise.all(Array.from({ length: 16 }, () => generate()));
+    assert.deepEqual(all.map((r) => r.status), Array(16).fill(200));
+  });
+
+  await test('a client that reads slowly holds the upstream back, and still gets everything (#97)', async () => {
+    const total = 600;
+    let sent = 0;
+    upstreamHandler = async (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      for (; sent < total; sent++) {
+        const evt = { choices: [{ delta: { content: `${sent}:${'y'.repeat(64 * 1024)}` } }] };
+        if (!res.write(`data: ${JSON.stringify(evt)}\n\n`)) await new Promise((r) => res.once('drain', r));
+      }
+      res.end('data: [DONE]\n\n');
+    };
+    const res = await new Promise((resolve, reject) => {
+      const r = http.request({
+        host: '127.0.0.1', port: proxyPort, method: 'POST', headers: POST.headers,
+        path: '/v1beta/models/deepseek-v4-pro:streamGenerateContent?alt=sse',
+      }, resolve);
+      r.on('error', reject);
+      r.end(HI);
+    });
+    res.pause();
+    let before = -1;
+    while (sent !== before) {   // nothing is read here, so it has to stop by itself
+      before = sent;
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    assert.ok(sent < total, `the proxy took all ${total} chunks (38 MB) from upstream for a client that read none`);
+    let text = '';
+    res.setEncoding('utf8');
+    for await (const c of res) text += c;
+    const seen = [...text.matchAll(/"text":"(\d+):/g)].map((m) => Number(m[1]));
+    assert.deepEqual(seen, Array.from({ length: total }, (_, i) => i));
+  });
+
+  await test('"data: null" and malformed tool_calls in a stream are skipped, not fatal (#97)', async () => {
+    upstreamHandler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      res.write('data: null\n\ndata: 5\n\n');
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'fine', tool_calls: [null, 7, { index: 0, id: 'c1', function: { name: 'ls', arguments: '{}' } }, { index: 0, function: null }] } }] })}\n\n`);
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: null, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
+    };
+    const r = await fetch(`${baseUrl}/v1beta/models/deepseek-v4-pro:streamGenerateContent?alt=sse`, { ...POST, body: HI });
+    const parts = (await r.text()).split(/\r?\n\r?\n/).filter(Boolean)
+      .flatMap((b) => JSON.parse(b.slice(6)).candidates?.[0]?.content?.parts ?? [{ broken: b }]);
+    assert.deepEqual(parts, [{ text: 'fine' }, { functionCall: { id: 'c1', name: 'ls', args: {} } }]);
+  });
+
+  await test('an upstream error is passed on short, on one line, without the key, and as an error status (#97)', async () => {
+    upstreamHandler = (_req, res) => { res.writeHead(500, { 'content-type': 'text/html' }); res.end('e'.repeat(5 * 1024 * 1024)); };
+    let r = await generate();
+    assert.equal(r.status, 500);
+    assert.ok((await r.text()).length < 2200);
+
+    upstreamHandler = (req, res) => {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: `Bad key\n\u001b[31m${req.headers.authorization}` } }));
+    };
+    r = await generate();
+    assert.equal(r.status, 401);
+    assert.equal((await r.json()).error.message, 'Bad key [31mBearer [key]');
+
+    upstreamHandler = (_req, res) => { res.writeHead(304); res.end(); };
+    r = await generate();
+    assert.equal(r.status, 502);
+    assert.equal((await r.json()).error.message, 'Upstream answered HTTP 304');
+  });
+
   await test('empty PROXY_TOKEN fails closed on startup (#78)', async () => {
     const failPort = await getFreePort();
     const exitCode = await new Promise((resolve) => {

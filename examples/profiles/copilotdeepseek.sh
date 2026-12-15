@@ -113,7 +113,7 @@ profile_copilotdeepseek_credentials_hint() {
 #                       still sends usage data to GitHub without it, even
 #                       with your own provider and no sign-in.
 profile_copilotdeepseek_policy() {
-  local tmp parts=() i
+  local tmp parts=() vars=() i
   [ "$AGENT_AUTO_APPROVE" = on ] || parts+=('"permissions": { "disableBypassPermissionsMode": true }')
   [ "$AGENT_MCP" = on ] || parts+=('"allowedMcpServers": []')
   [ "$AGENT_CONNECTORS" = on ] || parts+=('"remoteControl": { "mode": "disabled" }')
@@ -127,9 +127,16 @@ profile_copilotdeepseek_policy() {
   } > "$tmp"
   ct_push_file "$tmp" /etc/github-copilot/managed-settings.json 444 || { rm -f "$tmp"; return 1; }
   rm -f "$tmp"
-  if [ "$AGENT_CONNECTORS" != on ]; then
-    ct_run bash -c 'grep -qx COPILOT_OFFLINE=true /etc/environment 2>/dev/null || echo COPILOT_OFFLINE=true >> /etc/environment' \
-      || return 1
-  fi
+  [ "$AGENT_CONNECTORS" = on ] || vars=(COPILOT_OFFLINE=true)
+  # in place of any earlier line, so that AGENT_CONNECTORS=on takes it away;
+  # the new file is written whole, then renamed over the old one
+  ct_run bash -c '
+    set -eu
+    f=/etc/environment
+    touch "$f"
+    { grep -v "^COPILOT_OFFLINE=" "$f" || [ $? -eq 1 ]; [ $# -eq 0 ] || printf "%s\n" "$@"; } > "$f.tmp"
+    chmod 644 "$f.tmp"
+    mv "$f.tmp" "$f"
+  ' bash ${vars[@]+"${vars[@]}"} || return 1
   echo "hardening: injected /etc/github-copilot/managed-settings.json$([ "$AGENT_CONNECTORS" = on ] || echo ', COPILOT_OFFLINE=true in /etc/environment')"
 }

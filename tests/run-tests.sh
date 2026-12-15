@@ -1314,11 +1314,31 @@ MS="$T/ct/1060/etc/github-copilot/managed-settings.json"
 check_sh "  ...managed settings (444): no bypass modes, no MCP servers, no remote control" '[ "$(stat -c %a "$MS")" = 444 ] && python3 -c "
 import json,sys; d=json.load(open(sys.argv[1]))
 assert d=={\"permissions\":{\"disableBypassPermissionsMode\":True},\"allowedMcpServers\":[],\"remoteControl\":{\"mode\":\"disabled\"}}" "$MS"'
-check "  ...and offline mode for every SSH session, added to /etc/environment once" grep -q 'grep -qx COPILOT_OFFLINE=true /etc/environment 2>/dev/null || echo COPILOT_OFFLINE=true >> /etc/environment' "$T/calls.log"
+check "  ...and offline mode for every SSH session, in /etc/environment" grep -q '^ *bash COPILOT_OFFLINE=true$' "$T/calls.log"
 : > "$T/calls.log"
 out="$(run AGENT_AUTO_APPROVE=on AGENT_MCP=on AGENT_CONNECTORS=on FORCE=1 RESCUE=0 "$S" up copilotdeepseek 2>&1)"; rc=$?
 check_sh "  ...everything on: an empty managed settings file, and no offline mode" '[ $rc -eq 0 ] && python3 -c "
-import json,sys; assert json.load(open(sys.argv[1]))=={}" "$MS" && ! grep -q COPILOT_OFFLINE "$T/calls.log"'
+import json,sys; assert json.load(open(sys.argv[1]))=={}" "$MS" && ! grep -q COPILOT_OFFLINE=true "$T/calls.log"'
+# What a profile's policy does to $T/env, an /etc/environment with lines from before
+policy_env() {   # $1 = agent, then settings
+  local p="$1"; shift
+  run AGENT_AUTO_APPROVE=off AGENT_MCP=off AGENT_CONNECTORS=off "$@" bash -c '
+    ct_run() { bash -c "${3//=\/etc\/environment/=$MOCK_T/env}" "${@:4}"; }
+    ct_push_file() { :; }
+    . "$1"; "profile_$2_policy"' bash "$(cd "$HERE/../.." && pwd)/examples/profiles/$p.sh" "$p" >/dev/null 2>&1
+}
+printf 'LANG=C.UTF-8\nCOPILOT_OFFLINE=false\nCOPILOT_OFFLINE=true\nMY_COPILOT_OFFLINE=x' > "$T/env"
+policy_env copilotdeepseek; rc=$?
+check_sh "copilotdeepseek: one COPILOT_OFFLINE line, in place of the ones from before (#97)" '[ $rc -eq 0 ] && [ "$(cat "$T/env")" = "$(printf "LANG=C.UTF-8\nMY_COPILOT_OFFLINE=x\nCOPILOT_OFFLINE=true")" ] && [ ! -e "$T/env.tmp" ]'
+policy_env copilotdeepseek AGENT_CONNECTORS=on; rc=$?
+check_sh "  ...and none once AGENT_CONNECTORS is on" '[ $rc -eq 0 ] && [ "$(cat "$T/env")" = "$(printf "LANG=C.UTF-8\nMY_COPILOT_OFFLINE=x")" ]'
+rm -f "$T/env"
+policy_env copilotdeepseek; rc=$?
+check_sh "  ...also in a container that has no /etc/environment yet" '[ $rc -eq 0 ] && [ "$(cat "$T/env")" = COPILOT_OFFLINE=true ]'
+rm -f "$T/env"; mkdir "$T/env"
+policy_env copilotdeepseek; rc=$?
+check_sh "  ...and one that cannot be read stops the build, and is not replaced" '[ $rc -ne 0 ] && [ -d "$T/env" ]'
+rm -rf "$T/env"
 printf 'COPILOT_MODEL=deepseek-chat\nDEEPSEEK_CONTEXT_TOKENS=200000\nDEEPSEEK_MAX_OUTPUT_TOKENS=32000\n' > "$T/state/copilotdeepseek/config.env"; chmod 600 "$T/state/copilotdeepseek/config.env"
 out="$(run FORCE=1 RESCUE=0 "$S" up copilotdeepseek 2>&1)"; rc=$?
 check_sh "COPILOT_MODEL picks the default (added to the model list) and the DeepSeek token limits apply" '[ $rc -eq 0 ] && python3 -c "
@@ -1443,15 +1463,20 @@ out="$(run FORCE=1 RESCUE=0 "$S" up aiderdeepseek 2>&1)"; rc=$?
 check "up aiderdeepseek with a key exits 0" [ $rc -eq 0 ]
 [ $rc -eq 0 ] || echo "$out" | tail -8
 P="$T/ct/1063/root/provision-base.sh"
-check_sh "  ...own CT and hostname, uv and aider-chat with its own Python 3.12, verify" 'grep -q "^hostname: ai-sandbox-aiderdeepseek$" "$T/conf/1063.conf" && grep -q "https://astral.sh/uv/install.sh" "$P" && grep -q "uv tool install --no-cache --python 3.12 aider-chat$" "$P" && [ "$(tail -n1 "$P")" = "aider --version" ]'
+check_sh "  ...own CT and hostname, uv and aider-chat with its own Python 3.12, verify" 'grep -q "^hostname: ai-sandbox-aiderdeepseek$" "$T/conf/1063.conf" && grep -q "https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin" "$P" && grep -q "uv tool install --no-cache --python 3.12 aider-chat$" "$P" && [ "$(tail -n1 "$P")" = "aider --version" ]'
 # shellcheck disable=SC2034  # used inside check_sh strings
 AY="$T/ct/1063/root/.aider.conf.yml"
 check_sh "  ...aider.conf.yml (600): deepseek-v4-pro in diff format, flash for commit messages, the key" '[ "$(stat -c %a "$AY")" = 600 ] && [ "$(cat "$AY")" = "$(printf "model: deepseek/deepseek-v4-pro\nweak-model: deepseek/deepseek-flash\nedit-format: diff\napi-key:\n  - deepseek=sk-test_not.real")" ]'
 check_sh "  ...the key never on a command line, and DeepSeek accepts it" '! grep -q "sk-test_not" "$T/calls.log" && grep -q "^key check: DeepSeek accepts DEEPSEEK_API_KEY$" <<<"$out"'
-check "  ...no analytics, update check or Playwright offer, set once in /etc/environment" grep -q '>> /etc/environment; done bash AIDER_ANALYTICS_DISABLE=true AIDER_CHECK_UPDATE=false AIDER_DISABLE_PLAYWRIGHT=true$' "$T/calls.log"
+check "  ...no analytics, update check or Playwright offer, in /etc/environment" grep -q '^ *bash AIDER_ANALYTICS_DISABLE=true AIDER_CHECK_UPDATE=false AIDER_DISABLE_PLAYWRIGHT=true$' "$T/calls.log"
 : > "$T/calls.log"
 out="$(run AGENT_AUTO_APPROVE=on FORCE=1 RESCUE=0 "$S" up aiderdeepseek 2>&1)"; rc=$?
 check_sh "  ...AGENT_AUTO_APPROVE=on adds AIDER_YES_ALWAYS=true" '[ $rc -eq 0 ] && grep -q "AIDER_DISABLE_PLAYWRIGHT=true AIDER_YES_ALWAYS=true$" "$T/calls.log"'
+printf 'AIDER_YES_ALWAYS=true\nAIDER_CHECK_UPDATE=true\nAIDER_DARK_MODE=true\nAIDER_ANALYTICS_DISABLE=true\n' > "$T/env"
+policy_env aiderdeepseek; rc=$?
+check_sh "  ...and with it off again, the line from before is gone; other settings stay (#97)" '[ $rc -eq 0 ] && [ "$(cat "$T/env")" = "$(printf "AIDER_DARK_MODE=true\nAIDER_ANALYTICS_DISABLE=true\nAIDER_CHECK_UPDATE=false\nAIDER_DISABLE_PLAYWRIGHT=true")" ]'
+policy_env aiderdeepseek; rc=$?
+check_sh "  ...once each, however often it runs" '[ $rc -eq 0 ] && [ "$(wc -l < "$T/env")" -eq 4 ]'
 printf 'AIDER_MODEL=deepseek/deepseek-flash\n' > "$T/state/aiderdeepseek/config.env"; chmod 600 "$T/state/aiderdeepseek/config.env"
 out="$(run FORCE=1 RESCUE=0 "$S" up aiderdeepseek 2>&1)"; rc=$?
 check_sh "AIDER_MODEL picks the main model, in Aider's own spelling too" '[ $rc -eq 0 ] && grep -qx "model: deepseek/deepseek-flash" "$AY"'
@@ -1899,6 +1924,10 @@ out="$(run RAW_URL="file://$S" "$S" update 2>&1)"; rc=$?
 check_sh "cmd_update refuses non-HTTPS file:// RAW_URL (#83)" '[ $rc -ne 0 ] && grep -q "could not fetch/validate" <<<"$out"'
 out="$(run RAW_URL="http://example.com/ai-sandbox.sh" "$S" update 2>&1)"; rc=$?
 check_sh "cmd_update refuses plaintext http:// RAW_URL (#83)" '[ $rc -ne 0 ] && grep -q "could not fetch/validate" <<<"$out"'
+piped_downloads() {   # the lines that hand a download to a shell
+  grep -hE '^[^#]*curl .*https?://.*[| ](ba)?sh( -)?$' "$S" "$(cd "$HERE/../.." && pwd)"/examples/profiles/*.sh
+}
+check_sh "every download handed to a shell is https only, redirects too (#97)" '[ "$(piped_downloads | wc -l)" -ge 5 ] && ! piped_downloads | grep -vF -e "--proto '\''=https'\'' --proto-redir '\''=https'\'' --tlsv1.2 https://"'
 
 mkdir -p "$T/state/deepseek"
 printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/deepseek/secrets.env"; chmod 600 "$T/state/deepseek/secrets.env"
