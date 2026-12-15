@@ -1874,11 +1874,11 @@ git -C "$T/ct/1051/root/repo" remote add origin "$T/ct/1051/root/bare.git"
 echo ok > "$T/ct/1051/root/repo/a.txt"
 git -C "$T/ct/1051/root/repo" add a.txt && git -C "$T/ct/1051/root/repo" commit -q -m init
 git -C "$T/ct/1051/root/repo" push -q -u origin HEAD
-# Plant malicious fsmonitor and detach HEAD with a local commit
-git -C "$T/ct/1051/root/repo" config core.fsmonitor "touch $T/fsmonitor-pwned"
+# Detach HEAD with a local commit, then plant a malicious fsmonitor before work_guard runs
 git -C "$T/ct/1051/root/repo" checkout -q --detach HEAD
 echo detached > "$T/ct/1051/root/repo/a.txt"
 git -C "$T/ct/1051/root/repo" commit -q -am detached
+git -C "$T/ct/1051/root/repo" config core.fsmonitor "touch $T/fsmonitor-pwned"
 out="$(run MOCK_GITSCAN=1 RESCUE=0 "$S" down mistral </dev/null 2>&1)"; rc=$?
 check_sh "work_guard detects detached HEAD unpushed commit and disables core.fsmonitor (#82)" '[ $rc -ne 0 ] && grep -q "1 unpushed" <<<"$out" && [ ! -e "$T/fsmonitor-pwned" ]'
 

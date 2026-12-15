@@ -1372,7 +1372,7 @@ sandbox_work_findings() {   # echoes findings for a running CT; empty = clean
       safe_repo="$(printf "%s" "$repo" | tr -cd "[:print:]")"
       cd "$repo" 2>/dev/null || { printf "  %s: cannot enter directory, so it was not checked\n" "$safe_repo"; continue; }
       if ! status_out="$(git_safe status --porcelain 2>/dev/null)"; then
-        printf "  %s: git cannot read it (or timed out), so it was not checked\n" "$safe_repo"
+        printf "  %s: git cannot read it, so it was not checked\n" "$safe_repo"
         continue
       fi
       dirty="$(printf "%s\n" "$status_out" | grep -cvE "^(\?\?|$)")" || true
