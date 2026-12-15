@@ -18,8 +18,8 @@ into implementation waves aligned with this repository's focused-PR workflow.
 | **Wave 3 (P2)** | Validation, desktop hygiene, UX & docs | [#57](https://github.com/itsfja/AI-sandbox/issues/57), [#58](https://github.com/itsfja/AI-sandbox/issues/58), [#59](https://github.com/itsfja/AI-sandbox/issues/59), [#60](https://github.com/itsfja/AI-sandbox/issues/60), [#61](https://github.com/itsfja/AI-sandbox/issues/61), [#64](https://github.com/itsfja/AI-sandbox/issues/64) | Done ([#71](https://github.com/itsfja/AI-sandbox/pull/71)) |
 | **Wave 4 (P3)** | Architecture decoupling & platform parity | [#62](https://github.com/itsfja/AI-sandbox/issues/62), [#63](https://github.com/itsfja/AI-sandbox/issues/63) | Done ([#72](https://github.com/itsfja/AI-sandbox/pull/72)) |
 | **Wave 5 (P0)** | Trust boundaries, desktop & `geminiproxy` P0 fixes | [#74](https://github.com/itsfja/AI-sandbox/issues/74), [#75](https://github.com/itsfja/AI-sandbox/issues/75), [#76](https://github.com/itsfja/AI-sandbox/issues/76), [#77](https://github.com/itsfja/AI-sandbox/issues/77), [#78](https://github.com/itsfja/AI-sandbox/issues/78) | Done ([#87](https://github.com/itsfja/AI-sandbox/pull/87)) |
-| **Wave 6 (P1)** | Firewall, remote dispatcher, locking & bake hardening | [#79](https://github.com/itsfja/AI-sandbox/issues/79), [#80](https://github.com/itsfja/AI-sandbox/issues/80), [#81](https://github.com/itsfja/AI-sandbox/issues/81), [#82](https://github.com/itsfja/AI-sandbox/issues/82), [#83](https://github.com/itsfja/AI-sandbox/issues/83) | In PR (`fix/wave-6`) |
-| **Wave 7 (P2/P3)** | CI/testing, docs/governance & in-CT isolation | [#84](https://github.com/itsfja/AI-sandbox/issues/84), [#85](https://github.com/itsfja/AI-sandbox/issues/85), [#86](https://github.com/itsfja/AI-sandbox/issues/86) | Next |
+| **Wave 6 (P1)** | Firewall, remote dispatcher, locking & bake hardening | [#79](https://github.com/itsfja/AI-sandbox/issues/79), [#80](https://github.com/itsfja/AI-sandbox/issues/80), [#81](https://github.com/itsfja/AI-sandbox/issues/81), [#82](https://github.com/itsfja/AI-sandbox/issues/82), [#83](https://github.com/itsfja/AI-sandbox/issues/83) | Done ([#88](https://github.com/itsfja/AI-sandbox/pull/88)) |
+| **Wave 7 (P2/P3)** | CI/testing, docs/governance & in-CT isolation | [#84](https://github.com/itsfja/AI-sandbox/issues/84), [#85](https://github.com/itsfja/AI-sandbox/issues/85), [#86](https://github.com/itsfja/AI-sandbox/issues/86) | In PR (`fix/wave-7`) |
 
 ---
 
@@ -49,14 +49,14 @@ into implementation waves aligned with this repository's focused-PR workflow.
 | [#76](https://github.com/itsfja/AI-sandbox/issues/76) | P0 | Effectiveness / Bug | S | `ai-sandbox-desktop.sh`, `tests/run-remote-tests.sh` | Done ([#87](https://github.com/itsfja/AI-sandbox/pull/87)) | Fix stock macOS Bash 3.2 `set -u` empty-array crashes, remove `2>&1` private-key corruption, fix `read_settings` trailing whitespace, `awk` `Match`/case handling, and `init` edge cases. |
 | [#77](https://github.com/itsfja/AI-sandbox/issues/77) | P0 | Security / Bug | M | `ai-sandbox.ps1`, `vscode-connect.ps1` | Done ([#87](https://github.com/itsfja/AI-sandbox/pull/87)) | Fix `[CmdletBinding()]` `ssh` arg hijacking, SID-based `Lock-KeyFile` stripping explicit ACEs, `Invoke-SshWithInput` `IOException`/quoting, PS 5.1 `agents --meta` stderr crash, UTF-8 settings, and `\z` regexes. |
 | [#78](https://github.com/itsfja/AI-sandbox/issues/78) | P0 | Security / Bug | M | `examples/profiles/geminiproxy.sh`, `tests/test-gemini-proxy.mjs` | Done ([#87](https://github.com/itsfja/AI-sandbox/pull/87)) | Fix cross-provider API key leak, top-level async daemon crashes, fail-open `PROXY_TOKEN`, redirect SSRF, unbounded upstream/SSE/tool buffers, 413 delivery, and `/healthz` fail-closed. |
-| [#79](https://github.com/itsfja/AI-sandbox/issues/79) | P1 | Security | M | `ai-sandbox.sh`, `tests/run-tests.sh` | In PR (`fix/wave-6`) | Remove unscoped UDP 68->67 bypass, warn on empty `EGRESS_DNS` under `lan-block`, close IPv6/special-range gaps, support `INGRESS_SSH_ALLOW`, and fail closed / sync `pve-firewall` enforcement. |
-| [#80](https://github.com/itsfja/AI-sandbox/issues/80) | P1 | Security | M | `ai-sandbox-remote.sh`, `tests/run-remote-tests.sh` | In PR (`fix/wave-6`) | Enforce `require_owner_safe` in `install-script`/`config_value`/`remote_secret`/`remote_key`, bound `remote_secret` stdin & file size, add `flock`+rollback to `remote_profile`/`rewrite_auth_keys`, tighten `restricted_re`. |
-| [#81](https://github.com/itsfja/AI-sandbox/issues/81) | P1 | Security / Bug | S | `ai-sandbox.sh`, `tests/run-tests.sh` | In PR (`fix/wave-6`) | Verify ancestor PID in `hook_lock()` before passthrough; move default `LOCK_DIR` to root-only `0700` `/run/ai-sandbox`, validate `GUARD_STAMP`, and defer `SHARED_LOCK`. |
-| [#82](https://github.com/itsfja/AI-sandbox/issues/82) | P1 | Effectiveness / Bug | M | `ai-sandbox.sh`, `examples/profiles/copilotdeepseek.sh`, `tests/run-tests.sh` | In PR (`fix/wave-6`) | Fix `require_root_safe` `0002`–`0007` bypass, CSV globbing, work-guard fail-open/`.git/config`, `golden_leak_check`/`golden_strip_script` (preserve `/root/.cache/copilot`), Mistral `.env` synthesis, `clobber_disk`, atomic host writes. |
-| [#83](https://github.com/itsfja/AI-sandbox/issues/83) | P1 | Security / Bug | S | `ai-sandbox.sh`, `examples/profiles/{codexdeepseek,geminiproxy,opencode,copilotdeepseek,goosedeepseek}.sh` | In PR (`fix/wave-6`) | Enforce `--proto '=https' --tlsv1.2` + same-FS locked auto-update, harden `codexdeepseek` host curl + pre-push `jq`, share `10#`-safe egress helper, and reject leading-zero token counts. |
-| [#84](https://github.com/itsfja/AI-sandbox/issues/84) | P2 | Testing / CI | M | `.github/workflows/tests.yml`, `tests/*` | Open | Pin CI actions & `PSScriptAnalyzer`, harden `pct`/`vzdump`/`curl` mocks, fix test `/tmp` leaks, and add `pwsh`/desktop/`vscode-connect`/`geminiproxy` tests. |
-| [#85](https://github.com/itsfja/AI-sandbox/issues/85) | P2 | Documentation | S | `README.md`, `cheatsheet.md`, `.gitattributes`, `SECURITY.md` | Open | Reconcile post-Wave-4 & `geminiproxy` docs, document threat-model caveats, enforce LF on mocks/`.mjs`, add `SECURITY.md`/`dependabot.yml`, and publish versioned tags. |
-| [#86](https://github.com/itsfja/AI-sandbox/issues/86) | P3 | Architecture / Security | L | `ai-sandbox.sh`, `examples/profiles/geminiproxy.sh` | Open | Run AI agents as a non-root in-CT user (enforcing Layer-1 policies & `geminiproxy` key isolation), add `pids.max` cap, and support per-agent SSH keys + pinned `export` `known_hosts`. |
+| [#79](https://github.com/itsfja/AI-sandbox/issues/79) | P1 | Security | M | `ai-sandbox.sh`, `tests/run-tests.sh` | Done ([#88](https://github.com/itsfja/AI-sandbox/pull/88)) | Remove unscoped UDP 68->67 bypass, warn on empty `EGRESS_DNS` under `lan-block`, close IPv6/special-range gaps, support `INGRESS_SSH_ALLOW`, and fail closed / sync `pve-firewall` enforcement. |
+| [#80](https://github.com/itsfja/AI-sandbox/issues/80) | P1 | Security | M | `ai-sandbox-remote.sh`, `tests/run-remote-tests.sh` | Done ([#88](https://github.com/itsfja/AI-sandbox/pull/88)) | Enforce `require_owner_safe` in `install-script`/`config_value`/`remote_secret`/`remote_key`, bound `remote_secret` stdin & file size, add `flock`+rollback to `remote_profile`/`rewrite_auth_keys`, tighten `restricted_re`. |
+| [#81](https://github.com/itsfja/AI-sandbox/issues/81) | P1 | Security / Bug | S | `ai-sandbox.sh`, `tests/run-tests.sh` | Done ([#88](https://github.com/itsfja/AI-sandbox/pull/88)) | Verify ancestor PID in `hook_lock()` before passthrough; move default `LOCK_DIR` to root-only `0700` `/run/ai-sandbox`, validate `GUARD_STAMP`, and defer `SHARED_LOCK`. |
+| [#82](https://github.com/itsfja/AI-sandbox/issues/82) | P1 | Effectiveness / Bug | M | `ai-sandbox.sh`, `examples/profiles/copilotdeepseek.sh`, `tests/run-tests.sh` | Done ([#88](https://github.com/itsfja/AI-sandbox/pull/88)) | Fix `require_root_safe` `0002`–`0007` bypass, CSV globbing, work-guard fail-open/`.git/config`, `golden_leak_check`/`golden_strip_script` (preserve `/root/.cache/copilot`), Mistral `.env` synthesis, `clobber_disk`, atomic host writes. |
+| [#83](https://github.com/itsfja/AI-sandbox/issues/83) | P1 | Security / Bug | S | `ai-sandbox.sh`, `examples/profiles/{codexdeepseek,geminiproxy,opencode,copilotdeepseek,goosedeepseek}.sh` | Done ([#88](https://github.com/itsfja/AI-sandbox/pull/88)) | Enforce `--proto '=https' --tlsv1.2` + same-FS locked auto-update, harden `codexdeepseek` host curl + pre-push `jq`, share `10#`-safe egress helper, and reject leading-zero token counts. |
+| [#84](https://github.com/itsfja/AI-sandbox/issues/84) | P2 | Testing / CI | M | `.github/workflows/tests.yml`, `tests/*` | In PR (`fix/wave-7`) | Pin CI actions & `PSScriptAnalyzer`, harden `pct`/`vzdump`/`curl` mocks, fix test `/tmp` leaks, and add `pwsh`/desktop/`vscode-connect`/`geminiproxy` tests. |
+| [#85](https://github.com/itsfja/AI-sandbox/issues/85) | P2 | Documentation | S | `README.md`, `cheatsheet.md`, `.gitattributes`, `SECURITY.md`, `.github/dependabot.yml` | In PR (`fix/wave-7`) | Reconcile post-Wave-4 & `geminiproxy` docs, document threat-model caveats, enforce LF on mocks/`.mjs`, and add `SECURITY.md`/`dependabot.yml`. |
+| [#86](https://github.com/itsfja/AI-sandbox/issues/86) | P3 | Architecture / Security | L | `ai-sandbox.sh`, `ai-sandbox-remote.sh`, `examples/profiles/geminiproxy.sh` | In PR (`fix/wave-7`) | Support non-root `SANDBOX_USER` & `_geminiproxy` isolation, enforce `PIDS_MAX` cgroup2 cap, add `SSH_KEY_SCOPE=per-agent`, and pin `export` `known_hosts`. |
 
 *Effort key:* **XS** (< 30 min), **S** (1–2 hours), **M** (half day), **L** (1–2 days).
 
@@ -148,7 +148,7 @@ Completed on `main` via PR [#72](https://github.com/itsfja/AI-sandbox/pull/72):
 
 ---
 
-### Wave 5 — P0: Trust Boundaries, Desktop & `geminiproxy` Critical Fixes
+### Wave 5 — P0: Trust Boundaries, Desktop & `geminiproxy` Critical Fixes *(Done)*
 
 Close critical post-Wave-4 security and cross-platform breakage findings from the deep-dive audit:
 
@@ -175,25 +175,25 @@ Close critical post-Wave-4 security and cross-platform breakage findings from th
 
 ---
 
-### Wave 6 — P1: Firewall, Remote Dispatcher, Locking & Bake Hardening
+### Wave 6 — P1: Firewall, Remote Dispatcher, Locking & Bake Hardening *(Done)*
 
-1. **Firewall egress & enforcement ([#79](https://github.com/itsfja/AI-sandbox/issues/79))** — Remove unscoped UDP 68->67 bypass, order `lan-block` ahead of default port 53, close IPv6/special-range gaps, and verify/sync `pve-firewall`.
-2. **`ai-sandbox-remote.sh` hardening ([#80](https://github.com/itsfja/AI-sandbox/issues/80))** — Add `require_root_safe` across `install-script`/`config_value`/`remote_secret`/`remote_key`, bound `remote_secret` reads & file size, add `flock`+rollback traps, tighten `restricted_re`, and lock down `--remote` env overrides.
+1. **Firewall egress & enforcement ([#79](https://github.com/itsfja/AI-sandbox/issues/79))** — Remove unscoped UDP 68->67 bypass, order `lan-block` ahead of default port 53, close IPv6/special-range gaps, support `INGRESS_SSH_ALLOW`, and fail closed / sync `pve-firewall`.
+2. **`ai-sandbox-remote.sh` hardening ([#80](https://github.com/itsfja/AI-sandbox/issues/80))** — Add `require_owner_safe` across `install-script`/`config_value`/`remote_secret`/`remote_key`, bound `remote_secret` reads & file size, add `flock`+rollback traps, tighten `restricted_re`, and lock down `--remote` env overrides.
 3. **`hook_lock()` & `LOCK_DIR` hardening ([#81](https://github.com/itsfja/AI-sandbox/issues/81))** — Check ancestor PID in `hook_lock()`, move default `LOCK_DIR` to root-only `0700` `/run/ai-sandbox`, validate `GUARD_STAMP`, and defer `SHARED_LOCK`.
 4. **Host correctness & bake gaps ([#82](https://github.com/itsfja/AI-sandbox/issues/82))** — Fix `require_root_safe` `0002`–`0007` bug, CSV globbing, work-guard fail-open/`.git/config`, `golden_leak_check`/`golden_strip_script` (preserve `/root/.cache/copilot`), Mistral `.env` synthesis, `clobber_disk`, and atomic host writes.
 5. **Supply-chain fetches & shared profile validation ([#83](https://github.com/itsfja/AI-sandbox/issues/83))** — Enforce `--proto '=https' --tlsv1.2` + same-FS locked auto-update, harden `codexdeepseek` host curl, share `10#`-safe egress helper, and reject leading-zero token counts.
 
 ---
 
-### Wave 7 — P2/P3: CI/Testing, Docs/Governance & In-CT Isolation
+### Wave 7 — P2/P3: CI/Testing, Docs/Governance & In-CT Isolation *(In PR)*
 
 1. **CI supply chain, mock fidelity & test coverage ([#84](https://github.com/itsfja/AI-sandbox/issues/84))** — Pin CI actions & `PSScriptAnalyzer`, harden `pct`/`vzdump`/`curl` mocks, clean test `/tmp` dirs, and add `pwsh`/desktop/`vscode-connect`/`geminiproxy` tests.
-2. **Documentation sync & repo governance ([#85](https://github.com/itsfja/AI-sandbox/issues/85))** — Sync `README.md`/`cheatsheet.md`, document threat-model caveats, enforce LF on mocks/`.mjs`, add `SECURITY.md`/`dependabot.yml`, and publish versioned tags.
-3. **Non-root in-CT isolation & per-agent SSH keys ([#86](https://github.com/itsfja/AI-sandbox/issues/86))** — Run agents as a dedicated unprivileged in-CT user (enforcing Layer-1 policies & `geminiproxy` key isolation), add `pids.max` cap, and support per-agent SSH keys + pinned `export` `known_hosts`.
+2. **Documentation sync & repo governance ([#85](https://github.com/itsfja/AI-sandbox/issues/85))** — Sync `README.md`/`cheatsheet.md`, document threat-model caveats, enforce LF on mocks/`.mjs`, and add `SECURITY.md`/`dependabot.yml`.
+3. **Non-root in-CT isolation & per-agent SSH keys ([#86](https://github.com/itsfja/AI-sandbox/issues/86))** — Support non-root `SANDBOX_USER` & `_geminiproxy` service-user isolation, add `PIDS_MAX` cgroup2 cap, support `SSH_KEY_SCOPE=per-agent`, and pin `export` `known_hosts`.
 
 ---
 
 ## Tracking Hygiene
 
-- Reference the corresponding issue (`Fixes #NN`) in each PR and keep CI green (`bash -n`, `shellcheck -S warning`, `tests/run-tests.sh`, `tests/run-remote-tests.sh`, `tests/test-gemini-proxy.mjs`, and `PSScriptAnalyzer`).
+- Reference the corresponding issue (`Fixes #NN`) in each PR and keep CI green (`bash -n`, `node --check`, `shellcheck -S warning`, `tests/run-tests.sh`, `tests/run-remote-tests.sh`, `tests/test-gemini-proxy.mjs`, `tests/test-powershell.ps1`, and `PSScriptAnalyzer`).
 - As waves complete, mark items done here or roll completed milestones into the [README Roadmap](README.md#roadmap).

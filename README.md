@@ -591,12 +591,16 @@ wins, then the agent's file, then the global one.
 | `BRIDGE` | `vmbr0` | network bridge (needs DHCP) |
 | `TEMPLATE` | newest Debian 12 | e.g. `local:vztmpl/debian-12-standard_...tar.zst` |
 | `SSH_PUBKEY` | managed keypair | use an existing public key instead |
-| `SSH_KEY_FILE` | `STATE_DIR/ssh/ai-sandbox` | where the managed keypair lives |
+| `SSH_KEY_SCOPE` | `shared` | `shared` (one keypair for all agents) or `per-agent` (`STATE_DIR/<agent>/ssh/ai-sandbox`, saved on desktops as `~/.ssh/ai-sandbox-<agent>`) |
+| `SSH_KEY_FILE` | `STATE_DIR/ssh/ai-sandbox` (or `STATE_DIR/<agent>/ssh/ai-sandbox` when `SSH_KEY_SCOPE=per-agent`) | where the managed keypair lives |
+| `PIDS_MAX` | `512` | host-enforced `lxc.cgroup2.pids.max` per CT (`32`..`65535`, or `off`) to stop fork bombs |
+| `SANDBOX_USER` | `root` | `root` (default) or an unprivileged Linux user inside the CT (e.g. `agent`), enabling `PermitRootLogin no` and keeping `/etc/*` managed policies tamper-resistant |
 | `MAC_FILE`, `CT_MAC` | `STATE_DIR/<agent>/mac` | retained MAC store / pin a specific MAC |
 | `SECRETS_FILE` | `STATE_DIR/<agent>/secrets.env` | the agent's credential store |
 | `HOOK` | `on` | attach the GUI lifecycle hookscript |
 | `CLOBBER` | `discard` | post-stop rootfs wipe: `discard` / `zero` / `off` |
 | `SANDBOX_TAG` | `ai-sandbox` | ownership tag enforced by the guard |
+| `LOCK_DIR` | `/run/ai-sandbox` | root-only (`0700`) directory for per-agent and shared `flock` files |
 | `EXPORT_DIR` | `/root/ai-sandbox-export/<agent>` | where `export` writes the desktop bundle |
 | `HOST_IP` | first of `hostname -I` | host address in `export`'s scp hint |
 | `AUTO_UPDATE` | `check` | `check`: `up`/`bake` say when the script differs from `main`; `on`: also install it and re-run; `off`: never fetch (see [Self-check and update](#self-check-and-update)) |
@@ -610,10 +614,12 @@ wins, then the agent's file, then the global one.
 | `AGENT_MCP` | `off` | allow MCP servers |
 | `AGENT_AUTO_APPROVE` | `off` | allow auto-approve / YOLO / bypass modes |
 | `FIREWALL` | `on` | attach `firewall=1` and manage `/etc/pve/firewall/<CTID>.fw` |
+| `FIREWALL_REQUIRE_HOST` | `on` | `on` = fail closed if Datacenter firewall, node firewall (`host.fw`), or `pve-firewall.service` is inactive; `off` = warn and continue |
 | `EGRESS_POLICY` | `lan-block` | `lan-block` / `strict` / `off` |
 | `EGRESS_ALLOW` | — | comma-separated outbound holes: `IP` or `IP/CIDR` opens every port on it; `IP:PORT`, `IP/CIDR:PORT` or `[IPv6]:PORT` opens one TCP port (`:PORT/udp` for UDP) |
 | `EGRESS_DENY` | — | extra CIDRs `lan-block` drops — set it to your site's public IPv6 prefix (e.g. your /48) |
 | `EGRESS_DNS` | — | comma-separated resolver IPs, the only addresses the sandbox may reach on port 53; empty = any address (see [the firewall](#2-host-enforced-proxmox-lxc-firewall-outside-container-control)) |
+| `INGRESS_SSH_ALLOW` | — | optional comma-separated source IP/CIDRs allowed inbound to sandbox SSH (port 22); empty = any source |
 | `FW_DIR` | `/etc/pve/firewall` | Proxmox firewall config directory |
 | `STATE_DIR` | `/root/.ai-sandbox` | host state root (environment only) |
 | `GOLDEN_CTIDS` | `1048,1049` | the two CT IDs `bake` alternates between (global config only) |
@@ -820,11 +826,7 @@ What the desktop key can and cannot do:
   into the cluster filesystem) and only after the new content is checked: a
   failed read or write, such as a full `/tmp`, leaves the file as it was.
 
-Settings: `-PveHost` beats `desktop.env`, which beats `$env:PVE_HOST`;
-`desktop.env` also holds `PVE_KEY` (the desktop key) and `PVE_DIR` (where
-the scripts live on the host, default `/root`). A Linux/macOS version of the
-desktop command is not written yet; there, use `ssh -i <key> root@pve <verb>`
-against the same dispatcher.
+Settings: `-PveHost` / `--pve-host` beats `desktop.env` (`%USERPROFILE%\.ai-sandbox\desktop.env` on Windows, `~/.ai-sandbox/desktop.env` on Linux/macOS), which beats `$env:PVE_HOST` / `$PVE_HOST`; `desktop.env` also holds `PVE_KEY` (the desktop key) and `PVE_DIR` (where the scripts live on the host, default `/root`). On Linux and macOS, use `./ai-sandbox-desktop.sh` with the same verbs (`init --pve-host root@<ip>`, `up <agent> --code`, `secret <agent> --from-clipboard` / `--stdin`, `profile <file.sh>`, `connect`, `ssh`, `down`, `reset`).
 
 ## From your desktop (export)
 
@@ -1398,30 +1400,46 @@ Mistral-specific:
 
 ## Tests
 
-`tests/run-tests.sh` dry-runs the script against mock `pct`, `pveam`,
-`pvesm`, `vzdump`, `systemd-run`, and `systemctl` commands: argument
-handling, config precedence and safety, a full `up`, the ownership guard,
-the GUI hook path (including GUI Stop's deferred park), `down`, `export`,
-the work guard and rescue retention, egress rules, the self-check,
-`sshinfo`, and two agents running in parallel. It needs root, bash, python3, and
-`ssh-keygen`, and refuses to run on a real Proxmox host:
+Four automated test suites cover the host script, restricted dispatcher, desktop
+wrappers, and the `geminiproxy` loopback proxy:
 
-```bash
-sudo bash tests/run-tests.sh
-```
+- `tests/run-tests.sh` dry-runs `ai-sandbox.sh` against offline mock `pct`,
+  `pveam`, `pvesm`, `vzdump`, `curl`, `systemd-run`, and `systemctl` commands
+  (requires root, bash, python3, and `ssh-keygen`; refuses to run on a real
+  Proxmox host):
+  ```bash
+  sudo bash tests/run-tests.sh
+  ```
+- `tests/run-remote-tests.sh` tests `ai-sandbox-remote.sh`,
+  `ai-sandbox-desktop.sh`, and `vscode-connect.sh` as any user:
+  ```bash
+  bash tests/run-remote-tests.sh
+  ```
+- `tests/test-gemini-proxy.mjs` tests the `geminiproxy` translation proxy
+  (auth, routing, streaming, tool calls, schema depth, SSRF/redirect blocking,
+  and adversarial error handling):
+  ```bash
+  node tests/test-gemini-proxy.mjs
+  ```
+- `tests/test-powershell.ps1` runs runtime tests against `ai-sandbox.ps1` and
+  `vscode-connect.ps1` under `pwsh`:
+  ```powershell
+  pwsh -NoProfile -File tests/test-powershell.ps1
+  ```
 
-CI (`.github/workflows/tests.yml`) runs it on every push to `main` and
-every pull request, after a syntax check, ShellCheck (`-S warning`), and a
-check that the scripts are executable in git. When writing a test, use
-`check_sh "desc" 'a && b'` for a compound condition: `check "desc" a && b`
-only runs `a` inside the check, so `b` is never counted.
+CI (`.github/workflows/tests.yml`) runs all four suites on every push to `main`
+and every pull request, along with `bash -n`, `node --check`, ShellCheck
+(`-S warning`), PowerShell parser + pinned `PSScriptAnalyzer`, and an
+executable-bit check. When writing a Bash test, use `check_sh "desc" 'a && b'`
+for a compound condition: `check "desc" a && b` only runs `a` inside the check,
+so `b` is never counted.
 
-It proves the script's logic, not Proxmox's behaviour: test a real build
-on your PVE host before relying on a change.
+The dry-run suite proves the scripts' logic, not Proxmox's behaviour: test a
+real build on your PVE host before relying on a change.
 
 ## Roadmap
 
-Work is tracked as PTFs (fixes delivered as PRs):
+Work is tracked as PTFs and hardening waves (see [forwardload.md](forwardload.md)):
 
 1. **PTF 1 — profiles and instances** *(done)*: the Mistral
    sandbox refactored into an agent profile; per-agent instances that
@@ -1441,9 +1459,10 @@ Work is tracked as PTFs (fixes delivered as PRs):
    `/root/.ai-sandbox/profiles/<agent>.sh`, checked before it is
    sourced; Codex CLI as a shipped example (Claude Code on DeepSeek
    started as one and is built in now).
-6. **PTF 6 — desktop control** *(done)*: `ai-sandbox.ps1` drives
-   `up`/`down`/`status`, secrets and drop-in profiles from a Windows desktop
-   through `ai-sandbox-remote.sh`, a restricted-key dispatcher on the host
+6. **PTF 6 — desktop control** *(done)*: `ai-sandbox.ps1` (Windows) and
+   `ai-sandbox-desktop.sh` (Linux/macOS) drive `up`/`down`/`status`,
+   secrets and drop-in profiles from a desktop through `ai-sandbox-remote.sh`,
+   a restricted-key dispatcher on the host
    (see [Driving it from your desktop](#driving-it-from-your-desktop-restricted-key)).
 7. **DeepSeek, OpenCode and a cheat sheet** *(done)*: Claude Code on
    DeepSeek as the built-in `deepseek` agent; OpenCode on DeepSeek as a
@@ -1468,13 +1487,17 @@ Work is tracked as PTFs (fixes delivered as PRs):
     whether it accepts the key, so a refused key, or an account that can no
     longer pay, is a plain warning in the build output instead of an error
     inside the sandbox later.
-12. **More agents on DeepSeek** *(this release)*: seven more example
-    drop-ins run coding agents on DeepSeek with the same key: Codex CLI,
-    Crush, GitHub Copilot CLI, Qwen Code, the Cline CLI, Aider and Goose
-    (CT 1058 to 1064), each tried end to end in a sandbox first. Gemini CLI
-    itself still has no documented way to use DeepSeek
-    ([issue 38](https://github.com/itsfja/AI-sandbox/issues/38)); Qwen Code,
-    a fork of it, can.
+12. **More agents on DeepSeek & `geminiproxy`** *(done)*: eight example
+    drop-ins run coding agents on DeepSeek or OpenAI-compatible APIs: Codex CLI,
+    Crush, GitHub Copilot CLI, Qwen Code, the Cline CLI, Aider, Goose, and
+    `geminiproxy` (CT 1058 to 1065).
+13. **Security hardening & least-privilege isolation (Waves 1–7)** *(done)*:
+    host-side IP lookup, `vzdump` credential exclusions, fail-closed
+    `pve-firewall` enforcement + `INGRESS_SSH_ALLOW`, root-only `LOCK_DIR` +
+    ancestor-verified `hook_lock`, hardened `ai-sandbox-remote.sh` & desktop
+    wrappers (`ai-sandbox-desktop.sh` / `ai-sandbox.ps1`), `PIDS_MAX` cgroup2
+    PID limits, opt-in non-root `SANDBOX_USER` + `_geminiproxy` service user,
+    `SSH_KEY_SCOPE=per-agent`, and pinned `export` `known_hosts`.
 
 Decisions so far: parallel instances (one CT per agent from a shared
 golden template); both API keys and subscription tokens supported where
@@ -1482,31 +1505,51 @@ the provider allows; weekly bake, no CLI update at spawn by default.
 
 ## Security notes
 
+See [SECURITY.md](SECURITY.md) for vulnerability reporting and the full threat
+model. Key points and explicit caveats:
+
 - No credentials are stored in this repository (see `.gitignore`). Each
   agent's credential and the sandbox SSH private key live only on the
   host (`/root/.ai-sandbox`) and inside the ephemeral container — until
-  you run `export`, after which a copy of the private key also exists on
-  your desktop.
-- Containers are unprivileged with nesting enabled.
-- Root access to a sandbox is key-only, by construction: root's password
-  is locked, the script never sets one, and provisioning pins
-  `PermitRootLogin prohibit-password`.
+  a desktop fetches the sandbox key via `connect` or `export`.
+- Containers are unprivileged with nesting enabled and a host-side cgroup2
+  PID limit (`PIDS_MAX=512` by default) to prevent fork bombs.
+- **In-CT privilege (`SANDBOX_USER` & `_geminiproxy`):** by default
+  (`SANDBOX_USER=root`), SSH access is key-only (`PermitRootLogin prohibit-password`),
+  and the agent runs as container root (meaning it could edit `/etc/*` Layer-1
+  policies inside its own CT). Set `SANDBOX_USER=agent` to isolate sessions
+  under an unprivileged user (`PermitRootLogin no`, no passwordless `sudo`),
+  keeping `/etc/*` policies (`444 root:root`) and `geminiproxy`'s
+  `_geminiproxy`-owned `upstream.env` (`600`) tamper-resistant.
+- **Sandbox SSH key scope (`SSH_KEY_SCOPE`):** default `SSH_KEY_SCOPE=shared`
+  uses one keypair across all sandboxes. Set `SSH_KEY_SCOPE=per-agent` to keep
+  separate keypairs per agent (`STATE_DIR/<agent>/ssh/ai-sandbox` on the host,
+  `~/.ssh/ai-sandbox-<agent>` on desktops).
+- **Drop-in profiles (`REMOTE_PROFILES`):** drop-in `.sh` files are sourced as
+  host `root`. `REMOTE_PROFILES` defaults to `off`; enabling `REMOTE_PROFILES=on`
+  effectively trusts the restricted desktop key with host-root code execution.
+- **Rescue backups (`vzdump`):** pre-teardown rescue archives exclude injected
+  credentials (`profile_<agent>_credential_paths`, `authorized_keys`, SSH host
+  keys, `.netrc`, `.git-credentials`, `.npmrc`), but still archive everything in
+  the agent's workspace (`/root`, `/home`). Protect backup storage accordingly
+  and use least-privileged, revocable credentials.
 - Config files are parsed, never executed, and refused unless root-owned
   and not group/world-writable.
-- Treat a sandbox like a CI job: least-privileged, revocable credentials
-  only, one per agent.
 - Clobber protects the stopped CT's disk only; for physical-theft threat
   models, LUKS-encrypt the PVE host.
 - Destructive operations are ownership-guarded and fail closed in GUI
   hooks.
 - The script never replaces itself unless you ask: by default the
   self-check only reports that `main` has changed (`AUTO_UPDATE=check`),
-  and a GUI Start never fetches code.
-- Desktop connections through the scripts' `ai-sandbox-<agent>` entries pin
-  each rebuild's SSH host key, read by the host from inside the container,
-  so another device on your LAN cannot pose as a sandbox to them.
+  uses HTTPS (`TLS 1.2+`), and a GUI Start never fetches code.
+- Desktop connections (`ai-sandbox.ps1`, `ai-sandbox-desktop.sh`,
+  `vscode-connect.*`) and `export` bundles pin each rebuild's SSH host key
+  (`StrictHostKeyChecking yes` in `ai-sandbox-<agent>.known_hosts`), prepended
+  to the top of `~/.ssh/config` so an earlier `Host *` cannot disable pinning.
 - The isolation boundary includes **tool and connector access**, not
   just the container: every build disables the agent's connectors, MCP
   servers, and auto-approve by default and attaches a host-enforced
-  egress firewall; disable account-level connectors at the provider too
+  egress firewall (`FIREWALL_REQUIRE_HOST=on` fails closed if Proxmox's
+  Datacenter/node firewall or `pve-firewall.service` is off); disable
+  account-level connectors at the provider too
   (see [Connector & egress hardening](#connector--egress-hardening)).

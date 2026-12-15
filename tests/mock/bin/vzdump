@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 echo "vzdump $*" >> "$MOCK_T/calls.log"
-[ "$1" = path ] && echo /dev/mock-thin-$RANDOM
+# MOCK_VZDUMP_FAIL=1: simulate a failed backup so rescue_archive abort path is tested
+if [ -n "${MOCK_VZDUMP_FAIL:-}" ]; then
+  echo "ERROR: mock vzdump failure (backup storage full)" >&2
+  exit 1
+fi
+# Simulate --mode stop invoking the pre-stop hook if requested (real vzdump
+# stops, archives, and restarts a running CT)
+case " $* " in
+  *" --mode stop "*)
+    if [ -n "${MOCK_VZDUMP_HOOK:-}" ] && [ -x "${MOCK_VZDUMP_HOOK}" ]; then
+      "${MOCK_VZDUMP_HOOK}" hook "$1" pre-stop || exit 1
+    fi ;;
+esac
 # MOCK_DUMPDIR=<dir>: write an archive (and its log) there, named and
 # announced like real vzdump; a sequence number keeps names unique and ordered
 if [ -n "${MOCK_DUMPDIR:-}" ]; then

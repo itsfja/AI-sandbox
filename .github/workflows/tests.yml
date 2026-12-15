@@ -5,20 +5,25 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Scripts are executable in git
         # the PVE hook shim execs ai-sandbox.sh directly from a clone
         run: |
           bad=0
-          for f in ai-sandbox.sh ai-sandbox-remote.sh ai-sandbox-desktop.sh vscode-connect.sh tests/run-tests.sh tests/run-remote-tests.sh tests/mock/bin/*; do
+          for f in ai-sandbox.sh ai-sandbox-remote.sh ai-sandbox-desktop.sh vscode-connect.sh tests/run-tests.sh tests/run-remote-tests.sh tests/test-gemini-proxy.mjs tests/mock/bin/*; do
             mode="$(git ls-files -s -- "$f" | cut -d' ' -f1)"
             [ "$mode" = 100755 ] || { echo "::error file=$f::mode $mode, expected 100755 (git update-index --chmod=+x $f)"; bad=1; }
           done
@@ -33,31 +38,38 @@ jobs:
           bash -n tests/run-tests.sh
           bash -n tests/run-remote-tests.sh
           for f in examples/profiles/*.sh; do bash -n "$f"; done
+          node --check tests/test-gemini-proxy.mjs
 
       - name: ShellCheck
         run: shellcheck -S warning ai-sandbox.sh ai-sandbox-remote.sh ai-sandbox-desktop.sh vscode-connect.sh tests/run-tests.sh tests/run-remote-tests.sh tests/mock/bin/* examples/profiles/*.sh
 
       - name: Dry-run tests (mock Proxmox)
-        # needs root for /run/lock and ssh-keygen; refuses to run where /etc/pve exists
+        # needs root for /run/ai-sandbox and ssh-keygen; refuses to run where /etc/pve exists
         run: sudo bash tests/run-tests.sh
 
-      - name: Restricted-key dispatcher tests
-        # as a normal user: the dispatcher drives a stub ai-sandbox.sh in a temp dir
+      - name: Restricted-key dispatcher & desktop tests
+        # as a normal user: drives stub ai-sandbox.sh and desktop scripts in temp dirs
         run: bash tests/run-remote-tests.sh
 
       - name: Gemini proxy integration tests
         run: node tests/test-gemini-proxy.mjs
 
-      - name: PowerShell scripts parse and pass PSScriptAnalyzer (errors)
+      - name: PowerShell scripts parse, pass PSScriptAnalyzer (errors), and runtime tests
         shell: pwsh
         run: |
           $bad = 0
-          foreach ($f in Get-ChildItem -Filter *.ps1) {
+          foreach ($f in @(Get-ChildItem -Filter *.ps1) + @(Get-ChildItem -Path tests -Filter *.ps1)) {
             $errs = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errs)
             foreach ($e in $errs) { Write-Output "::error file=$($f.Name)::$($e.Message)"; $bad = 1 }
           }
-          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) { Install-Module PSScriptAnalyzer -Force -Scope CurrentUser }
-          $r = Get-ChildItem -Filter *.ps1 | ForEach-Object { Invoke-ScriptAnalyzer -Path $_.FullName -Severity Error }
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+            Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Force -Scope CurrentUser
+          }
+          $r = @(Get-ChildItem -Filter *.ps1) + @(Get-ChildItem -Path tests -Filter *.ps1) | ForEach-Object {
+            Invoke-ScriptAnalyzer -Path $_.FullName -Severity Error
+          }
           foreach ($x in $r) { Write-Output "::error file=$($x.ScriptName),line=$($x.Line)::$($x.RuleName): $($x.Message)"; $bad = 1 }
-          exit $bad
+          if ($bad -ne 0) { exit $bad }
+          & pwsh -NoProfile -File tests/test-powershell.ps1
+          exit $LASTEXITCODE
