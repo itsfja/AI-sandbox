@@ -362,7 +362,8 @@ out="$(bash -c '
   flock -n 9 || exit 99
   s="$(cat "/proc/$$/stat")"; s="${s##*) }"; read -r -a sf <<<"$s"
   printf "%s %s up\n" "$$" "${sf[19]}" > "$lock"
-  "$@"
+  rc=0; "$@" || rc=$?
+  exit "$rc"
 ' _ "$T/lock/ai-sandbox.mistral.lock" env PATH="$HERE/bin:$PATH" HOME="$T/home" STATE_DIR="$T/state" FW_DIR="$T/fw" PVE_LXC_DIR="$T/conf" SYSTEMD_UNIT_DIR="$T/units" HOOK_SNIPPET_DIR="$T/snip" LOCK_DIR="$T/lock" AUTO_UPDATE=off TEMPLATE=local:vztmpl/debian-12.tar.zst EXPORT_DIR="$T/export" "$S" hook 1051 post-stop 2>&1)"; rc=$?
 check_sh "mistral hook passes through when invoked under its own ancestor lock (#81)" '[ $rc -eq 0 ] && grep -q "mistral operation in progress - post-stop hook passthrough" <<<"$out"'
 # Unrelated holder (e.g. concurrent export or another process) -> pre-start MUST fail closed
@@ -607,7 +608,7 @@ check "  ...installs the baseline + every agent CLI, then verifies" grep -q 'cur
 check "  ...provision script is valid bash" bash -n "$T/ct/1048/root/provision-base.sh"
 check "  ...strips SSH host keys, machine-id, authorized_keys" grep -qF 'rm -f /etc/ssh/ssh_host_*' "$T/calls.log"
 check "  ...and makes clones generate their own host keys at boot" grep -qF 'ExecStartPre=/usr/bin/ssh-keygen -A' "$T/calls.log"
-check "  ...checks every credential path" grep -q 'lxc-attach -n 1048 --clear-env -- env -i .* test -e /root/.vibe/.env$' "$T/calls.log"
+check "  ...checks every credential path" bash -c "grep -qF '# ai-sandbox-leak-check' '$T/calls.log' && grep -qF 'mistral:/root/.vibe/.env' '$T/calls.log' && grep -qF 'common:/root/.netrc' '$T/calls.log'"
 check_sh "  ...never injects a credential or policy" '! grep -q "/root/.vibe/.env\|config.toml" <(find "$T/ct/1048" -type f)'
 check "  ...stamps the image" grep -q '^baked=.* ctid=1048 agents=claude,deepseek,gemini,mistral,vibedeepseek$' "$T/ct/1048/etc/ai-sandbox-golden"
 check "  ...with every agent's CLI (BAKE_AGENTS=all)" grep -q 'curl -fsSL https://claude.ai/install.sh | bash' "$T/ct/1048/root/provision-base.sh"

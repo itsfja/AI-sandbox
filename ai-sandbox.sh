@@ -1344,7 +1344,7 @@ sandbox_work_findings() {   # echoes findings for a running CT; empty = clean
     command -v git >/dev/null 2>&1 || exit 0
     if command -v timeout >/dev/null 2>&1; then
       git_safe() {
-        timeout 10 command git \
+        timeout 10 git \
           -c safe.directory="*" \
           -c core.fsmonitor=false \
           -c core.hooksPath=/dev/null \
