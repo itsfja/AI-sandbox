@@ -23,6 +23,8 @@ state=inactive
 case "$unit" in
   pve-firewall|pve-firewall.service)
     [ -e "$T/pve-firewall-inactive" ] || state=active ;;
+  proxmox-firewall|proxmox-firewall.service)
+    [ -e "$T/proxmox-firewall-active" ] && state=active ;;
   ai-sandbox-park-*)
     f="$T/park-active/$unit"
     [ -e "$f" ] && { state="$(cat "$f")"; state="${state:-active}"; } ;;

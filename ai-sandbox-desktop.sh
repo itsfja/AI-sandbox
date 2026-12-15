@@ -335,13 +335,29 @@ wait_sandbox_ssh() {   # $1 = alias, $2 = agent
   die "ssh to $alias did not come up; try './ai-sandbox-desktop.sh status $agent'"
 }
 
-open_code() {   # $1 = agent, $2 = folder
-  local agent="$1" folder="${2:-/root}" alias encoded
+managed_ssh_user() {   # $1 = alias; prints User from its managed ~/.ssh/config block (default root)
+  local alias="$1" u=""
+  if [ -f "$SSH_CONFIG" ]; then
+    u="$(awk -v b="# BEGIN $alias (managed by " -v e="# END $alias" '
+      index($0, b) == 1 { inb = 1; next }
+      $0 == e { inb = 0 }
+      inb && tolower($1) == "user" { print $2; exit }
+    ' "$SSH_CONFIG")"
+  fi
+  printf '%s' "${u:-root}"
+}
+
+open_code() {   # $1 = agent, [$2 = folder]
+  local agent="$1" folder="${2:-}" alias ssh_user encoded
   command -v code >/dev/null 2>&1 \
     || die "'code' CLI not found (in VS Code: Command Palette > 'Shell Command: Install code command in PATH')"
-  case "$folder" in /*) ;; *) folder="/$folder" ;; esac
   alias="$(update_sandbox_entry "$agent")"
   wait_sandbox_ssh "$alias" "$agent"
+  if [ -z "$folder" ]; then
+    ssh_user="$(managed_ssh_user "$alias")"
+    if [ "$ssh_user" != root ]; then folder="/home/$ssh_user"; else folder="/root"; fi
+  fi
+  case "$folder" in /*) ;; *) folder="/$folder" ;; esac
   encoded="$(uri_encode_path "$folder")"
   note "opening VS Code in ssh-remote+${alias}${folder} ..."
   exec code --folder-uri "vscode-remote://ssh-remote+${alias}${encoded}"
@@ -449,7 +465,7 @@ case "$CMD" in
     exec ssh -i "$CFG_PVE_KEY" -o IdentitiesOnly=yes -o ConnectTimeout=10 -- "$CFG_PVE_HOST" "$verb"
     ;;
   up|down|reset)
-    target="" code_flag=0 folder="/root" folder_set=0
+    target="" code_flag=0 folder="" folder_set=0
     while [ $# -gt 0 ]; do
       case "$1" in
         --pve-host) [ $# -ge 2 ] || die "--pve-host requires a value"; PVE_HOST_CLI="$2"; shift 2 ;;
@@ -539,7 +555,7 @@ case "$CMD" in
     base64_lf "$target" | pve_ssh "profile $agent"
     ;;
   connect)
-    target="" folder="/root" folder_set=0
+    target="" folder="" folder_set=0
     while [ $# -gt 0 ]; do
       case "$1" in
         --pve-host) [ $# -ge 2 ] || die "--pve-host requires a value"; PVE_HOST_CLI="$2"; shift 2 ;;

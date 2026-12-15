@@ -43,7 +43,7 @@ function Note([string]$msg) { Write-Host "ai-sandbox: $msg" }
 # -f, -n) intended for the remote command.
 $Command = 'help'
 $Target = ''
-$Folder = '/root'
+$Folder = ''
 $PveHost = ''
 $PveScript = ''
 $Name = ''
@@ -437,12 +437,25 @@ function Test-SandboxSsh([string]$alias) {
   return ($LASTEXITCODE -eq 0)
 }
 
+function Get-ManagedUser([string]$alias) {
+  if (-not (Test-Path $SshConfig)) { return 'root' }
+  $m = [regex]::Match([IO.File]::ReadAllText($SshConfig), '(?s)# BEGIN ' + [regex]::Escape($alias) + ' \(managed by [^)]*\)(.*?)# END ' + [regex]::Escape($alias))
+  if ($m.Success -and ($m.Groups[1].Value -match '(?im)^\s*User\s+(\S+)\s*$')) {
+    return $Matches[1]
+  }
+  return 'root'
+}
+
 function Open-Code($s, [string]$agent, [string]$folder) {
   if (-not (Get-Command code -ErrorAction SilentlyContinue)) {
     Die "'code' CLI not found; in VS Code: Command Palette > 'Shell Command: Install code command in PATH'"
   }
   $alias = Update-SandboxEntry $s $agent
   Wait-SandboxSsh $alias $agent
+  if (-not $folder) {
+    $u = Get-ManagedUser $alias
+    $folder = if ($u -cne 'root') { "/home/$u" } else { '/root' }
+  }
   if (-not $folder.StartsWith('/')) { $folder = '/' + $folder }
   $encoded = ($folder -replace '%', '%25' -replace ' ', '%20' -replace '\?', '%3F' -replace '#', '%23')
   Note "opening VS Code in ssh-remote+$alias$folder ..."

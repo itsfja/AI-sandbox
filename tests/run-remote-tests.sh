@@ -649,12 +649,18 @@ EOF
   check_sh "vscode-connect.sh fast path skips host query on pinned entry and encodes folder URI (#84)" \
     '[ $rc -eq 0 ] && ! grep -q "192.168.3.188" "$T/dssh.log" && grep -q "vscode-remote://ssh-remote+ai-sandbox-claude/home/agent/my%20repo" "$T/dcode.log"'
 
-  # vscode-connect.sh stale path (missing pinned entry -> fetches sshinfo + per-agent key via scp, pins hostkey & user=agent)
+  # vscode-connect.sh stale path (missing pinned entry -> fetches sshinfo + per-agent key via scp, pins hostkey & user=agent, defaults folder to /home/agent)
   rm -f "$T/dhome/.ssh/config" "$T/dhome/.ssh/ai-sandbox-claude" "$T/dhome/.ssh/ai-sandbox-claude.known_hosts"
   : > "$T/dssh.log"; : > "$T/dscp.log"; : > "$T/dcode.log"
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" PVE_HOST=root@192.168.3.188 bash "$VSC" claude /home/agent 2>&1)"; rc=$?
-  check_sh "vscode-connect.sh stale path fetches per-agent PVE_KEY, pins hostkey, and sets User agent (#84/#86)" \
-    '[ $rc -eq 0 ] && grep -q "/root/.ai-sandbox/claude/ssh/ai-sandbox" "$T/dscp.log" && grep -q "User agent" "$T/dhome/.ssh/config" && grep -q "IdentityFile ~/.ssh/ai-sandbox-claude" "$T/dhome/.ssh/config" && grep -q "^ai-sandbox-claude ssh-ed25519 " "$T/dhome/.ssh/ai-sandbox-claude.known_hosts"'
+  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" PVE_HOST=root@192.168.3.188 bash "$VSC" claude 2>&1)"; rc=$?
+  check_sh "vscode-connect.sh stale path fetches per-agent PVE_KEY, pins hostkey, sets User agent, and defaults folder to /home/agent (#84/#86/#94)" \
+    '[ $rc -eq 0 ] && grep -q "/root/.ai-sandbox/claude/ssh/ai-sandbox" "$T/dscp.log" && grep -q "User agent" "$T/dhome/.ssh/config" && grep -q "IdentityFile ~/.ssh/ai-sandbox-claude" "$T/dhome/.ssh/config" && grep -q "^ai-sandbox-claude ssh-ed25519 " "$T/dhome/.ssh/ai-sandbox-claude.known_hosts" && grep -q "vscode-remote://ssh-remote+ai-sandbox-claude/home/agent$" "$T/dcode.log"'
+
+  # ai-sandbox-desktop.sh connect without explicit folder defaults to /home/agent for user=agent (#94)
+  : > "$T/dcode.log"
+  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" connect claude 2>&1)"; rc=$?
+  check_sh "desktop connect without explicit folder defaults to /home/agent when sshinfo reports user=agent (#94)" \
+    '[ $rc -eq 0 ] && grep -q "vscode-remote://ssh-remote+ai-sandbox-claude/home/agent$" "$T/dcode.log"'
 
   # desktop init end-to-end with mocked ssh + pre-existing keypair (non-interactive)
   rm -rf "$T/inithome"; mkdir -p "$T/inithome/.ssh"

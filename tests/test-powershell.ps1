@@ -147,7 +147,7 @@ exit 0
   $r = Invoke-Ps $VscodePs1 @('claude') @{ PVE_HOST = 'root@192.168.3.188'; PVE_KEY = '/root/k$(id)' }
   Check "vscode-connect.ps1 rejects shell metacharacters in PVE_KEY (#75)" ($r.Code -ne 0 -and $r.Out -match 'invalid PVE_KEY')
 
-  # 5. vscode-connect.ps1 fast path succeeds against the pinned entry created above and skips host query
+  # 5. vscode-connect.ps1 fast path succeeds against the pinned entry created above, skips host query, and encodes spaces
   if (Test-Path $sshLog) { Remove-Item -Force $sshLog }
   if (Test-Path $codeLog) { Remove-Item -Force $codeLog }
   $r = Invoke-Ps $VscodePs1 @('claude', '/root/my work') @{ PVE_HOST = 'root@192.168.3.188' }
@@ -157,6 +157,22 @@ exit 0
     $r.Code -eq 0 -and
     $sshText -notmatch '192\.168\.3\.188' -and
     $codeText -match 'vscode-remote://ssh-remote\+ai-sandbox-claude/root/my%20work'
+  )
+
+  # 6. Both PowerShell wrappers default folder to /home/agent when omitted and managed block has User agent (#94)
+  if (Test-Path $codeLog) { Remove-Item -Force $codeLog }
+  $r = Invoke-Ps $DesktopPs1 @('connect', 'claude')
+  $codeText = if (Test-Path $codeLog) { Get-Content -Raw $codeLog } else { '' }
+  Check "ai-sandbox.ps1 connect without explicit folder defaults to /home/agent when User is agent (#94)" (
+    $r.Code -eq 0 -and
+    $codeText -match 'vscode-remote://ssh-remote\+ai-sandbox-claude/home/agent(\r?\n|$)'
+  )
+  if (Test-Path $codeLog) { Remove-Item -Force $codeLog }
+  $r = Invoke-Ps $VscodePs1 @('claude') @{ PVE_HOST = 'root@192.168.3.188' }
+  $codeText = if (Test-Path $codeLog) { Get-Content -Raw $codeLog } else { '' }
+  Check "vscode-connect.ps1 without explicit folder defaults to /home/agent when User is agent (#94)" (
+    $r.Code -eq 0 -and
+    $codeText -match 'vscode-remote://ssh-remote\+ai-sandbox-claude/home/agent(\r?\n|$)'
   )
 
   Write-Output ""

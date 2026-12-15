@@ -380,11 +380,18 @@ profile_mistral_meta() {
 
 profile_mistral_install() {
   cat <<'EOF'
-# current Vibe CLI, fetched at build time
-curl -LsSf https://mistral.ai/vibe/install.sh | bash
-# make the CLI reachable from non-login shells
-ln -sf /root/.local/bin/vibe     /usr/local/bin/vibe     2>/dev/null || true
-ln -sf /root/.local/bin/vibe-acp /usr/local/bin/vibe-acp 2>/dev/null || true
+# current Vibe CLI, fetched at build time into a shared prefix so both root
+# and an unprivileged SANDBOX_USER can execute vibe without traversing /root
+export UV_INSTALL_DIR=/usr/local/bin
+export UV_TOOL_DIR=/opt/uv/tools
+export UV_TOOL_BIN_DIR=/usr/local/bin
+export UV_PYTHON_INSTALL_DIR=/opt/uv/python
+mkdir -p /opt/uv/tools /opt/uv/python
+curl -LsSf --proto '=https' --proto-redir '=https' --tlsv1.2 https://mistral.ai/vibe/install.sh | bash
+chmod -R a+rX /opt/uv 2>/dev/null || true
+# fallback symlinks if upstream installer ignored UV_TOOL_BIN_DIR
+[ -x /usr/local/bin/vibe ]     || ln -sf /root/.local/bin/vibe     /usr/local/bin/vibe     2>/dev/null || true
+[ -x /usr/local/bin/vibe-acp ] || ln -sf /root/.local/bin/vibe-acp /usr/local/bin/vibe-acp 2>/dev/null || true
 EOF
 }
 
@@ -507,8 +514,17 @@ profile_claude_meta() {
 # Claude Code is at least as new as the bake, usually newer.
 profile_claude_install() {
   cat <<'EOF'
-curl -fsSL https://claude.ai/install.sh | bash
-ln -sf /root/.local/bin/claude /usr/local/bin/claude 2>/dev/null || true
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://claude.ai/install.sh | bash
+# Install the resolved standalone native binary into /usr/local/bin so both
+# root and an unprivileged SANDBOX_USER can execute claude without traversing /root.
+if [ -e /root/.local/bin/claude ]; then
+  real_claude="$(readlink -f /root/.local/bin/claude 2>/dev/null || true)"
+  if [ -f "$real_claude" ]; then
+    install -m 755 "$real_claude" /usr/local/bin/claude
+  else
+    ln -sf /root/.local/bin/claude /usr/local/bin/claude 2>/dev/null || true
+  fi
+fi
 EOF
 }
 
@@ -977,14 +993,16 @@ lock_or_die() {   # [$1 = op name]
 }
 
 # Hook phases fire from INSIDE the pct call of the operation that already
-# holds the serial lock: `up` runs `pct create --start` (pre-start and
-# post-start fire under up's lock), `down`/`purge` run `pct stop`
-# (post-stop fires under theirs), a GUI Start/Stop runs under nobody's.
-# Only pass through when the lock holder is a verified live ANCESTOR of this
-# hook running a lifecycle operation (up|down|purge|park|bake|refresh-stub).
-# An unrelated lock holder (e.g. `export` or an interactive `down` prompt)
-# must NEVER bypass pre-start checks (fail closed) or skip post-start/stop
-# work (wait for the lock).
+# holds the serial lock: `up` runs `pct start` (pre-start and post-start
+# fire under up's lock), `down`/`purge` run `pct stop` (post-stop fires
+# under theirs), a GUI Start/Stop runs under nobody's.
+# For pre-start/post-start, require the lock holder to be a verified live
+# ANCESTOR of this hook running a lifecycle operation. For post-stop,
+# Proxmox runs lxc-pve-poststop-hook from lxc-start under PID 1
+# (pve-container@<CTID>.service), not as a child of `pct stop`, so allow
+# passthrough whenever a live, start-time-verified lifecycle operation
+# already owns teardown/parking. An unrelated lock holder (e.g. `export`)
+# must NEVER bypass pre-start checks or skip post-stop parking.
 hook_lock() {   # $1 = phase; rc 0 = lock acquired (do the work), rc 1 = passthrough
   local phase="$1" hpid="" hstart="" hop="" now=""
   ensure_lock_dir
@@ -999,7 +1017,7 @@ hook_lock() {   # $1 = phase; rc 0 = lock acquired (do the work), rc 1 = passthr
     now="$(proc_start "$hpid" 2>/dev/null)" || now=""
     case "$hop" in
       up|down|purge|park|bake|refresh-stub)
-        if [ "$now" = "$hstart" ] && pid_is_ancestor "$hpid" "$$"; then
+        if [ "$now" = "$hstart" ] && { [ "$phase" = post-stop ] || pid_is_ancestor "$hpid" "$$"; }; then
           echo "ai-sandbox: $AGENT operation in progress - $phase hook passthrough" >&2
           return 1
         fi ;;
@@ -1207,12 +1225,24 @@ ct_run() { ct_attach "$CTID" "${CT_ENV[@]}" "$@"; }
 # creating the destination directory. Streams through `lxc-attach` (stdin)
 # rather than `pct push`: push takes the CT's config lock, which Proxmox
 # holds for the whole Start task — post-start hook included — so a push
-# from GUI-Start provisioning times out. The file is created under umask
-# 077 and only then given its final mode, so a secret is never briefly
-# world-readable, and never touches host /tmp.
+# from GUI-Start provisioning times out. Parent directories use 0755 when
+# the target file grants group/other read or execute bits outside /root and
+# /home (so _geminiproxy and non-root SANDBOX_USER can traverse /usr/local/lib
+# and /etc/<agent>), and 0700 for private files. The file itself is always
+# created under umask 077 before chmod so secrets are never briefly readable.
 ct_push_stdin() {   # $1 = CT dest path, $2 = octal mode (content on stdin)
-  ct_run sh -c 'umask 077 && mkdir -p "$(dirname "$1")" && cat > "$1" && chown root:root "$1" && chmod "$2" "$1"' \
-    sh "$1" "$2"
+  ct_run sh -c '
+    d="$(dirname "$1")"
+    case "$2" in
+      *[14567]|*[14567]?)
+        case "$1" in
+          /root/*|/home/*) ( umask 077 && mkdir -p "$d" ) ;;
+          *) ( umask 022 && mkdir -p "$d" ) ;;
+        esac ;;
+      *) ( umask 077 && mkdir -p "$d" ) ;;
+    esac
+    umask 077 && cat > "$1" && chown root:root "$1" && chmod "$2" "$1"
+  ' sh "$1" "$2"
 }
 
 ct_push_file() {   # $1 = host src, $2 = CT dest path, $3 = octal mode
@@ -1814,6 +1844,10 @@ validate_hardening_config() {
     [[ "$PIDS_MAX" =~ ^[1-9][0-9]{1,4}$ ]] && [ "$PIDS_MAX" -ge 32 ] && [ "$PIDS_MAX" -le 65535 ] \
       || die "invalid PIDS_MAX='$PIDS_MAX' (expected 'off' or an integer from 32 to 65535)"
   fi
+  case "$CLOBBER" in
+    discard|zero|off) ;;
+    *) die "invalid CLOBBER='$CLOBBER' (expected 'discard', 'zero', or 'off')" ;;
+  esac
   if [ "$SANDBOX_USER" != root ]; then
     [[ "$SANDBOX_USER" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] && [ "$SANDBOX_USER" != nobody ] \
       || die "invalid SANDBOX_USER='$SANDBOX_USER' (expected 'root' or a lowercase Linux username like 'agent')"
@@ -1871,8 +1905,16 @@ node_firewall_enabled() {
   ' "$host_fw" 2>/dev/null
 }
 
+pve_firewall_service_name() {
+  if systemctl is-active --quiet pve-firewall.service 2>/dev/null; then
+    echo "pve-firewall.service"
+  elif systemctl is-active --quiet proxmox-firewall.service 2>/dev/null; then
+    echo "proxmox-firewall.service"
+  fi
+}
+
 pve_firewall_service_active() {
-  systemctl is-active --quiet pve-firewall.service 2>/dev/null
+  [ -n "$(pve_firewall_service_name)" ]
 }
 
 # lan-block's built-in ranges are all private; a sandbox holding a PUBLIC
@@ -2105,7 +2147,11 @@ create_sandbox() {
     return 0
   fi
   ensure_template
-  assert_firewall_in_place "$mode"
+  if [ "$mode" = "start" ]; then
+    assert_firewall_in_place preflight
+  else
+    assert_firewall_in_place stopped
+  fi
   echo "full build from $TEMPLATE ..."
   pct create "$CTID" "$TEMPLATE" \
     --hostname "$CTHOST" \
@@ -2119,6 +2165,7 @@ create_sandbox() {
     --onboot 0 \
     "${hookargs[@]}"
   apply_ct_limits
+  assert_firewall_in_place "$mode"
   [ "$mode" = "start" ] && pct start "$CTID"
   return 0
 }
@@ -2214,24 +2261,27 @@ ct_golden_base() {   # $1 = CTID (default $CTID); echoes the template CTID, if a
 
 # Fail closed: never start a sandbox whose host-side ruleset or host firewall
 # enforcement is missing (set FIREWALL_REQUIRE_HOST=off to allow booting while
-# Datacenter/node/pve-firewall is disabled). Reloads pve-firewall before boot
-# so freshly written rules take effect immediately without the ~10s poll window.
-assert_firewall_in_place() {   # [$1 = start|stopped, default start]
+# Datacenter/node/pve-firewall is disabled). Reloads the active Proxmox
+# firewall service (pve-firewall or proxmox-firewall) AFTER CT creation so
+# freshly written rules take effect immediately without the ~10s poll window.
+assert_firewall_in_place() {   # [$1 = start|preflight|stopped, default start]
   firewall_active || return 0
-  local mode="${1:-start}" fw="${FW_DIR}/${CTID}.fw"
+  local mode="${1:-start}" fw="${FW_DIR}/${CTID}.fw" svc=""
   [ -f "$fw" ] && grep -qF "$FW_MARKER" "$fw" \
     || die "firewall: managed ruleset $fw is missing - refusing to start an unfiltered sandbox"
-  [ "$mode" = start ] || return 0
+  [ "$mode" = start ] || [ "$mode" = preflight ] || return 0
   if [ "$FIREWALL_REQUIRE_HOST" = on ]; then
     datacenter_firewall_enabled \
       || die "firewall: Proxmox Datacenter firewall is disabled (${FW_DIR}/cluster.fw) - refusing to start an unfiltered sandbox (enable Datacenter > Firewall > Options > Firewall: Yes, or set FIREWALL_REQUIRE_HOST=off)"
     node_firewall_enabled \
       || die "firewall: Proxmox node firewall is disabled ($(node_host_fw_path)) - refusing to start an unfiltered sandbox (enable host.fw or set FIREWALL_REQUIRE_HOST=off)"
     pve_firewall_service_active \
-      || die "firewall: pve-firewall.service is inactive - refusing to start an unfiltered sandbox (start pve-firewall.service or set FIREWALL_REQUIRE_HOST=off)"
+      || die "firewall: pve-firewall.service is inactive (and proxmox-firewall.service is inactive) - refusing to start an unfiltered sandbox (start pve-firewall.service or set FIREWALL_REQUIRE_HOST=off)"
   fi
-  if pve_firewall_service_active; then
-    systemctl reload pve-firewall.service >/dev/null 2>&1 || true
+  [ "$mode" = start ] || return 0
+  svc="$(pve_firewall_service_name)"
+  if [ -n "$svc" ]; then
+    systemctl reload "$svc" >/dev/null 2>&1 || true
   fi
 }
 
@@ -2304,7 +2354,16 @@ clobber_disk() {
     /dev/*) ;;
     *) echo "clobber: $volid is not /dev-backed ($dev) - skipping wipe" >&2; return 0 ;;
   esac
+  # Stopped lvmthin volumes can be inactive; activate before wiping so a
+  # missing block node never causes dd to create a regular file on devtmpfs.
+  if [ ! -b "$dev" ] && [[ "$dev" =~ ^/dev/([^/]+)/([^/]+)$ ]] && command -v lvchange >/dev/null 2>&1; then
+    lvchange -ay "${BASH_REMATCH[1]}/${BASH_REMATCH[2]}" >/dev/null 2>&1 || true
+  fi
   if [ "$CLOBBER" = "zero" ]; then
+    if [ ! -b "$dev" ]; then
+      echo "clobber: $dev is not a block device - refusing to zero-fill" >&2
+      return 0
+    fi
     echo "clobber: zero-filling $dev ..."
     dd if=/dev/zero of="$dev" bs=1M status=none || true
   else
@@ -2519,14 +2578,16 @@ inject_credentials() {
 }
 
 # Optional least-privilege in-CT user (SANDBOX_USER != root, e.g. agent):
-# creates the unprivileged user with no sudo access, relocates per-user CLIs
-# and credentials from /root/ to /home/$SANDBOX_USER/, moves SSH access to that
-# user, disables root SSH login, and leaves /etc/* managed policies (mode 444)
-# and service-owned secrets (e.g. _geminiproxy) tamper-resistant.
+# creates the unprivileged user with no sudo access (before pushing SSH keys
+# so /etc/skel populates .bashrc/.profile), relocates per-user config and
+# credentials from /root/ to /home/$SANDBOX_USER/, installs 05-ai-sandbox-user.conf
+# (lexically before 10-ai-sandbox-root-key-only.conf so OpenSSH first-match-wins
+# enforces PermitRootLogin no), and leaves /etc/* managed policies (mode 444 in
+# 0755 dirs) and root/service-owned secrets tamper-resistant.
 setup_sandbox_user() {
   [ "$SANDBOX_USER" != root ] || return 0
   local u="$SANDBOX_USER" pub="${SSH_PUBKEY:-${SSH_KEY_FILE}.pub}" p
-  local -a move_rel=(.local .vibe .claude .claude.json .gemini .codex)
+  local -a move_rel=(.vibe .claude .claude.json .gemini .codex .config .copilot .cline .qwen .cache/copilot)
   if declare -F "profile_${AGENT}_credential_paths" >/dev/null 2>&1; then
     while IFS= read -r p; do
       [[ "$p" == /root/* ]] && move_rel+=("${p#/root/}")
@@ -2534,20 +2595,30 @@ setup_sandbox_user() {
   fi
   echo "sandbox user: isolating agent session under unprivileged user '$u' (PermitRootLogin no) ..."
   [ -f "$pub" ] || die "sandbox user: no SSH public key at $pub"
+  # Create the unprivileged user BEFORE pushing authorized_keys so useradd -m
+  # populates /etc/skel, and refuse pre-existing system accounts (UID < 1000).
+  ct_run bash -c '
+    set -euo pipefail
+    u="$1"
+    if id -u "$u" >/dev/null 2>&1; then
+      uid="$(id -u "$u")"
+      home_actual="$(getent passwd "$u" | cut -d: -f6)"
+      [ "$uid" -ge 1000 ] || { echo "error: SANDBOX_USER=$u is a system account (uid=$uid)" >&2; exit 1; }
+      [ "$home_actual" = "/home/${u}" ] || { echo "error: SANDBOX_USER=$u home ($home_actual) is not /home/${u}" >&2; exit 1; }
+    else
+      useradd -m -s /bin/bash "$u"
+    fi
+  ' bash "$u" || die "sandbox user: refused to configure SANDBOX_USER='$u'"
   ct_push_file "$pub" "/home/${u}/.ssh/authorized_keys" 600
-  ct_push_stdin /etc/ssh/sshd_config.d/20-ai-sandbox-user.conf 644 <<EOF
+  ct_push_stdin /etc/ssh/sshd_config.d/05-ai-sandbox-user.conf 644 <<EOF
 PermitRootLogin no
 AllowUsers ${u}
 EOF
   ct_run bash -c '
     set -euo pipefail
     u="$1"; shift
-    id -u "$u" >/dev/null 2>&1 || useradd -m -s /bin/bash "$u"
     home_dir="/home/${u}"
-    mkdir -p "${home_dir}/.ssh"
-    chmod 700 "${home_dir}/.ssh"
-    [ ! -f "${home_dir}/.ssh/authorized_keys" ] || chmod 600 "${home_dir}/.ssh/authorized_keys"
-    rm -f /root/.ssh/authorized_keys
+    rm -f /root/.ssh/authorized_keys /etc/ssh/sshd_config.d/20-ai-sandbox-user.conf
     for rel in "$@"; do
       src="/root/${rel}"
       dst="${home_dir}/${rel}"
@@ -2569,8 +2640,12 @@ EOF
     chown -R "${u}:${u}" "$home_dir"
     chmod 700 "${home_dir}/.ssh"
     [ ! -f "${home_dir}/.ssh/authorized_keys" ] || chmod 600 "${home_dir}/.ssh/authorized_keys"
-    sshd -t && systemctl reload ssh >/dev/null 2>&1 || true
-  ' bash "$u" "${move_rel[@]}"
+    chmod u-s /usr/bin/sudo 2>/dev/null || true
+    sshd -t
+    if systemctl is-active --quiet ssh; then
+      systemctl reload ssh
+    fi
+  ' bash "$u" "${move_rel[@]}" || die "sandbox user: failed to finalize isolation for '$u'"
 }
 
 # Shared post-build provisioning: baseline + agent CLI + credentials +
@@ -2821,7 +2896,7 @@ cmd_bake() {
   echo "baking golden template in CT $CTID for: ${BAKE_AGENT_LIST[*]} (from $TEMPLATE) ..."
   trap report_bake_failure EXIT
   configure_firewall
-  assert_firewall_in_place start
+  assert_firewall_in_place preflight
   local net0="name=eth0,bridge=${BRIDGE},ip=dhcp"
   firewall_active && net0="${net0},firewall=1"
   pct create "$CTID" "$TEMPLATE" \
@@ -2834,6 +2909,7 @@ cmd_bake() {
     --tags "${SANDBOX_TAG};golden" \
     --onboot 0
   apply_ct_limits
+  assert_firewall_in_place start
   pct start "$CTID"
   wait_for_ip >/dev/null || die "bake: CT $CTID started but got no IP (check ${BRIDGE}/DHCP)"
 
