@@ -65,7 +65,7 @@ profile_copilotdeepseek_credentials() {
   [[ "$model" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid COPILOT_MODEL '$model' (expected a model id such as deepseek-flash)"
   ctx="${DEEPSEEK_CONTEXT_TOKENS:-1000000}"
   out="${DEEPSEEK_MAX_OUTPUT_TOKENS:-128000}"
-  [[ "$ctx" =~ ^[0-9]{1,9}$ && "$out" =~ ^[0-9]{1,9}$ ]] \
+  [[ "$ctx" =~ ^[1-9][0-9]{0,8}$ && "$out" =~ ^[1-9][0-9]{0,8}$ ]] \
     || die "DEEPSEEK_CONTEXT_TOKENS / DEEPSEEK_MAX_OUTPUT_TOKENS must be plain token counts"
   [ "$out" -lt "$ctx" ] || die "DEEPSEEK_MAX_OUTPUT_TOKENS ($out) must be below DEEPSEEK_CONTEXT_TOKENS ($ctx)"
   ids=(deepseek-v4-pro deepseek-flash)

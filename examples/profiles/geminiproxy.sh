@@ -83,17 +83,22 @@ profile_geminiproxy_credentials_hint() {
 }
 
 # Warn when the sandbox firewall will drop traffic to GEMINI_OPENAI_BASE_URL's
-# host and port (same logic as examples/profiles/opencode.sh).
+# host and port (delegates to ai-sandbox.sh's shared 10#-safe helper).
 profile_geminiproxy_egress_note() {   # $1 = host, $2 = port
+  if declare -F profile_egress_note >/dev/null; then
+    profile_egress_note "$1" "$2" GEMINI_OPENAI_BASE_URL geminiproxy 0
+    return 0
+  fi
   local h="$1" port="$2" o1 o2 o3 o4 a e bits n1 n2 n3 n4 b mask private=0
-  [ "${EGRESS_POLICY:-lan-block}" != off ] || return 0
+  [ "${FIREWALL:-on}" = on ] && [ "${EGRESS_POLICY:-lan-block}" != off ] || return 0
   if [[ ! "$h" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
     if [ "$EGRESS_POLICY" = strict ]; then
       echo "note: EGRESS_POLICY=strict drops traffic to $h unless its address and port are listed in EGRESS_ALLOW" >&2
     fi
     return 0
   fi
-  o1="${BASH_REMATCH[1]}"; o2="${BASH_REMATCH[2]}"; o3="${BASH_REMATCH[3]}"; o4="${BASH_REMATCH[4]}"
+  o1=$((10#${BASH_REMATCH[1]})); o2=$((10#${BASH_REMATCH[2]}))
+  o3=$((10#${BASH_REMATCH[3]})); o4=$((10#${BASH_REMATCH[4]}))
   a=$(( (o1 << 24) | (o2 << 16) | (o3 << 8) | o4 ))
   if [ "$o1" -eq 10 ] || { [ "$o1" -eq 172 ] && [ "$o2" -ge 16 ] && [ "$o2" -le 31 ]; } \
      || { [ "$o1" -eq 192 ] && [ "$o2" -eq 168 ]; } || { [ "$o1" -eq 169 ] && [ "$o2" -eq 254 ]; } \
@@ -103,8 +108,9 @@ profile_geminiproxy_egress_note() {   # $1 = host, $2 = port
   [ "$EGRESS_POLICY" = strict ] || [ "$private" -eq 1 ] || return 0
   while IFS= read -r e; do
     [[ "$e" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?(:([0-9]{1,5})(/(tcp|udp))?)?$ ]] || continue
-    n1="${BASH_REMATCH[1]}"; n2="${BASH_REMATCH[2]}"; n3="${BASH_REMATCH[3]}"; n4="${BASH_REMATCH[4]}"
-    bits="${BASH_REMATCH[6]:-32}"
+    n1=$((10#${BASH_REMATCH[1]})); n2=$((10#${BASH_REMATCH[2]}))
+    n3=$((10#${BASH_REMATCH[3]})); n4=$((10#${BASH_REMATCH[4]}))
+    bits=$((10#${BASH_REMATCH[6]:-32}))
     if [ -n "${BASH_REMATCH[8]}" ]; then
       [ "$((10#${BASH_REMATCH[8]}))" -eq "$port" ] && [ "${BASH_REMATCH[10]:-tcp}" = tcp ] || continue
     fi
@@ -803,10 +809,16 @@ profile_geminiproxy_credentials() {
   else
     [[ "$base" == https:* ]] && port_url=443 || port_url=80
   fi
-  case "$host" in
-    localhost|127.*|0.0.0.0)
-      die "GEMINI_OPENAI_BASE_URL points at the sandbox itself ($host); use the address of the host serving the model" ;;
-  esac
+  if declare -F is_loopback_host >/dev/null; then
+    if is_loopback_host "$host"; then
+      die "GEMINI_OPENAI_BASE_URL points at the sandbox itself ($host); use the address of the host serving the model"
+    fi
+  else
+    case "${host,,}" in
+      localhost|localhost.|*.localhost|*.localhost.|127.*|0.0.0.0)
+        die "GEMINI_OPENAI_BASE_URL points at the sandbox itself ($host); use the address of the host serving the model" ;;
+    esac
+  fi
   [[ "$base" =~ ^https://api\.deepseek\.com(/|$) ]] && is_deepseek=1
 
   # Select key strictly by target provider so keys are never leaked across providers

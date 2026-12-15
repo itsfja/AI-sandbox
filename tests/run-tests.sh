@@ -18,7 +18,8 @@ check_sh() { local d="$1"; shift; if eval "$1"; then ok "$d"; else bad "$d"; fi;
 fresh() {   # new isolated world; sets T and S (script copy)
   T="$(mktemp -d)"; export MOCK_T="$T"
   mkdir -p "$T/state" "$T/fw" "$T/snip" "$T/home/.ssh" "$T/lock"
-  chmod 700 "$T/state"
+  chmod 700 "$T/state" "$T/lock"
+  printf '[OPTIONS]\nenable: 1\n' > "$T/fw/cluster.fw"
   S="$T/ai-sandbox.sh"; cp "$SRC" "$S"; chmod +x "$S"
 }
 run() {   # run the script copy in the mock world
@@ -110,7 +111,7 @@ C="$T/ct/1051/root/.vibe/config.toml"
 check "policy config injected" [ -f "$C" ]
 check "  ...mode 400" [ "$(stat -c %a "$C")" = 400 ]
 check "  ...all default-deny" [ "$(grep -c '= false$' "$C")" = 3 ]
-check "summary line names the agent" grep -q 'hardening: firewall=lan-block (pending Datacenter firewall); mistral=(connectors=off, mcp=off, auto_approve=off)' <<<"$out"
+check "summary line names the agent" grep -q 'hardening: firewall=lan-block (active); mistral=(connectors=off, mcp=off, auto_approve=off)' <<<"$out"
 
 echo "== secrets, overrides, config files"
 fresh
@@ -254,7 +255,7 @@ check "status reports a fresh stub" grep -q 'stopped: fresh stub, ready for GUI 
 # GUI Start: PVE holds the CT config lock for the whole task and runs
 # pre-start env-less; then boots; then runs post-start (lock released).
 gui_hook() {   # $1 = vmid, $2 = phase; env-less like PVE
-  env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" MOCK_DEEPSEEK="${MOCK_DEEPSEEK:-}" bash -c "STATE_DIR=$T/state FW_DIR=$T/fw PVE_LXC_DIR=$T/conf HOOK_SNIPPET_DIR=$T/snip AUTO_UPDATE=off TEMPLATE=local:vztmpl/d.tar.zst $S hook $1 $2" 2>&1
+  env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" MOCK_DEEPSEEK="${MOCK_DEEPSEEK:-}" bash -c "STATE_DIR=$T/state FW_DIR=$T/fw PVE_LXC_DIR=$T/conf HOOK_SNIPPET_DIR=$T/snip LOCK_DIR=$T/lock AUTO_UPDATE=off TEMPLATE=local:vztmpl/d.tar.zst $S hook $1 $2" 2>&1
 }
 mkdir -p "$T/locked"; touch "$T/locked/1051"; : > "$T/calls.log"
 out="$(gui_hook 1051 pre-start)"; rc=$?
@@ -285,7 +286,7 @@ check "status flags the used stopped CT" grep -q 'NOT a fresh stub' <<<"$out"
 # firewall settings changed between park and Start -> refuse, don't boot
 run FORCE=1 RESCUE=0 "$S" down mistral >/dev/null 2>&1
 touch "$T/locked/1051"
-out="$(gui_hook_fw_off() { env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" bash -c "FIREWALL=off STATE_DIR=$T/state FW_DIR=$T/fw PVE_LXC_DIR=$T/conf HOOK_SNIPPET_DIR=$T/snip AUTO_UPDATE=off $S hook 1051 pre-start" 2>&1; }; gui_hook_fw_off)"; rc=$?
+out="$(gui_hook_fw_off() { env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" bash -c "FIREWALL=off STATE_DIR=$T/state FW_DIR=$T/fw PVE_LXC_DIR=$T/conf HOOK_SNIPPET_DIR=$T/snip LOCK_DIR=$T/lock AUTO_UPDATE=off $S hook 1051 pre-start" 2>&1; }; gui_hook_fw_off)"; rc=$?
 check_sh "GUI pre-start refuses when firewall settings changed since park" '[ $rc -ne 0 ] && grep -q "firewall settings changed" <<<"$out"'
 check "  ...and keeps the stub pristine for a later Start" [ -e "$T/state/mistral/pristine-stub" ]
 rm -f "$T/locked/1051"
@@ -354,10 +355,22 @@ check_sh "park-deferred rejects a non-numeric vmid" '[ $rc -ne 0 ] && grep -q "u
 echo "== parallel instances (second, fake agent)"
 fresh; add_fake_profile
 run "$S" up mistral >/dev/null 2>&1
-( exec 9>"$T/lock/ai-sandbox.mistral.lock"; flock -n 9; sleep 5 ) &
+# Ancestor holding mistral's lock with lifecycle op metadata -> hook passes through
+out="$(bash -c '
+  lock="$1"; shift
+  exec 9<>"$lock"
+  flock -n 9 || exit 99
+  s="$(cat "/proc/$$/stat")"; s="${s##*) }"; read -r -a sf <<<"$s"
+  printf "%s %s up\n" "$$" "${sf[19]}" > "$lock"
+  rc=0; "$@" || rc=$?
+  exit "$rc"
+' _ "$T/lock/ai-sandbox.mistral.lock" env PATH="$HERE/bin:$PATH" HOME="$T/home" STATE_DIR="$T/state" FW_DIR="$T/fw" PVE_LXC_DIR="$T/conf" SYSTEMD_UNIT_DIR="$T/units" HOOK_SNIPPET_DIR="$T/snip" LOCK_DIR="$T/lock" AUTO_UPDATE=off TEMPLATE=local:vztmpl/debian-12.tar.zst EXPORT_DIR="$T/export" "$S" hook 1051 post-stop 2>&1)"; rc=$?
+check_sh "mistral hook passes through when invoked under its own ancestor lock (#81)" '[ $rc -eq 0 ] && grep -q "mistral operation in progress - post-stop hook passthrough" <<<"$out"'
+# Unrelated holder (e.g. concurrent export or another process) -> pre-start MUST fail closed
+( exec 9<>"$T/lock/ai-sandbox.mistral.lock"; flock -n 9; printf '999999 1 export\n' > "$T/lock/ai-sandbox.mistral.lock"; sleep 5 ) &
 holder=$!; sleep 0.5
-out="$(run "$S" hook 1051 post-stop 2>&1)"
-check "mistral hook passes through while mistral's lock is held" grep -q 'mistral operation in progress - post-stop hook passthrough' <<<"$out"
+out="$(run "$S" hook 1051 pre-start 2>&1)"; rc=$?
+check_sh "mistral pre-start fails closed when an unrelated process holds its lock (#81)" '[ $rc -ne 0 ] && grep -q "holds the mistral lock" <<<"$out"'
 out="$(run "$S" up fake 2>&1)"; rc=$?
 check "fake agent builds while mistral is locked" [ $rc -eq 0 ]
 [ $rc -eq 0 ] || echo "$out" | tail -5
@@ -390,8 +403,10 @@ out="$(run "$S" 2>&1)"
 check "usage starts with the description, no shebang or rule lines" bash -c "head -n1 <<<\"\$1\" | grep -q '^ai-sandbox.sh ' && ! grep -qE '^#!|====' <<<\"\$1\"" _ "$out"
 check "usage lists ssh" grep -q '^  ssh     <agent>' <<<"$out"
 check "provision script disables dpkg progress lines" grep -q 'Dpkg::Use-Pty=0' "$T/ct/1051/root/provision-base.sh"
+rm -f "$T/fw/cluster.fw"
 out="$(run FORCE=1 RESCUE=0 "$S" hook 1051 post-start 2>/dev/null)"
 check "hook sends warnings to stdout, in order (PVE task log)" grep -q 'Datacenter firewall is disabled' <<<"$out"
+printf '[OPTIONS]\nenable: 1\n' > "$T/fw/cluster.fw"
 # outside a checkout the self-check tries the network; inside one it must not
 out="$(run AUTO_UPDATE=on RAW_URL=http://127.0.0.1:9/none FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"
 check "self-check outside a checkout tries RAW_URL" grep -q 'self-check: could not fetch' <<<"$out"
@@ -402,17 +417,17 @@ check "  ...without touching the network" bash -c "! grep -q 'could not fetch' <
 out="$(run "$S" update 2>&1)"; rc=$?
 check_sh "update refuses in a git checkout, pointing at git pull" '[ $rc -ne 0 ] && grep -q "git -C .* pull" <<<"$out"'
 rm -rf "$T/.git"
-# RAW_URL served from a file (cygpath: a Windows curl needs a drive path)
-fileurl() { if command -v cygpath >/dev/null 2>&1; then echo "file:///$(cygpath -m "$1")"; else echo "file://$1"; fi; }
+# RAW_URL served via mock HTTPS (tests/mock/bin/curl also verifies --proto =https --tlsv1.2)
+MOCK_RAW_URL="https://mock.ai-sandbox.test/main-copy.sh"
 printf '#!/usr/bin/env bash\necho "NEW COPY RAN: $*"\n' > "$T/main-copy.sh"
 before="$(sha256sum "$S" | cut -d' ' -f1)"
-out="$(run env -u AUTO_UPDATE RAW_URL="$(fileurl "$T/main-copy.sh")" FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+out="$(run env -u AUTO_UPDATE RAW_URL="$MOCK_RAW_URL" FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
 check_sh "by default the self-check reports that main differs" '[ $rc -eq 0 ] && grep -q "self-check: this copy differs from main" <<<"$out" && ! grep -q "NEW COPY RAN" <<<"$out"'
 check "  ...and installs nothing" [ "$(sha256sum "$S" | cut -d' ' -f1)" = "$before" ]
-out="$(env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" bash -c "$(hookvars) AUTO_UPDATE=on RAW_URL=$(fileurl "$T/main-copy.sh") $S hook 1051 pre-start" 2>&1)"
+out="$(env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" bash -c "$(hookvars) AUTO_UPDATE=on RAW_URL=$MOCK_RAW_URL $S hook 1051 pre-start" 2>&1)"
 check_sh "GUI pre-start never fetches, even with AUTO_UPDATE=on" '! grep -qE "self-check|self-update|NEW COPY RAN" <<<"$out"'
 check "  ...and installs nothing" [ "$(sha256sum "$S" | cut -d' ' -f1)" = "$before" ]
-out="$(run AUTO_UPDATE=on RAW_URL="$(fileurl "$T/main-copy.sh")" FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+out="$(run AUTO_UPDATE=on RAW_URL="$MOCK_RAW_URL" FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
 check_sh "AUTO_UPDATE=on installs main and re-runs the command on it" '[ $rc -eq 0 ] && grep -q "NEW COPY RAN: up mistral" <<<"$out" && cmp -s "$S" "$T/main-copy.sh" && [ -f "$S.bak" ]'
 cp "$S.bak" "$S"
 out="$(run AUTO_UPDATE=yes FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
@@ -421,7 +436,7 @@ check_sh "an unknown AUTO_UPDATE value warns and checks nothing" '[ $rc -eq 0 ] 
 echo "== config.env sets the script-wide settings too (#48)"
 fresh
 printf '#!/usr/bin/env bash\necho "NEW COPY RAN: $*"\n' > "$T/main-copy.sh"
-URL="$(fileurl "$T/main-copy.sh")"
+URL="https://mock.ai-sandbox.test/main-copy.sh"
 printf 'AUTO_UPDATE=off\nRAW_URL=%s\n' "$URL" > "$T/state/config.env"; chmod 600 "$T/state/config.env"
 out="$(run env -u AUTO_UPDATE "$S" up mistral 2>&1)"; rc=$?
 check_sh "AUTO_UPDATE=off in config.env: up checks nothing" '[ $rc -eq 0 ] && ! grep -q "self-check:" <<<"$out"'
@@ -511,9 +526,9 @@ out="$(run "$S" up mistral 2>&1)"; rc=$?
 check "without EGRESS_DNS, DNS stays open to any address" grep -qx 'OUT ACCEPT -p udp -dport 53 -log nolog # DNS (UDP)' "$T/fw/1051.fw"
 check "lan-block drops LAN multicast" grep -qx 'OUT DROP -dest 224.0.0.0/4 -log nolog # block LAN multicast (mDNS, SSDP, LLMNR)' "$T/fw/1051.fw"
 check "  ...LAN broadcast" grep -q '^OUT DROP -dest 255.255.255.255 -log nolog # block LAN broadcast' "$T/fw/1051.fw"
-check "  ...and IPv6 multicast over UDP only (neighbour discovery is ICMPv6)" grep -q '^OUT DROP -dest ff00::/8 -p udp -log nolog # block IPv6 multicast' "$T/fw/1051.fw"
-check "  ...after the DHCP client rule (DHCP broadcasts)" bash -c "[ \$(grep -n -- '-sport 68 -dport 67 ' '$T/fw/1051.fw' | cut -d: -f1) -lt \$(grep -n '^OUT DROP -dest 255.255.255.255 ' '$T/fw/1051.fw' | cut -d: -f1) ]"
-check_sh "  ...and lan-block says nothing about port 53" '[ $rc -eq 0 ] && ! grep -q "port 53" <<<"$out"'
+check "  ...and IPv6 multicast blocked (with ndp: 1 in [OPTIONS])" bash -c "grep -q '^ndp: 1$' '$T/fw/1051.fw' && grep -q '^OUT DROP -dest ff00::/8 -log nolog # block IPv6 multicast' '$T/fw/1051.fw'"
+check "  ...without unscoped manual UDP 68->67 bypass (relies on dhcp: 1)" bash -c "grep -q '^dhcp: 1$' '$T/fw/1051.fw' && ! grep -q -- '-sport 68 -dport 67' '$T/fw/1051.fw'"
+check_sh "  ...and lan-block warns about port 53 when EGRESS_DNS is empty (#79)" '[ $rc -eq 0 ] && grep -q "EGRESS_POLICY=lan-block without EGRESS_DNS lets the mistral sandbox reach port 53" <<<"$out"'
 out="$(run EGRESS_DNS='192.168.3.1, 2001:db8::53' MOCK_RESOLV='nameserver 192.168.3.1' FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
 check "EGRESS_DNS accepted" [ $rc -eq 0 ]
 check "  port 53 (UDP) to each listed resolver" grep -qx 'OUT ACCEPT -dest 192.168.3.1 -p udp -dport 53 -log nolog # DNS (UDP), EGRESS_DNS' "$T/fw/1051.fw"
@@ -593,7 +608,7 @@ check "  ...installs the baseline + every agent CLI, then verifies" grep -q 'cur
 check "  ...provision script is valid bash" bash -n "$T/ct/1048/root/provision-base.sh"
 check "  ...strips SSH host keys, machine-id, authorized_keys" grep -qF 'rm -f /etc/ssh/ssh_host_*' "$T/calls.log"
 check "  ...and makes clones generate their own host keys at boot" grep -qF 'ExecStartPre=/usr/bin/ssh-keygen -A' "$T/calls.log"
-check "  ...checks every credential path" grep -q 'lxc-attach -n 1048 --clear-env -- env -i .* test -e /root/.vibe/.env$' "$T/calls.log"
+check "  ...checks every credential path" bash -c "grep -qF '# ai-sandbox-leak-check' '$T/calls.log' && grep -qF 'mistral:/root/.vibe/.env' '$T/calls.log' && grep -qF 'common:/root/.netrc' '$T/calls.log'"
 check_sh "  ...never injects a credential or policy" '! grep -q "/root/.vibe/.env\|config.toml" <(find "$T/ct/1048" -type f)'
 check "  ...stamps the image" grep -q '^baked=.* ctid=1048 agents=claude,deepseek,gemini,mistral,vibedeepseek$' "$T/ct/1048/etc/ai-sandbox-golden"
 check "  ...with every agent's CLI (BAKE_AGENTS=all)" grep -q 'curl -fsSL https://claude.ai/install.sh | bash' "$T/ct/1048/root/provision-base.sh"
@@ -674,7 +689,7 @@ check_sh "  ...only the writes go through pct" '[ "$(grep -cE "^pct " "$T/calls.
 check "  ...its rootfs is a plain lvmthin volume (as on pve1)" grep -q '^rootfs: local-lvm:vm-1051-disk-0,' "$C1"
 check_sh "  ...and the host-side firewall ruleset survives pct clone" 'grep -q "^# ai-sandbox managed firewall (CT 1051" "$T/fw/1051.fw" && grep -q "OUT DROP -dest 192.168.0.0/16" "$T/fw/1051.fw"'
 check_sh "  ...rewritten after the clone, before the start" '[ $(grep -n "^pct clone 1048 1051" "$T/calls.log" | cut -d: -f1) -lt $(grep -n "^pct start 1051" "$T/calls.log" | cut -d: -f1) ]'
-check_sh "  ...summary reports it active, not missing" 'grep -q "hardening: firewall=lan-block (pending Datacenter firewall)" <<<"$out"'
+check_sh "  ...summary reports it active, not missing" 'grep -q "hardening: firewall=lan-block (active)" <<<"$out"'
 out="$(B "$S" status mistral 2>&1)"
 check "status: built from golden CT 1048 (current)" grep -q '^  built from: golden CT 1048 (current)$' <<<"$out"
 out="$(B MOCK_CLONE_STYLE=zfs FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"
@@ -1770,6 +1785,136 @@ printf 'DEEPSEEK_API_KEY=sk-ds-secret\n' > "$T/state/geminiproxy/secrets.env"
 printf 'GEMINI_OPENAI_BASE_URL=http://192.168.3.50:8080/v1\nGEMINI_MODEL=qwen3-coder\n' > "$T/state/geminiproxy/config.env"; chmod 600 "$T/state/geminiproxy/config.env"
 out="$(run EGRESS_ALLOW=192.168.3.50:8080 FORCE=1 RESCUE=0 "$S" up geminiproxy 2>&1)"; rc=$?
 check_sh "geminiproxy custom endpoint never falls back to leaking DEEPSEEK_API_KEY (#78)" '[ $rc -eq 0 ] && grep -qx "UPSTREAM_API_KEY=" "$GU"'
+rm -f "$PD"/*.sh
+
+echo "== wave 6: firewall (#79), locks (#81), host correctness/bake (#82), supply-chain/profiles (#83)"
+# #79: special ranges, INGRESS_SSH_ALLOW, host firewall fail-closed & reload
+fresh
+out="$(run INGRESS_SSH_ALLOW='192.168.3.10, 10.0.0.0/24' "$S" up mistral 2>&1)"; rc=$?
+check_sh "INGRESS_SSH_ALLOW restricts SSH port 22 to listed sources (#79)" '[ $rc -eq 0 ] && grep -qx "IN ACCEPT -source 192.168.3.10 -p tcp -dport 22 -log nolog # sandbox SSH (INGRESS_SSH_ALLOW)" "$T/fw/1051.fw" && grep -qx "IN ACCEPT -source 10.0.0.0/24 -p tcp -dport 22 -log nolog # sandbox SSH (INGRESS_SSH_ALLOW)" "$T/fw/1051.fw" && ! grep -qx "IN ACCEPT -p tcp -dport 22 -log nolog # sandbox SSH" "$T/fw/1051.fw"'
+check_sh "lan-block drops special IPv4/IPv6/NAT64 ranges (#79)" 'grep -q "^OUT DROP -dest 0.0.0.0/8 " "$T/fw/1051.fw" && grep -q "^OUT DROP -dest 240.0.0.0/4 " "$T/fw/1051.fw" && grep -q "^OUT DROP -dest 64:ff9b::/96 " "$T/fw/1051.fw" && grep -q "^OUT DROP -dest 64:ff9b:1::/48 " "$T/fw/1051.fw" && grep -q "^OUT DROP -dest ::ffff:0:0/96 " "$T/fw/1051.fw"'
+check "assert_firewall_in_place triggers pve-firewall reload before boot (#79)" grep -q '^systemctl reload pve-firewall\.service$' "$T/calls.log"
+out="$(run INGRESS_SSH_ALLOW='192.168.3.10;DROP' "$S" up mistral 2>&1)"; rc=$?
+check_sh "invalid INGRESS_SSH_ALLOW entry rejected (#79)" '[ $rc -ne 0 ] && grep -q "invalid IP/CIDR .* in INGRESS_SSH_ALLOW" <<<"$out"'
+
+rm -f "$T/fw/cluster.fw"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "FIREWALL_REQUIRE_HOST=on refuses start when Datacenter cluster.fw is disabled (#79)" '[ $rc -ne 0 ] && grep -q "Datacenter firewall is disabled" <<<"$out"'
+out="$(run FIREWALL_REQUIRE_HOST=off FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "FIREWALL_REQUIRE_HOST=off allows start with warning when cluster.fw is disabled (#79)" '[ $rc -eq 0 ] && grep -q "pending Datacenter firewall" <<<"$out"'
+printf '[OPTIONS]\nenable: 1\n' > "$T/fw/cluster.fw"
+printf '[OPTIONS]\nenable: 0\n' > "$T/fw/host.fw"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "FIREWALL_REQUIRE_HOST=on refuses start when node host.fw sets enable: 0 (#79)" '[ $rc -ne 0 ] && grep -q "node firewall is disabled" <<<"$out"'
+rm -f "$T/fw/host.fw"
+: > "$T/pve-firewall-inactive"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "FIREWALL_REQUIRE_HOST=on refuses start when pve-firewall.service is inactive (#79)" '[ $rc -ne 0 ] && grep -q "pve-firewall.service is inactive" <<<"$out"'
+rm -f "$T/pve-firewall-inactive"
+
+# #81: LOCK_DIR in config.env derives SHARED_LOCK, world-writable LOCK_DIR rejected, forged GUARD_STAMP ignored
+fresh
+mkdir -p "$T/cfg-lock"; chmod 700 "$T/cfg-lock"
+printf 'LOCK_DIR=%s/cfg-lock\n' "$T" > "$T/state/config.env"; chmod 600 "$T/state/config.env"
+out="$(env PATH="$HERE/bin:$PATH" HOME="$T/home" STATE_DIR="$T/state" FW_DIR="$T/fw" PVE_LXC_DIR="$T/conf" SYSTEMD_UNIT_DIR="$T/units" HOOK_SNIPPET_DIR="$T/snip" AUTO_UPDATE=off TEMPLATE=local:vztmpl/debian-12.tar.zst EXPORT_DIR="$T/export" "$S" up mistral 2>&1)"; rc=$?
+check_sh "LOCK_DIR in config.env places both per-agent and SHARED_LOCK inside it (#81)" '[ $rc -eq 0 ] && [ -e "$T/cfg-lock/ai-sandbox.mistral.lock" ] && [ -e "$T/cfg-lock/ai-sandbox.shared.lock" ]'
+chmod 1777 "$T/cfg-lock"
+out="$(env PATH="$HERE/bin:$PATH" HOME="$T/home" STATE_DIR="$T/state" FW_DIR="$T/fw" PVE_LXC_DIR="$T/conf" SYSTEMD_UNIT_DIR="$T/units" HOOK_SNIPPET_DIR="$T/snip" AUTO_UPDATE=off TEMPLATE=local:vztmpl/debian-12.tar.zst EXPORT_DIR="$T/export" FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "world-writable LOCK_DIR (1777) is refused (#81)" '[ $rc -ne 0 ] && grep -q "group/other-writable" <<<"$out"'
+rm -f "$T/state/config.env"
+# Forged GUARD_STAMP (group-writable) must NOT bypass work_guard
+s1="$(cat /proc/1/stat)"; s1="${s1##*) }"; read -r -a sf1 <<<"$s1"
+printf '1 %s\n' "${sf1[19]}" > "$T/lock/ai-sandbox.mistral.workguard-ok"
+chmod 666 "$T/lock/ai-sandbox.mistral.workguard-ok"
+out="$(run MOCK_WORK='  /root/proj: 1 modified, 0 new, 0 unpushed' RESCUE=0 "$S" down mistral </dev/null 2>&1)"; rc=$?
+check_sh "world-writable forged GUARD_STAMP is ignored by work_guard (#81)" '[ $rc -ne 0 ] && grep -q "holds work that exists nowhere else" <<<"$out"'
+rm -f "$T/lock/ai-sandbox.mistral.workguard-ok"
+
+# #82: require_root_safe 0002, PROVISION_HOOKS, CSV globbing, work_guard fail-closed/fsmonitor/worktree/detached HEAD,
+#      golden strip copilot cache, golden_leak_check symlink/fail-closed, mistral .env synthesis, clobber_disk in destroy_sandbox
+fresh
+printf 'CORES=2\n' > "$T/state/config.env"; chmod 0002 "$T/state/config.env"
+out="$(run "$S" up mistral 2>&1)"; rc=$?
+check_sh "require_root_safe rejects single-digit octal mode 0002 (#82)" '[ $rc -ne 0 ] && grep -q "group/other-writable" <<<"$out"'
+rm -f "$T/state/config.env"
+
+mkdir -p "$T/state/mistral"
+printf 'echo hi\n' > "$T/state/mistral/provision.sh"; chmod 666 "$T/state/mistral/provision.sh"
+out="$(run "$S" up mistral 2>&1)"; rc=$?
+check_sh "PROVISION_HOOKS rejects world-writable provision.sh (#82)" '[ $rc -ne 0 ] && grep -q "group/other-writable" <<<"$out"'
+rm -f "$T/state/mistral/provision.sh"
+
+# CSV globbing test: bracketed IPv6 in EGRESS_ALLOW must not glob against CWD files
+mkdir -p "$T/globdir"
+: > "$T/globdir/2:8080"
+out="$(cd "$T/globdir" && run EGRESS_ALLOW='[2001:db8::5]:8080' FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "bracketed IPv6 in EGRESS_ALLOW does not glob against CWD files (#82)" '[ $rc -eq 0 ] && grep -qx "OUT ACCEPT -dest 2001:db8::5 -p tcp -dport 8080 -log nolog # EGRESS_ALLOW" "$T/fw/1051.fw"'
+
+# Mistral .env synthesis strips unrelated lines from secrets.env
+printf 'MISTRAL_API_KEY=test-not-real\nUNRELATED_SECRET=must-not-copy\n' > "$T/state/mistral/secrets.env"; chmod 600 "$T/state/mistral/secrets.env"
+out="$(run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "mistral synthesizes /root/.vibe/.env from validated keys only (#82)" '[ $rc -eq 0 ] && grep -qx "MISTRAL_API_KEY=test-not-real" "$T/ct/1051/root/.vibe/.env" && ! grep -q "UNRELATED_SECRET" "$T/ct/1051/root/.vibe/.env"'
+
+# clobber_disk runs inside destroy_sandbox on purge
+: > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" purge mistral 2>&1)"; rc=$?
+check_sh "purge clobbers disk inside destroy_sandbox (#82)" '[ $rc -eq 0 ] && grep -q "^blkdiscard -f /dev/" "$T/calls.log"'
+
+# work_guard fail-closed on ct_run error, plus fsmonitor/worktree/detached-HEAD checks
+run "$S" up mistral >/dev/null 2>&1
+out="$(run MOCK_CT_RUN_FAIL=1 RESCUE=0 "$S" down mistral </dev/null 2>&1)"; rc=$?
+check_sh "work_guard fails closed when ct_run scan fails (#82)" '[ $rc -ne 0 ] && grep -q "work-guard scan failed" <<<"$out"'
+
+mkdir -p "$T/ct/1051/root/repo" "$T/ct/1051/root/bare.git"
+git -C "$T/ct/1051/root/bare.git" init --bare -q
+git -C "$T/ct/1051/root/repo" init -q
+git -C "$T/ct/1051/root/repo" config user.email t@example.com
+git -C "$T/ct/1051/root/repo" config user.name t
+git -C "$T/ct/1051/root/repo" remote add origin "$T/ct/1051/root/bare.git"
+echo ok > "$T/ct/1051/root/repo/a.txt"
+git -C "$T/ct/1051/root/repo" add a.txt && git -C "$T/ct/1051/root/repo" commit -q -m init
+git -C "$T/ct/1051/root/repo" push -q -u origin HEAD
+# Detach HEAD with a local commit, then plant a malicious fsmonitor before work_guard runs
+git -C "$T/ct/1051/root/repo" checkout -q --detach HEAD
+echo detached > "$T/ct/1051/root/repo/a.txt"
+git -C "$T/ct/1051/root/repo" commit -q -am detached
+git -C "$T/ct/1051/root/repo" config core.fsmonitor "touch $T/fsmonitor-pwned"
+out="$(run MOCK_GITSCAN=1 RESCUE=0 "$S" down mistral </dev/null 2>&1)"; rc=$?
+check_sh "work_guard detects detached HEAD unpushed commit and disables core.fsmonitor (#82)" '[ $rc -ne 0 ] && grep -q "1 unpushed" <<<"$out" && [ ! -e "$T/fsmonitor-pwned" ]'
+
+# golden_strip preserves /root/.cache/copilot and golden_leak_check catches dangling symlinks
+fresh
+printf 'lvmthin: local-lvm\n\tvgname pve\n\tcontent rootdir,images\n' > "$T/storage.cfg"
+out="$(run STORAGE_CFG="$T/storage.cfg" MOCK_LEAK_SYMLINK=/root/.vibe/.env "$S" bake 2>&1)"; rc=$?
+check_sh "golden_leak_check catches dangling credential symlink (#82)" '[ $rc -ne 0 ] && grep -q "credential path(s) present" <<<"$out"'
+out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
+check_sh "golden_strip_script preserves /root/.cache/copilot and clears random-seed/dotfiles (#82)" '[ $rc -eq 0 ] && grep -q "! -name copilot" "$S" && grep -q "random-seed" "$S"'
+
+# #83: HTTPS-only auto-update, codexdeepseek curl flags, opencode port/loopback/octal/FIREWALL=off, leading-zero tokens
+fresh
+out="$(run RAW_URL="file://$S" "$S" update 2>&1)"; rc=$?
+check_sh "cmd_update refuses non-HTTPS file:// RAW_URL (#83)" '[ $rc -ne 0 ] && grep -q "could not fetch/validate" <<<"$out"'
+out="$(run RAW_URL="http://example.com/ai-sandbox.sh" "$S" update 2>&1)"; rc=$?
+check_sh "cmd_update refuses plaintext http:// RAW_URL (#83)" '[ $rc -ne 0 ] && grep -q "could not fetch/validate" <<<"$out"'
+
+mkdir -p "$T/state/deepseek"
+printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/deepseek/secrets.env"; chmod 600 "$T/state/deepseek/secrets.env"
+printf 'DEEPSEEK_CONTEXT_TOKENS=08000\n' > "$T/state/deepseek/config.env"; chmod 600 "$T/state/deepseek/config.env"
+out="$(run "$S" up deepseek 2>&1)"; rc=$?
+check_sh "deepseek rejects leading-zero token count 08000 (#83)" '[ $rc -ne 0 ] && grep -q "must be plain token counts" <<<"$out"'
+
+PD="$T/state/profiles"; mkdir -p "$PD"; chmod 755 "$PD"
+dropin opencode < "$(cd "$HERE/../.." && pwd)/examples/profiles/opencode.sh"
+mkdir -p "$T/state/opencode"; : > "$T/state/opencode/secrets.env"; chmod 600 "$T/state/opencode/secrets.env"
+printf 'LOCAL_LLM_URL=http://192.168.3.50:70000/v1\n' > "$T/state/opencode/config.env"; chmod 600 "$T/state/opencode/config.env"
+out="$(run "$S" up opencode 2>&1)"; rc=$?
+check_sh "opencode rejects out-of-range port 70000 in LOCAL_LLM_URL (#83)" '[ $rc -ne 0 ] && grep -q "invalid port" <<<"$out"'
+printf 'LOCAL_LLM_URL=http://LOCALHOST.:8080/v1\n' > "$T/state/opencode/config.env"
+out="$(run "$S" up opencode 2>&1)"; rc=$?
+check_sh "opencode rejects uppercase/trailing-dot LOCALHOST. (#83)" '[ $rc -ne 0 ] && grep -q "points at the sandbox itself" <<<"$out"'
+printf 'LOCAL_LLM_URL=http://192.168.08.50:8080/v1\n' > "$T/state/opencode/config.env"
+out="$(run FIREWALL=off "$S" up opencode 2>&1)"; rc=$?
+check_sh "opencode handles leading-zero IPv4 without octal crash and skips warning under FIREWALL=off (#83)" '[ $rc -eq 0 ] && ! grep -q "drops traffic to" <<<"$out"'
 rm -f "$PD"/*.sh
 
 echo

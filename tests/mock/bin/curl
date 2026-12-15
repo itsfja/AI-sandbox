@@ -34,6 +34,17 @@ EOS
         *) exit 22 ;;
       esac
       exit 0 ;;
+    https://mock.ai-sandbox.test/*)
+      T="${MOCK_T:?}"
+      echo "curl $*" >> "$T/calls.log"
+      # Verify HTTPS-only and TLS 1.2 flags are enforced by the caller
+      case " $* " in
+        *" --proto =https "*" --tlsv1.2 "*) ;;
+        *) echo "mock curl: missing --proto =https / --tlsv1.2" >&2; exit 22 ;;
+      esac
+      rel="${a#https://mock.ai-sandbox.test/}"
+      [ -f "$T/$rel" ] && cat "$T/$rel" || exit 22
+      exit 0 ;;
     https://api.deepseek.com/*)
       T="${MOCK_T:?}"
       echo "curl $*" >> "$T/calls.log"

@@ -99,17 +99,25 @@ profile_codexdeepseek_credentials() {
 # the CT does not read it as a catalog), so the caller leaves it out.
 profile_codexdeepseek_catalog() {
   local url=https://cdn.deepseek.com/api-docs/codex-deepseek-setup-en.sh script tmp
-  script="$(curl -fsSL --connect-timeout 5 -m 30 "$url" 2>/dev/null)" || script=""
+  script="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 3 --max-filesize 1048576 --connect-timeout 5 -m 30 "$url" 2>/dev/null)" || script=""
   tmp="$(mktemp)"
   awk '/<<'"'"'CODEX_MODELS_JSON'"'"'$/ { on = 1; next } on && /^CODEX_MODELS_JSON$/ { exit } on' <<<"$script" > "$tmp"
-  if grep -q '"slug"' "$tmp" \
-     && ct_push_file "$tmp" /root/.codex/models.json 644 \
-     && ct_run jq -e '.models | length > 0' /root/.codex/models.json >/dev/null 2>&1; then
-    rm -f "$tmp"
-    return 0
+  if grep -q '"slug"' "$tmp"; then
+    if command -v jq >/dev/null 2>&1; then
+      if jq -e '.models | type == "array" and length > 0' "$tmp" >/dev/null 2>&1 \
+         && ct_push_file "$tmp" /root/.codex/models.json 644; then
+        rm -f "$tmp"
+        return 0
+      fi
+    elif ct_push_file "$tmp" /root/.codex/.models.json.tmp 644 \
+         && ct_run jq -e '.models | type == "array" and length > 0' /root/.codex/.models.json.tmp >/dev/null 2>&1 \
+         && ct_run mv -f /root/.codex/.models.json.tmp /root/.codex/models.json >/dev/null 2>&1; then
+      rm -f "$tmp"
+      return 0
+    fi
   fi
   rm -f "$tmp"
-  ct_run rm -f /root/.codex/models.json >/dev/null 2>&1 || true
+  ct_run rm -f /root/.codex/.models.json.tmp /root/.codex/models.json >/dev/null 2>&1 || true
   echo "note: could not copy DeepSeek's model catalog for Codex from $url; Codex uses generic model settings (it works, with a warning)"
   return 1
 }
