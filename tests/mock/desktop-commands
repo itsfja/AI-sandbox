@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Stand-ins for the commands that the desktop scripts run, for
+# tests/run-desktop-tests.sh and tests/test-powershell.ps1. Both link to this
+# file under each of the names below, in <a test's own folder>/bin. Windows
+# needs programs for that: test-powershell.ps1 has the same in C#, so change
+# both. In the test's folder, $W:
+#
+#   <name>.log      the arguments of every call of that command, a line each
+#   answers/<what>  what the host prints for `ssh root@<host> <what>`, with _ for
+#                   each character in <what> that is not a-z or 0-9; with a
+#                   <what>.rc beside it, the call then fails with that number
+#   answers/scp     what scp fetches, in the same way
+#   answers/agent   the public keys in ssh-agent
+#   stdin           what the last call that sends the host something sent
+set -euo pipefail
+name="$(basename "$0")"; W="$(cd "$(dirname "$0")/.." && pwd)"
+printf '%s\n' "$*" >> "$W/$name.log"
+answer() {   # $1 = <what>
+  local f
+  f="$W/answers/$(printf '%s' "$1" | LC_ALL=C tr -c 'a-z0-9' _)"
+  [ ! -f "$f" ] || cat "$f"
+  [ ! -f "$f.rc" ] || { echo "mock $name: failing on purpose: $1" >&2; exit "$(cat "$f.rc")"; }
+}
+case "$name" in
+  ssh)
+    while [ "$1" != -- ]; do shift; done
+    to="$2"; shift 2
+    case "$to" in
+      *@*)   # the Proxmox host
+        case "$*" in 'bash -s'|'secret '*|'profile '*) cat > "$W/stdin" ;; esac
+        echo "Warning: Permanently added '${to#*@}' (ED25519) to the list of known hosts." >&2
+        answer "$*" ;;
+      *)     # a sandbox: it only works once its present host key is pinned
+        key="$(sed -n 's/^hostkey=//p' "$W/answers/sshinfo_claude")"
+        grep -qxF "$to $key" "$W/home/.ssh/$to.known_hosts" 2>/dev/null \
+          || { echo "Host key verification failed." >&2; exit 255; } ;;
+    esac ;;
+  scp)
+    for dest in "$@"; do :; done
+    answer scp > "$dest" ;;
+  ssh-add)      # -L
+    [ -f "$W/answers/agent" ] || { echo "The agent has no identities."; exit 1; }
+    answer agent ;;
+  ssh-keygen)   # the real one, without its question for a passphrase
+    case " $* " in *" -t "*) set -- -q -N "" "$@" ;; esac
+    exec "$KEYGEN" "$@" ;;
+  pbpaste) answer clipboard ;;
+  code) ;;
+  *) echo "mock: no stand-in for $name" >&2; exit 3 ;;
+esac

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Stand-ins for the commands that a script in a container runs and that this
+# machine must not run for it: they need root, systemd or a user database.
+# The pct mock links to this file under each of their names. $CT_ROOT is the
+# container's folder, and the only place they touch.
+set -euo pipefail
+me="${0##*/}"
+fail() { echo "$me: $*" >&2; exit 1; }
+user() { grep "^$1:" "$CT_ROOT/etc/passwd"; }
+case "$me" in
+  apt-get|journalctl) ;;
+  id)       # -u <name>
+    line="$(user "$2")" || fail "'$2': no such user"
+    cut -d: -f3 <<<"$line" ;;
+  getent)   # passwd <name>, with its home directory moved like every other path
+    line="$(user "$2")" || exit 2
+    sed "s#:/#:$CT_ROOT/#" <<<"$line" ;;
+  useradd)
+    uid=1000 home="" shell=/bin/sh
+    while [ $# -gt 1 ]; do
+      case "$1" in
+        -m) home=yes ;;
+        -s|--shell) shell="$2"; shift ;;
+        --system) uid=999 ;;
+      esac
+      shift
+    done
+    ! user "$1" >/dev/null || fail "user '$1' already exists"
+    echo "$1:x:$uid:$uid::/home/$1:$shell" >> "$CT_ROOT/etc/passwd"
+    if [ -n "$home" ]; then cp -a "$CT_ROOT/etc/skel" "$CT_ROOT/home/$1"; chmod 700 "$CT_ROOT/home/$1"; fi ;;
+  chown)    # [-R] <user>:<group> <file>...: nothing records the owner, but both must be there
+    [ "$1" != -R ] || shift
+    user "${1%%:*}" >/dev/null || fail "invalid user: '$1'"
+    shift
+    for f in "$@"; do [ -e "$f" ] || fail "cannot access '$f': No such file or directory"; done ;;
+  ssh-keygen)   # -A: the host keys that are missing
+    for t in rsa ecdsa ed25519; do
+      f="$CT_ROOT/etc/ssh/ssh_host_${t}_key"
+      [ -e "$f" ] || echo "mock $t host key $RANDOM$RANDOM" > "$f"
+    done ;;
+  sshd)     # -t: it wants a host key
+    compgen -G "$CT_ROOT/etc/ssh/ssh_host_*_key" >/dev/null || fail "no hostkeys available -- exiting." ;;
+  systemctl)
+    verb="$1"; shift
+    [ "${1:-}" != --quiet ] || shift
+    case "$verb ${1:-}" in
+      "daemon-reload "|"reset-failed ssh") ;;
+      "restart ssh"|"reload ssh"|"is-active ssh")   # MOCK_SSHD_FAIL=1: sshd will not come up
+        [ -z "${MOCK_SSHD_FAIL:-}" ] \
+          || fail "Job for ssh.service failed because start of the service was attempted too often."
+        sshd -t ;;
+      "enable "?*|"restart "?*)
+        [ -f "$CT_ROOT/etc/systemd/system/$1" ] || fail "Unit file $1 does not exist."
+        [ "$verb" = enable ] || : > "$CT_ROOT/run/$1" ;;
+      *) fail "mock: unhandled $verb $*" ;;
+    esac ;;
+  curl)     # a service's own address: no answer until a service was started
+    compgen -G "$CT_ROOT/run/*.service" >/dev/null || exit 7 ;;
+  *) fail "mock: no stand-in for this command" ;;
+esac

@@ -66,7 +66,9 @@ function Lock-KeyFile([string]$path) {
       [Security.AccessControl.AccessControlType]::Allow
     )
     $acl.AddAccessRule($rule)
-    [IO.File]::SetAccessControl($path, $acl)
+    # only .NET Framework (Windows PowerShell 5.1) has this on IO.File; PowerShell 7 has it here
+    if ([IO.File].GetMethod('SetAccessControl')) { [IO.File]::SetAccessControl($path, $acl) }
+    else { [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]$path, $acl) }
   } catch {
     Die "could not lock permissions on ${path}: $($_.Exception.Message)"
   }

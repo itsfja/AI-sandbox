@@ -1262,7 +1262,8 @@ template_auto() {
   # rejects the oversized ostemplate ("value may only be 255 characters
   # long"). stderr passes through $(...) to the terminal, so the progress
   # stays visible live.
-  pveam list local 2>/dev/null | grep -q "${t##*/}" || pveam download local "$t" >&2
+  pveam list local 2>/dev/null | grep -q "${t##*/}" || pveam download local "$t" >&2 \
+    || die "could not download the Debian template $t (output above); try again, or set TEMPLATE"
   echo "local:vztmpl/${t##*/}"
 }
 
@@ -2983,6 +2984,15 @@ timer_unit_write() {   # $1 = path, stdin = content; never overwrite a unit we d
   mv -f "$tmp" "$dest"
 }
 
+unit_word() {   # $1 = text; as one word of a unit's command line, with nothing in it for systemd to expand
+  local w="$1"
+  [[ "$w" != *[[:cntrl:]]* ]] || die "timer: this script's path has a control character in it"
+  w="${w//\\/\\\\}"; w="${w//\"/\\\"}"; w="${w//%/%%}"
+  printf '"%s"' "$w"
+}
+
+# The unit has its own AUTO_UPDATE, where `on` becomes `check`: a bake that no
+# one is watching never installs a newer copy of this script by itself.
 cmd_timer() {   # $1 = on | off | (empty: show)
   [ "$EUID" -eq 0 ] || die "must run as root on the Proxmox host"
   local action="${1:-show}" svc="${SYSTEMD_UNIT_DIR}/${BAKE_UNIT}.service" tmr="${SYSTEMD_UNIT_DIR}/${BAKE_UNIT}.timer"
@@ -2990,7 +3000,11 @@ cmd_timer() {   # $1 = on | off | (empty: show)
   case "$action" in
     on)
       timer_schedule_ok "$BAKE_SCHEDULE" || die "invalid BAKE_SCHEDULE='$BAKE_SCHEDULE' (a systemd OnCalendar expression, e.g. 'Sun *-*-* 03:00:00')"
+      local word update=off
+      word="$(unit_word "$(readlink -f "$0")")" || exit 1
+      case "$AUTO_UPDATE" in on|check) update=check ;; esac
       mkdir -p "$SYSTEMD_UNIT_DIR"
+      require_root_safe "$SYSTEMD_UNIT_DIR"
       timer_unit_write "$svc" <<EOF
 $UNIT_MARKER
 [Unit]
@@ -3001,7 +3015,8 @@ After=network-online.target pve-cluster.service
 [Service]
 Type=oneshot
 Nice=10
-ExecStart=$(readlink -f "$0") bake
+Environment=AUTO_UPDATE=$update
+ExecStart=$word bake
 EOF
       timer_unit_write "$tmr" <<EOF
 $UNIT_MARKER
@@ -3038,6 +3053,8 @@ EOF
         return 0
       fi
       echo "bake timer: on ($(sed -n 's/^OnCalendar=//p' "$tmr"))"
+      grep -q '^Environment=AUTO_UPDATE=' "$svc" 2>/dev/null \
+        || echo "  set up by an older copy of this script: run '$0 timer on' once to bring it up to date"
       systemctl list-timers "${BAKE_UNIT}.timer" --all --no-pager 2>/dev/null | sed -n '1,2p' | sed 's/^/  /'
       # systemd reports Result=success for a unit that never ran: check it started
       local started result

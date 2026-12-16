@@ -3,6 +3,62 @@
 set -euo pipefail
 T="${MOCK_T:?}"
 mkdir -p "$T/conf" "$T/ct" "$T/run"
+
+# What a Debian template puts in a container, as far as the scripts look at
+# it, and the commands that a script in there finds: the harmless ones listed
+# here, and ct-commands under the names of those that only a container may run.
+new_ct() {   # $1 = CT id, $2 = public keys for root (may be empty)
+  local r="$T/ct/$1" t c
+  mkdir -p "$r"/{etc/{skel,ssh/sshd_config.d,systemd/system},home,root,run,tmp,usr/{bin,local/{bin,lib}},var/{lib/{dbus,dhcp,systemd},tmp}}
+  printf '%s\n' root:x:0:0:root:/root:/bin/bash games:x:5:60:games:/usr/games:/usr/sbin/nologin > "$r/etc/passwd"
+  echo 0123456789abcdef0123456789abcdef > "$r/etc/machine-id"
+  echo '# skel .bashrc' > "$r/etc/skel/.bashrc"; echo '# skel .profile' > "$r/etc/skel/.profile"
+  # PVE makes the host keys. No .pub here: a test that reads one writes it.
+  for t in rsa ecdsa ed25519; do echo "mock $t host key of the template" > "$r/etc/ssh/ssh_host_${t}_key"; done
+  : > "$r/usr/bin/sudo"; chmod 4755 "$r/usr/bin/sudo"
+  mkdir "$r/root/.ssh"; chmod 700 "$r/root" "$r/root/.ssh"
+  [ -z "$2" ] || cat "$2" > "$r/root/.ssh/authorized_keys"
+  [ ! -d "$T/ctbin" ] || return 0
+  mkdir "$T/ctbin.$$"
+  # shellcheck disable=SC2046  # one word each
+  ln -s $(command -v bash sh basename cat chmod cp cut dirname find grep head ln ls mkdir mv rm sed seq sleep sort tail touch tr wc) "$T/ctbin.$$/"
+  for c in apt-get chown curl getent id journalctl ssh-keygen sshd systemctl useradd; do
+    ln -s "$(cd "$(dirname "$0")/.." && pwd)/ct-commands" "$T/ctbin.$$/$c"
+  done
+  mv -T "$T/ctbin.$$" "$T/ctbin" 2>/dev/null || rm -rf "$T/ctbin.$$"   # another `create` was first
+}
+
+# Run an inline script (sh -c, bash -c) for real, on the CT's own files: every
+# absolute path in it and in its arguments is moved under $T/ct/<id>. If one
+# is left that could not be moved, the script does not run: one that empties
+# the container's /tmp must never get near this machine's.
+ct_script() {   # $1 = CT id, $2 = sh | bash, $3 = the script, then its $0 and arguments
+  local r="$T/ct/$1" shell="$2" script="$3" rest a
+  local start='(^|[^][:alnum:]_.})/~%*?\-])'   # in front of a path, and not in the middle of one
+  local named='/dev/null|/bin/bash|/usr/bin/ssh-keygen|/usr/sbin/sshd|/usr/sbin/nologin'   # never changed, so these may stay
+  local -a args=()
+  shift 3
+  script="$(sed -E -e "s#$start/([[:alnum:]_.])#\\1@CT@/\\2#g" -e "s#@CT@($named)(\$|[^[:alnum:]_./-])#\\1\\2#g" <<<"$script")"
+  rest="$(sed -E -e 's#@CT@/##g' -e "s#$named##g" -e 's#[a-z]+://##g' <<<"$script")"
+  if ! [[ "$r" =~ ^/[[:alnum:]_./+-]+$ ]] || grep -E -e "$start/" -e '/\.\.|\.\./' <<<"$rest" >&2; then
+    echo "mock pct: not running a script for $r with a path in it that I cannot move there (above)" >&2
+    exit 97
+  fi
+  for a in "$@"; do
+    case "$a" in
+      /*) a="$r$a" ;;
+      *://*) ;;
+      *:/*) a="${a%%:/*}:$r/${a#*:/}" ;;   # name:/path
+    esac
+    args+=("$a")
+  done
+  cd "$r"
+  {
+    env -i HOME="$r/root" PATH="$T/ctbin" LC_ALL=C CT_ROOT="$r" MOCK_SSHD_FAIL="${MOCK_SSHD_FAIL:-}" \
+      "$shell" -c "${script//@CT@/$r}" "${args[@]}" 2>&1 >&3 | sed "s#$r##g" >&2
+  } 3>&1 | sed "s#$r##g"
+}
+
 [ -n "${MOCK_NOLOG:-}" ] || echo "pct $*" >> "$T/calls.log"   # lxc-attach logs itself
 cmd="$1"; shift
 # Proxmox holds /run/lock/lxc/pve-config-<id>.lock for a whole Start task,
@@ -35,7 +91,7 @@ case "$cmd" in
   create)
     id="$1"; tmpl="$2"; shift 2
     [ -e "$T/conf/$id.conf" ] && { echo "CT $id already exists" >&2; exit 2; }
-    start=0; : > "$T/conf/$id.conf"
+    start=0; keys=""; : > "$T/conf/$id.conf"
     while [ $# -gt 0 ]; do
       case "$1" in
         --hostname) echo "hostname: $2" >> "$T/conf/$id.conf" ;;
@@ -43,17 +99,18 @@ case "$cmd" in
         --net0) echo "net0: $2" >> "$T/conf/$id.conf" ;;
         --rootfs) echo "rootfs: ${2%%:*}:vm-$id-disk-0,size=${2##*:}G" >> "$T/conf/$id.conf" ;;
         --hookscript) echo "hookscript: $2" >> "$T/conf/$id.conf" ;;
+        --ssh-public-keys) keys="$2" ;;
         --start) start="$2" ;;
       esac
       shift 2
     done
     echo "ostemplate: $tmpl" >> "$T/conf/$id.conf"
-    rm -rf "$T/ct/$id"; mkdir -p "$T/ct/$id"
+    rm -rf "$T/ct/$id" "$T/ran/$id"; new_ct "$id" "$keys"
     [ "$start" = 1 ] && touch "$T/run/$id"
     true ;;
   start) touch "$T/run/$1" ;;
   stop)  rm -f "$T/run/$1" ;;
-  destroy) rm -f "$T/conf/$1.conf" "$T/run/$1" "$T/lvorigin/vm-$1-disk-0"; rm -rf "$T/ct/$1" ;;
+  destroy) rm -f "$T/conf/$1.conf" "$T/run/$1" "$T/lvorigin/vm-$1-disk-0"; rm -rf "$T/ct/$1" "$T/ran/$1" ;;
   set)   # apply --key value pairs to the config, like PVE
     echo "set $*" >> "$T/calls.log"
     id="$1"; shift; [ -e "$T/conf/$id.conf" ] || exit 2
@@ -124,46 +181,17 @@ case "$cmd" in
           sh -n <<<"$3" || { echo "mock pct: sh syntax error in inline script" >&2; exit 2; }
         fi
         case "$3" in
-          *'cat > "$1"'*)   # ct_push_stdin: sh -c SCRIPT sh DEST MODE < src
-            dest="$T/ct/$id$5"
-            dmode=077
-            case "$6" in
-              *[14567]|*[14567]?)
-                case "$5" in
-                  /root/*|/home/*) dmode=077 ;;
-                  *) dmode=022 ;;
-                esac ;;
-            esac
-            ( umask "$dmode"; mkdir -p "$(dirname "$dest")" )
-            ( umask 077; cat > "$dest" )
-            chmod "$6" "$dest" ;;
+          *'cat > "$1"'*) ct_script "$id" sh "${@:3}" ;;   # ct_push_stdin, with the file on stdin
           *) echo "${MOCK_IP:-192.168.3.77}" ;;
         esac ;;
       bash)
         if [ "$2" = "-c" ]; then
           bash -n <<<"$3" || { echo "mock pct: bash syntax error in inline script" >&2; exit 2; }
-        fi
-        # MOCK_SSHD_FAIL=1: sshd will not come up after spawn's restart
-        if [ "$2" = "-c" ] && [ -n "${MOCK_SSHD_FAIL:-}" ] && [[ "$3" == *"systemctl restart ssh"* ]]; then
-          echo "Job for ssh.service failed because start of the service was attempted too often." >&2; exit 1
-        fi
-        # golden_leak_check: check paths & symlinks under $T/ct/<id>
-        if [ "$2" = "-c" ] && [[ "$3" == *"# ai-sandbox-leak-check"* ]]; then
-          r="$T/ct/$id"
-          shift 4   # drop: bash -c <script> bash
-          shopt -s nullglob
-          for spec in "$@"; do
-            a="${spec%%:*}"; p="${spec#*:}"
-            if [ -e "$r$p" ] || [ -L "$r$p" ]; then
-              printf '  %s: %s\n' "$a" "$p"
-            fi
-          done
-          for g in "$r"/root/.ssh/id_* "$r"/etc/ssh/ssh_host_*; do
-            if [ -e "$g" ] || [ -L "$g" ]; then
-              printf '  common: %s\n' "${g#"$r"}"
-            fi
-          done
-          exit 0
+          case "$3" in
+            *" --version") exit 0 ;;   # an agent's CLI, which is not there
+            *rev-list*) ;;             # the work guard's git scan, see below
+            *) ct_script "$id" bash "${@:3}"; exit ;;
+          esac
         fi
         # MOCK_WORK=<lines>: the work guard's git scan finds unextracted work
         if [ "$2" = "-c" ] && [ -n "${MOCK_WORK:-}" ] && [[ "$3" == *"git rev-list"* || "$3" == *"rev-list"* ]]; then
@@ -176,13 +204,17 @@ case "$cmd" in
           exit 0
         fi
         [ "$2" = "-c" ] && exit 0
+        # `bash <file>` does not run it, but keeps it in $T/ran/<id>: a bake
+        # takes its own provisioning script out of the image again
+        [ -f "$T/ct/$id$2" ] || { echo "bash: $2: No such file or directory" >&2; exit 127; }
+        mkdir -p "$T/ran/$id"; cp "$T/ct/$id$2" "$T/ran/$id/"
         # MOCK_PROVISION_FAIL=1: the base provisioning dies like a broken install
         if [ -n "${MOCK_PROVISION_FAIL:-}" ] && [ "$2" = /root/provision-base.sh ]; then
           echo "bash: line 1: vibe: command not found" >&2; exit 127
         fi
-        # MOCK_LEAK_PATH=<path>: provisioning leaves that file in the CT
+        # MOCK_LEAK_PATH="<path> ...": provisioning leaves those files in the CT
         if [ -n "${MOCK_LEAK_PATH:-}" ] && [ "$2" = /root/provision-base.sh ]; then
-          mkdir -p "$(dirname "$T/ct/$id$MOCK_LEAK_PATH")"; echo leaked > "$T/ct/$id$MOCK_LEAK_PATH"
+          for p in $MOCK_LEAK_PATH; do mkdir -p "$(dirname "$T/ct/$id$p")"; echo leaked > "$T/ct/$id$p"; done
         fi
         # MOCK_LEAK_SYMLINK=<path>: provisioning leaves a dangling symlink in the CT
         if [ -n "${MOCK_LEAK_SYMLINK:-}" ] && [ "$2" = /root/provision-base.sh ]; then

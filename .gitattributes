@@ -6,4 +6,4 @@
 # (ai-sandbox.ps1 is unaffected: it uploads through ConvertTo-LfBase64).
 *.sh text eol=lf
 *.mjs text eol=lf
-tests/mock/bin/* text eol=lf
+tests/mock/** text eol=lf
