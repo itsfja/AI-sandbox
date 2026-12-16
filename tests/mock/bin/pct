@@ -115,6 +115,7 @@ case "$cmd" in
           echo "2: eth0    inet6 $a/64 scope global dynamic mngtmpaddr \       valid_lft 85956sec"
         done ;;
       chmod) chmod "$2" "$T/ct/$id$3" ;;
+      find)  a="$T/ct/$id$2"; shift 2; find "$a" "$@" ;;
       test)  [ "$2" = -e ] && [ -e "$T/ct/$id$3" ] ;;
       cat)   # MOCK_RESOLV=<lines>: the CT's /etc/resolv.conf
         if [ "$2" = /etc/resolv.conf ] && [ -n "${MOCK_RESOLV:-}" ]; then printf '%s\n' "$MOCK_RESOLV"

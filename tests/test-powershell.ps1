@@ -122,6 +122,19 @@ exit 0
     $codeText -match 'vscode-remote://ssh-remote\+ai-sandbox-claude/root/my%20work'
   )
 
+  # 1b. a key that no longer matches the host's is replaced whole: staged beside it, moved into place, nothing left behind (#98)
+  $keyFile = Join-Path $sshDir 'ai-sandbox-claude'
+  [IO.File]::WriteAllText($keyFile, 'stale key')
+  $oldFile = Join-Path $tmpRoot 'old-key'   # a second name for the old file: it changes if that is written over
+  New-Item -ItemType HardLink -Path $oldFile -Target $keyFile | Out-Null
+  $r = Invoke-Ps $DesktopPs1 @('connect', 'claude')
+  Check "ai-sandbox.ps1 replaces a stale sandbox key whole and leaves no temp file (#98)" (
+    $r.Code -eq 0 -and
+    ([IO.File]::ReadAllText($oldFile)) -ceq 'stale key' -and
+    ([IO.File]::ReadAllText($keyFile)) -ceq "-----BEGIN OPENSSH PRIVATE KEY-----`nfake-sandbox-key`n-----END OPENSSH PRIVATE KEY-----`n" -and
+    @(Get-ChildItem -Force -LiteralPath $sshDir -Filter '.ai-sandbox-key.*').Count -eq 0
+  )
+
   # 2. ssh forwards PowerShell common/flag names (-v, -d, -c, -n) verbatim after --
   if (Test-Path $sshLog) { Remove-Item -Force $sshLog }
   $r = Invoke-Ps $DesktopPs1 @('ssh', 'claude', 'bash', '-c', 'echo', '-v', '-d', '-n')

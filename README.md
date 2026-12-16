@@ -562,10 +562,10 @@ Settings come from, highest precedence first:
 4. the built-in default
 
 The config files hold plain `KEY=value` lines (optionally quoted;
-`#` comments and blank lines are fine). They are **parsed, never
-executed** — no `$(...)`, no variable expansion — and refused unless
-owned by root and not group- or world-writable. `AGENT` and `STATE_DIR`
-cannot be set from a file.
+blank lines and `#` comments are fine, also after a value: `CORES=8  # note`).
+They are **parsed, never executed** — no `$(...)`, no variable expansion —
+and refused unless owned by root and not group- or world-writable. `AGENT`
+and `STATE_DIR` cannot be set from a file.
 
 Prefer the files for anything lasting: GUI Start/Stop run the hook
 without your shell's environment, so only the files reach them.
@@ -804,8 +804,9 @@ What the desktop key can and cannot do:
   that `connect` and `ssh` use, on agents `ai-sandbox.sh` knows.
   Everything else (`purge`, `shell`, `bake`, `update`, a plain shell, port
   forwarding) is refused. The client's words are split, never evaluated by a
-  shell, and every call is logged to syslog (tag `ai-sandbox-remote`)
-  without secret values or profile bodies.
+  shell, and every call is logged to syslog (tag `ai-sandbox-remote`) with
+  its verb and agent name only: never a secret value or a profile body, and
+  a word that is neither is logged as `(invalid)`.
 - It can read the sandbox SSH key (`key`, honouring `SSH_KEY_FILE`), which
   opens the sandboxes and nothing else. With `SSH_PUBKEY` set, the host has
   no managed key to give out: put your own private key at `~\.ssh\ai-sandbox`.
@@ -1031,8 +1032,8 @@ been started again by then. Every Stop / `down` leaves a freshly built stub and
 records that it has never booted (`/root/.ai-sandbox/<agent>/pristine-stub`).
 Start only boots a stub carrying that record and clears it as it boots.
 Anything else — a CT that ran and was never parked (host crash, `pct
-start` by hand), or a stub whose firewall settings changed since it was
-parked — makes pre-start abort the Start with a message to run
+start` by hand), or a stub whose firewall settings or `PIDS_MAX` changed
+since it was parked — makes pre-start abort the Start with a message to run
 `/root/ai-sandbox.sh up <agent>` on the host. `status <agent>` shows
 which state a stopped CT is in.
 
@@ -1102,7 +1103,7 @@ writes `/etc/pve/firewall/<CTID>.fw` **before** the container boots:
 
 | `EGRESS_POLICY` | Inbound | Outbound |
 | --- | --- | --- |
-| `lan-block` *(default)* | `DROP` except SSH (`TCP 22`) | Allows DHCP, DNS (`53`, see below), explicit `EGRESS_ALLOW`, and general internet; **DROPs** RFC1918 LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local/metadata (`169.254.0.0/16`), CGNAT (`100.64.0.0/10`), IPv6 ULA/link-local (`fc00::/7`, `fe80::/10`), and LAN multicast and broadcast (`224.0.0.0/4`, `255.255.255.255`, UDP to `ff00::/8`: mDNS, SSDP, LLMNR) |
+| `lan-block` *(default)* | `DROP` except SSH (`TCP 22`) | Allows DHCP, DNS (`53`, see below), explicit `EGRESS_ALLOW`, and general internet; **DROPs** RFC1918 LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local/metadata (`169.254.0.0/16`), CGNAT (`100.64.0.0/10`), the benchmark range (`198.18.0.0/15`), IPv6 ULA, link-local and site-local (`fc00::/7`, `fe80::/10`, `fec0::/10`), IPv6 that carries an IPv4 address (NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, Teredo `2001::/32`), and LAN multicast and broadcast (`224.0.0.0/4`, `255.255.255.255`, UDP to `ff00::/8`: mDNS, SSDP, LLMNR) |
 | `strict` | `DROP` except SSH (`TCP 22`) | `policy_out: DROP`; allows **only** DHCP, DNS (`53`, see below), and `EGRESS_ALLOW` |
 | `off` | Unmanaged | Unmanaged (`firewall=1` omitted; managed `.fw` removed) |
 
@@ -1321,6 +1322,11 @@ PVE hookscript.)
 - GUI Start fails with `can't lock file '/run/lock/lxc/pve-config-<id>.lock'`
   — another task on that CT is still running (a second click, say).
   Wait for it to finish, then try once.
+- GUI Start fails with `pre-start: CT <id> was parked with PIDS_MAX=...` —
+  the stub's process limit is fixed when it is parked, and `PIDS_MAX` in
+  `config.env` says something else now. (`PIDS_MAX=off` there can also mean
+  that a copy of the script from before this setting parked it.) Run
+  `up <agent>`, or `down <agent>` to park it again.
 - `pre-start: CT <id> is still being parked after the last Stop` — the
   park job from the last GUI Stop is still running (about a minute).
   Wait, then Start again; follow it with
@@ -1541,8 +1547,9 @@ model. Key points and explicit caveats:
   effectively trusts the restricted desktop key with host-root code execution.
 - **Rescue backups (`vzdump`):** pre-teardown rescue archives exclude injected
   credentials (`profile_<agent>_credential_paths`, `authorized_keys`, SSH host
-  keys, `.netrc`, `.git-credentials`, `.npmrc`), but still archive everything in
-  the agent's workspace (`/root`, `/home`). Protect backup storage accordingly
+  keys, `.netrc`, `.git-credentials`, `.npmrc`), in `/root` and in each home
+  directory under `/home`, but still archive everything else in the agent's
+  workspace (`/root`, `/home`). Protect backup storage accordingly
   and use least-privileged, revocable credentials.
 - Config files are parsed, never executed, and refused unless root-owned
   and not group/world-writable.

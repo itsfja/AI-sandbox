@@ -144,6 +144,29 @@ printf 'not a valid line\n' > "$T/state/config.env"
 out="$(run "$S" status mistral 2>&1)"; check "malformed config line refused" grep -q 'bad line in' <<<"$out"
 printf 'X=1\n' > "$T/state/config.env"; chown 65534 "$T/state/config.env"
 out="$(run "$S" status mistral 2>&1)"; check "non-root-owned config refused" grep -q 'not owned by root' <<<"$out"
+# #98: a comment or a stray space after a value is not part of it. Both
+# scripts that read config.env have the function, and it must be the same.
+fresh
+printf 'CORES=3   # three\nRAM_MB="6144" # six GB\nEGRESS_ALLOW= 192.168.3.50/32 \n' > "$T/state/config.env"
+run "$S" up mistral >/dev/null 2>&1
+check_sh "a comment or spaces after a config.env value are ignored (#98)" 'grep -q -- "--cores 3 --memory 6144 " "$T/calls.log" && grep -q "^OUT ACCEPT -dest 192.168.3.50/32 " "$T/fw/1051.fw"'
+line_value_fn() { sed -n '/^config_line_value() {/,/^}/p' "$1"; }
+line_value() { ( eval "$(line_value_fn "$SRC")"; config_line_value "$1"; printf '%s' "$REPLY" ); }
+while IFS='|' read -r raw want; do
+  check_sh "  ...KEY=$raw is <$want>" '[ "$(line_value "$raw")" = "$want" ]'
+done <<'EOF'
+on|on
+ on  |on
+on # why|on
+on#why|on#why
+ # nothing|
+"a b"  # why|a b
+'x # y'|x # y
+"a"b"|a"b
+10.0.0.1, 10.0.0.2|10.0.0.1, 10.0.0.2
+$(id)|$(id)
+EOF
+check_sh "  ...and the desktop dispatcher reads them with the same function" '[ -n "$(line_value_fn "$SRC")" ] && [ "$(line_value_fn "$SRC")" = "$(line_value_fn "$HERE/../../ai-sandbox-remote.sh")" ]'
 
 echo "== ownership guard"
 fresh
@@ -330,7 +353,25 @@ touch "$T/locked/1051"
 out="$(gui_hook_fw_off() { env -i PATH="$HERE/bin:/usr/bin:/bin" MOCK_T="$T" bash -c "FIREWALL=off STATE_DIR=$T/state FW_DIR=$T/fw PVE_LXC_DIR=$T/conf HOOK_SNIPPET_DIR=$T/snip LOCK_DIR=$T/lock AUTO_UPDATE=off $S hook 1051 pre-start" 2>&1; }; gui_hook_fw_off)"; rc=$?
 check_sh "GUI pre-start refuses when firewall settings changed since park" '[ $rc -ne 0 ] && grep -q "firewall settings changed" <<<"$out"'
 check "  ...and keeps the stub pristine for a later Start" [ -e "$T/state/mistral/pristine-stub" ]
+cp "$T/conf/1051.conf" "$T/parked.conf"
+printf 'PIDS_MAX=256\n' > "$T/state/config.env"
+out="$(gui_hook 1051 pre-start)"; rc=$?
+check_sh "GUI pre-start refuses when PIDS_MAX changed since park (#98)" '[ $rc -ne 0 ] && grep -q "parked with PIDS_MAX=512, and config.env now says PIDS_MAX=256" <<<"$out" && [ -e "$T/state/mistral/pristine-stub" ]'
+rm -f "$T/state/config.env"
+grep -v '^lxc\.' "$T/parked.conf" > "$T/conf/1051.conf"
+out="$(gui_hook 1051 pre-start)"; rc=$?
+check_sh "  ...and a stub that an older script parked without a limit" '[ $rc -ne 0 ] && grep -q "parked with PIDS_MAX=off, and config.env now says PIDS_MAX=512" <<<"$out"'
+# a sandbox from before tagging: pct set would wait for the lock Proxmox holds
+grep -v '^tags:' "$T/parked.conf" > "$T/conf/1051.conf"; : > "$T/calls.log"
+out="$(gui_hook 1051 pre-start)"; rc=$?
+check_sh "GUI pre-start takes an untagged legacy stub as it is, without pct set (#98)" '[ $rc -eq 0 ] && grep -q "untagged legacy sandbox found - the next" <<<"$out" && calls_lack "^pct set "'
+touch "$T/run/1051"
+out="$(gui_hook 1051 post-start)"; rc=$?
+check_sh "  ...and so does post-start" '[ $rc -eq 0 ] && grep -q "mistral sandbox ready via GUI" <<<"$out" && calls_lack "^pct set "'
 rm -f "$T/locked/1051"
+run "$S" shell mistral >/dev/null 2>&1
+check "  ...the next command on the host adds the tag" grep -qx 'tags: ai-sandbox' "$T/conf/1051.conf"
+run FORCE=1 RESCUE=0 "$S" down mistral >/dev/null 2>&1
 out="$(gui_hook 1051 pre-start)"; rc=$?
 check "  ...then starts fine with the original settings" [ $rc -eq 0 ]
 touch "$T/run/1051"; run "$S" hook 1051 post-start >/dev/null 2>&1
@@ -1655,6 +1696,10 @@ check_sh "guard_ct refuses tag 'ai-sandbox-prod' (#53)" '[ $rc -ne 0 ] && grep -
 printf 'hostname: ai-sandbox-mistral\ntags: dev;ai-sandbox;test\n' > "$T/conf/1051.conf"
 out="$(run "$S" up mistral 2>&1)"; rc=$?
 check_sh "guard_ct accepts exact semicolon-delimited tag 'dev;ai-sandbox;test' (#53)" '[ $rc -eq 0 ]'
+run "$S" up mistral >/dev/null 2>&1
+sed -i 's/^tags:.*/tags: dev  test, ai-sandbox/' "$T/conf/1051.conf"
+out="$(run "$S" shell mistral 2>&1)"; rc=$?
+check_sh "guard_ct reads every tag on the line, also after a space (#98)" '[ $rc -eq 0 ] && grep -qx "tags: dev  test, ai-sandbox" "$T/conf/1051.conf"'
 
 # #54: expanded DROPIN_GUARDED_VARS, pre-source syntax check, multi-dropin incremental hashing
 fresh
@@ -1663,6 +1708,13 @@ PD="$T/state/profiles"
 check "drop-in changing RAW_URL is refused (#54)" refused "changes the script's own settings"
 rm -f "$PD"/*.sh; { cat "$EXAMPLE"; echo 'FIREWALL=off'; } | dropin codex
 check "drop-in setting unset guarded var FIREWALL is refused (#54)" refused "changes the script's own settings"
+for line in FORCE=1 RESCUE=0 CLOBBER=off HOOK=off FW_MARKER=x 'CT_ENV+=(LD_PRELOAD=/x.so)'; do
+  rm -f "$PD"/*.sh; { cat "$EXAMPLE"; echo "$line"; } | dropin codex
+  check "drop-in with $line at top level is refused (#98)" refused "changes the script's own settings"
+done
+rm -rf "$PD"; ln -s "$T/nowhere" "$PD"
+check "a profiles directory that is a dangling symlink is refused, not taken for none (#98)" refused "profiles is a symlink"
+rm -f "$PD"
 rm -f "$PD"/*.sh; printf 'touch %s/bad-syntax-ran\nif then fi\n' "$T" | dropin codex
 out="$(run "$S" agents 2>&1)"; rc=$?
 check_sh "drop-in with bash syntax error is refused before sourcing (#54)" '[ $rc -ne 0 ] && grep -q "bash syntax error" <<<"$out" && [ ! -e "$T/bad-syntax-ran" ]'
@@ -1864,6 +1916,8 @@ run "$S" up mistral >/dev/null 2>&1
 : > "$T/calls.log"
 out="$(run STORAGE_CFG="$T/storage.cfg" MOCK_DUMPDIR="$DUMP" MOCK_WORK="$WORK" FORCE=1 "$S" down mistral 2>&1)"; rc=$?
 check_sh "rescue_archive excludes profile credentials and SSH keys from vzdump (#74)" '[ $rc -eq 0 ] && grep -q -- "--exclude-path /root/.vibe/.env" "$T/calls.log" && grep -q -- "--exclude-path /root/.ssh/authorized_keys" "$T/calls.log" && grep -q -- "--exclude-path /etc/ssh/ssh_host_\*" "$T/calls.log"'
+check_sh "  ...and the same files in any home directory, when the CT does not say which it has (#98)" \
+  '[ "$(grep -oE -- "--exclude-path /home/[^ ]+" "$T/calls.log" | cut -d/ -f3- | sort | paste -sd" " -)" = "*/.git-credentials */.netrc */.npmrc */.ssh/authorized_keys */.vibe/.env" ]'
 
 # #74: cmd_down and cmd_purge call guard_ct BEFORE attaching to or stopping a foreign CT
 fresh
@@ -1899,6 +1953,7 @@ fresh
 out="$(run INGRESS_SSH_ALLOW='192.168.3.10, 10.0.0.0/24' "$S" up mistral 2>&1)"; rc=$?
 check_sh "INGRESS_SSH_ALLOW restricts SSH port 22 to listed sources (#79)" '[ $rc -eq 0 ] && grep -qx "IN ACCEPT -source 192.168.3.10 -p tcp -dport 22 -log nolog # sandbox SSH (INGRESS_SSH_ALLOW)" "$T/fw/1051.fw" && grep -qx "IN ACCEPT -source 10.0.0.0/24 -p tcp -dport 22 -log nolog # sandbox SSH (INGRESS_SSH_ALLOW)" "$T/fw/1051.fw" && ! grep -qx "IN ACCEPT -p tcp -dport 22 -log nolog # sandbox SSH" "$T/fw/1051.fw"'
 check_sh "lan-block drops special IPv4/IPv6/NAT64 ranges (#79)" 'grep -q "^OUT DROP -dest 0.0.0.0/8 " "$T/fw/1051.fw" && grep -q "^OUT DROP -dest 240.0.0.0/4 " "$T/fw/1051.fw" && grep -q "^OUT DROP -dest 64:ff9b::/96 " "$T/fw/1051.fw" && grep -q "^OUT DROP -dest 64:ff9b:1::/48 " "$T/fw/1051.fw" && grep -q "^OUT DROP -dest ::ffff:0:0/96 " "$T/fw/1051.fw"'
+check_sh "  ...and the benchmark, site-local, 6to4 and Teredo ranges (#98)" '[ "$(grep -cE "^OUT DROP -dest (198\.18\.0\.0/15|fec0::/10|2002::/16|2001::/32) -log nolog # " "$T/fw/1051.fw")" = 4 ]'
 check "assert_firewall_in_place triggers pve-firewall reload before boot (#79)" grep -q '^systemctl reload pve-firewall\.service$' "$T/calls.log"
 out="$(run INGRESS_SSH_ALLOW='192.168.3.10;DROP' "$S" up mistral 2>&1)"; rc=$?
 check_sh "invalid INGRESS_SSH_ALLOW entry rejected (#79)" '[ $rc -ne 0 ] && grep -q "invalid IP/CIDR .* in INGRESS_SSH_ALLOW" <<<"$out"'
@@ -2041,6 +2096,22 @@ check_sh "PIDS_MAX=off omits lxc.cgroup2.pids.max (#86)" '[ $rc -eq 0 ] && ! gre
 fresh
 out="$(run PIDS_MAX=10 "$S" up mistral 2>&1)"; rc=$?
 check_sh "PIDS_MAX=10 rejected (below 32) (#86)" '[ $rc -ne 0 ] && grep -q "invalid PIDS_MAX" <<<"$out"'
+# #98: the limit goes into the current config, never into a [section] after
+# it, and a config that could not be rewritten whole stays as it was
+limits() {   # run apply_ct_limits alone on $T/conf/1051.conf
+  ( eval "$(sed -n '/^apply_ct_limits() {/,/^}/p' "$SRC")"; die() { echo "error: $*"; exit 1; }
+    export PVE_LXC_DIR="$T/conf" CTID=1051 PIDS_MAX="$1"; apply_ct_limits ) 2>&1
+}
+fresh; mkdir -p "$T/conf"
+printf 'hostname: x\nlxc.cgroup2.pids.max: 99\ncores: 2\n\n[snap1]\nhostname: old\nlxc.cgroup2.pids.max: 77\n' > "$T/conf/1051.conf"
+limits 512
+check_sh "the process limit goes before the first [section], and sections are left alone (#98)" '[ "$(cat "$T/conf/1051.conf")" = "$(printf "hostname: x\ncores: 2\n\nlxc.cgroup2.pids.max: 512\n[snap1]\nhostname: old\nlxc.cgroup2.pids.max: 77")" ]'
+limits off
+check_sh "  ...PIDS_MAX=off removes it from the current config only" '[ "$(grep -c "pids.max" "$T/conf/1051.conf")" = 1 ] && grep -qx "lxc.cgroup2.pids.max: 77" "$T/conf/1051.conf"'
+cp "$T/conf/1051.conf" "$T/before.conf"
+mkdir -p "$T/brokenbin"; printf '#!/bin/sh\necho "hostname: x"\nexit 2\n' > "$T/brokenbin/awk"; chmod +x "$T/brokenbin/awk"
+out="$(PATH="$T/brokenbin:$PATH" limits 512)"; rc=$?
+check_sh "  ...a config that cannot be read whole is left as it was, and stops the build" '[ $rc -ne 0 ] && grep -q "that file is unchanged" <<<"$out" && cmp -s "$T/before.conf" "$T/conf/1051.conf" && [ "$(ls "$T/conf")" = 1051.conf ]'
 
 # 2. SSH_KEY_SCOPE=per-agent generates distinct per-agent keypairs and emits keyscope=per-agent
 fresh
@@ -2059,6 +2130,9 @@ check_sh "sshinfo emits keyscope=per-agent when SSH_KEY_SCOPE=per-agent (#86)" '
 out="$(run SSH_KEY_SCOPE=per-agent "$S" export mistral 2>&1)"; rc=$?
 check_sh "cmd_export pins host key in .known_hosts with StrictHostKeyChecking yes and per-agent key name (#86)" \
   '[ $rc -eq 0 ] && [ -f "$T/export/ai-sandbox-mistral.known_hosts" ] && grep -q "StrictHostKeyChecking yes" "$T/export/ssh-config" && grep -q "HostKeyAlias ai-sandbox-mistral" "$T/export/ssh-config" && grep -q "IdentityFile ~/.ssh/ai-sandbox-mistral" "$T/export/ssh-config" && ! grep -q "StrictHostKeyChecking no" "$T/export/ssh-config" && tar -tzf "$T/export/ai-sandbox-mistral-desktop.tar.gz" | grep -qx "ai-sandbox-mistral.known_hosts"'
+mkdir -p "$T/tarbin"; printf '#!/bin/sh\numask > "%s/tar.umask"\nexec /usr/bin/tar "$@"\n' "$T" > "$T/tarbin/tar"; chmod +x "$T/tarbin/tar"
+( umask 022; run PATH="$HERE/bin:$T/tarbin:$PATH" SSH_KEY_SCOPE=per-agent "$S" export mistral >/dev/null 2>&1 )
+check_sh "the export tarball, which holds the private key, is never readable by others, not even while tar writes it (#98)" '[ "$(cat "$T/tar.umask" 2>/dev/null)" = 0077 ]'
 rm -f "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub" "$T/export/ai-sandbox-mistral.known_hosts"
 out="$(run SSH_KEY_SCOPE=per-agent "$S" export mistral 2>&1)"; rc=$?
 check_sh "cmd_export without readable host key falls back to accept-new (never StrictHostKeyChecking no) (#86)" \
@@ -2085,6 +2159,12 @@ printf 'dir: local\n\tpath %s/vz\n\tcontent backup,vztmpl\n' "$T" > "$T/storage.
 out="$(run SANDBOX_USER=agent STORAGE_CFG="$T/storage.cfg" MOCK_DUMPDIR="$T/vz/dump" MOCK_WORK='  /home/agent/proj: 1 modified, 0 new, 0 unpushed' FORCE=1 "$S" down mistral 2>&1)"; rc=$?
 check_sh "rescue_archive excludes /home/agent credential paths under SANDBOX_USER=agent (#86)" \
   '[ $rc -eq 0 ] && grep -q -- "--exclude-path /home/agent/.ssh/authorized_keys" "$T/calls.log" && grep -q -- "--exclude-path /home/agent/.vibe/.env" "$T/calls.log"'
+# #98: a GUI Stop or a plain `down` does not know the SANDBOX_USER `up` was given
+run SANDBOX_USER=agent "$S" up mistral >/dev/null 2>&1
+mkdir -p "$T/ct/1051/home/second"; : > "$T/calls.log"
+out="$(run STORAGE_CFG="$T/storage.cfg" MOCK_DUMPDIR="$T/vz/dump" MOCK_WORK='  /home/agent/proj: 1 modified, 0 new, 0 unpushed' FORCE=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "  ...and those of every home directory the CT has, with SANDBOX_USER unset (#98)" \
+  '[ $rc -eq 0 ] && [ "$(grep -oE -- "--exclude-path /home/[^ ]+" "$T/calls.log" | cut -d/ -f3 | sort | uniq -c | awk "{print \$1 \$2}" | paste -sd" " -)" = "5agent 5second" ]'
 out="$(run SANDBOX_USER=nobody "$S" up mistral 2>&1)"; rc=$?
 check_sh "SANDBOX_USER=nobody is rejected (#86)" '[ $rc -ne 0 ] && grep -q "invalid SANDBOX_USER" <<<"$out"'
 
