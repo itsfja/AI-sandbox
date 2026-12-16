@@ -2,7 +2,8 @@
 # shellcheck disable=SC2034  # out and rc are read inside check_sh's eval'd conditions
 # Tests for ai-sandbox-remote.sh, the restricted SSH entry point. Runs as
 # any user: ai-sandbox.sh is replaced by a stub that records its argv, and
-# STATE_DIR / AUTHORIZED_KEYS point into a temp dir.
+# STATE_DIR / AUTHORIZED_KEYS point into a temp dir. The desktop scripts that
+# talk to it have tests of their own: run-desktop-tests.sh.
 # Usage: bash tests/run-remote-tests.sh [path/to/ai-sandbox-remote.sh]
 set -uo pipefail
 SRC="$(readlink -f "${1:-$(dirname "$0")/../ai-sandbox-remote.sh}")"
@@ -333,7 +334,7 @@ cp "$T/root/provision.sh" "$T/root/AI-sandbox/provision.sh"
 out="$(IS "$T/copy.sh" "$T/root/AI-sandbox/ai-sandbox.sh" 2>&1)"; rc=$?
 check_sh "  ...and links once the same provision.sh is beside the clone" '[ $rc -eq 0 ] && grep -q "^linked" <<<"$out"'
 
-echo "== wave 3: secret character class (#59), tab-delimited authorized_keys & vscode-connect.sh hygiene (#60)"
+echo "== wave 3: secret character class (#59), tab-delimited authorized_keys (#60)"
 fresh
 F="$T/state/claude/secrets.env"
 out="$(R "secret claude ANTHROPIC_API_KEY" "sk-test.key+1/2=" 2>&1)"; rc=$?
@@ -345,159 +346,13 @@ done
 printf 'ssh-ed25519\tAAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyForTestsOnlyNotARealKey0000000000\tadmin@desk\n' > "$T/home/.ssh/authorized_keys"
 out="$(L install-key <<<"$K" 2>&1)"; rc=$?
 check_sh "install-key refuses a tab-delimited existing key in authorized_keys (#60)" '[ $rc -ne 0 ] && grep -q "other access" <<<"$out" && ! grep -q "^restrict," "$T/home/.ssh/authorized_keys"'
-VSC="$(dirname "$SRC")/vscode-connect.sh"
-if [ -f "$VSC" ]; then
-  mkdir -p "$T/vbin"
-  printf '#!/usr/bin/env bash\nexit 0\n' > "$T/vbin/ssh"
-  printf '#!/usr/bin/env bash\nexit 0\n' > "$T/vbin/code"
-  chmod +x "$T/vbin/ssh" "$T/vbin/code"
-  out="$(PATH="$T/vbin:$PATH" HOME="$T/home" PVE_HOST="-oProxyCommand=evil" bash "$VSC" mistral 2>&1)"; rc=$?
-  check_sh "vscode-connect.sh rejects leading-dash PVE_HOST (#60)" '[ $rc -ne 0 ] && grep -q "invalid PVE_HOST" <<<"$out"'
-  out="$(PATH="$T/vbin:$PATH" HOME="$T/home" PVE_HOST="root@host extra" bash "$VSC" mistral 2>&1)"; rc=$?
-  check_sh "vscode-connect.sh rejects whitespace in PVE_HOST (#60)" '[ $rc -ne 0 ] && grep -q "invalid PVE_HOST" <<<"$out"'
-fi
 
-echo "== wave 4: dynamic agents --meta (#62) and ai-sandbox-desktop.sh parity (#63)"
+echo "== wave 4: dynamic agents --meta (#62)"
 fresh
 out="$(R "agents --meta" 2>&1)"; rc=$?
 check_sh "agents --meta passes through ai-sandbox-remote.sh (#62)" '[ $rc -eq 0 ] && grep -q "$(printf "claude\t1052\tbuiltin\tANTHROPIC_API_KEY\tClaude Code")" <<<"$out"'
 out="$(R "agents --other" 2>&1)"; rc=$?
 check_sh "agents rejects unexpected flags in ai-sandbox-remote.sh (#62)" '[ $rc -ne 0 ] && grep -q "usage: agents \[--meta\]" <<<"$out"'
-DSK="$(dirname "$SRC")/ai-sandbox-desktop.sh"
-if [ -f "$DSK" ]; then
-  mkdir -p "$T/dbin" "$T/dhome/.ssh" "$T/dhome/.ai-sandbox"
-  : > "$T/dhome/.ssh/ai-sandbox-pve"
-  printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeDesktopKeyForTestsOnly000000000000000 desktop\n' > "$T/dhome/.ssh/ai-sandbox-pve.pub"
-  printf 'PVE_HOST=root@192.168.3.188\nPVE_KEY=%s/dhome/.ssh/ai-sandbox-pve\nPVE_DIR=/root\n' "$T" > "$T/dhome/.ai-sandbox/desktop.env"
-  cat > "$T/dbin/ssh" <<EOF
-#!/usr/bin/env bash
-printf '%s\n' "\$*" >> "$T/dssh.log"
-# Last argument after -- root@192.168.3.188 is the remote command for PVE calls;
-# for sandbox alias calls (ai-sandbox-*), just exit 0.
-args=("\$@")
-for ((i=0; i<\${#args[@]}; i++)); do
-  if [ "\${args[\$i]}" = "--" ]; then
-    target="\${args[\$((i+1))]:-}"
-    cmd="\${args[\$((i+2))]:-}"
-    case "\$target" in
-      ai-sandbox-*) exit 0 ;;
-      root@192.168.3.188)
-        case "\$cmd" in
-          "agents --meta")
-            printf '%s\t%s\t%s\t%s\t%s\n' \
-              claude 1052 builtin ANTHROPIC_API_KEY "Claude Code" \
-              codex 1054 dropin OPENAI_API_KEY "OpenAI Codex CLI"
-            exit 0 ;;
-          "sshinfo claude")
-            printf 'ip=192.168.3.77\nhostkey=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeSandboxHostKeyForTests00000000000000\nuserkey=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeSandboxUserKeyForTests00000000000000\n'
-            exit 0 ;;
-          "key claude")
-            printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nfake-sandbox-key\n-----END OPENSSH PRIVATE KEY-----\n'
-            exit 0 ;;
-          secret\ *)
-            cat > "$T/dsecret.stdin"
-            exit 0 ;;
-          *) exit 0 ;;
-        esac ;;
-    esac
-  fi
-done
-exit 0
-EOF
-  cat > "$T/dbin/code" <<EOF
-#!/usr/bin/env bash
-printf '%s\n' "\$*" >> "$T/dcode.log"
-exit 0
-EOF
-  chmod +x "$T/dbin/ssh" "$T/dbin/code"
-  : > "$T/dssh.log"; : > "$T/dcode.log"
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" secret codex --stdin <<<"sk-codex-test-12345" 2>&1)"; rc=$?
-  check_sh "desktop secret looks up drop-in PROFILE_SECRET_VAR dynamically via agents --meta (#62/#63)" '[ $rc -eq 0 ] && grep -q "secret codex OPENAI_API_KEY" "$T/dssh.log" && grep -qx "sk-codex-test-12345" "$T/dsecret.stdin"'
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" secret claude --stdin <<<"sk-ant-oat01-token-12345" 2>&1)"; rc=$?
-  check_sh "desktop secret switches claude sk-ant-oat* to CLAUDE_CODE_OAUTH_TOKEN (#63)" '[ $rc -eq 0 ] && grep -q "secret claude CLAUDE_CODE_OAUTH_TOKEN" "$T/dssh.log"'
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" connect claude /root/work 2>&1)"; rc=$?
-  check_sh "desktop connect pins hostkey, saves mode-600 key & config, and opens VS Code (#63)" '[ $rc -eq 0 ] && [ "$(mode_of "$T/dhome/.ssh/ai-sandbox")" = 600 ] && [ "$(mode_of "$T/dhome/.ssh/config")" = 600 ] && grep -q "HostKeyAlias ai-sandbox-claude" "$T/dhome/.ssh/config" && grep -q "ai-sandbox-claude ssh-ed25519 " "$T/dhome/.ssh/ai-sandbox-claude.known_hosts" && grep -q "vscode-remote://ssh-remote+ai-sandbox-claude/root/work" "$T/dcode.log"'
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" ssh claude uname -a 2>&1)"; rc=$?
-  check_sh "desktop ssh forwards extra command arguments after -- (#63)" '[ $rc -eq 0 ] && grep -q -- "-- ai-sandbox-claude uname -a" "$T/dssh.log"'
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" status --pve-host "-oProxyCommand=evil" 2>&1)"; rc=$?
-  check_sh "desktop rejects invalid --pve-host (#63)" '[ $rc -ne 0 ] && grep -q "PVE_HOST must look like" <<<"$out"'
-fi
-
-echo "== wave 5: vscode-connect.sh validation (#75), ~/.ssh/config prepend & ai-sandbox-desktop.sh hardening (#75/#76)"
-fresh
-VSC="$(dirname "$SRC")/vscode-connect.sh"
-if [ -f "$VSC" ]; then
-  mkdir -p "$T/vbin"
-  printf '#!/usr/bin/env bash\nexit 0\n' > "$T/vbin/ssh"
-  printf '#!/usr/bin/env bash\nexit 0\n' > "$T/vbin/code"
-  chmod +x "$T/vbin/ssh" "$T/vbin/code"
-  out="$(PATH="$T/vbin:$PATH" HOME="$T/home" PVE_HOST="root@192.168.3.188" SSH_ALIAS=$'a\nProxyCommand evil' bash "$VSC" mistral 2>&1)"; rc=$?
-  check_sh "vscode-connect.sh rejects newline SSH_ALIAS injection (#75)" '[ $rc -ne 0 ] && grep -q "invalid SSH_ALIAS" <<<"$out"'
-  out="$(PATH="$T/vbin:$PATH" HOME="$T/home" PVE_HOST="root@192.168.3.188" SSH_ALIAS="../escape" bash "$VSC" mistral 2>&1)"; rc=$?
-  check_sh "vscode-connect.sh rejects path-traversal SSH_ALIAS (#75)" '[ $rc -ne 0 ] && grep -q "invalid SSH_ALIAS" <<<"$out"'
-  out="$(PATH="$T/vbin:$PATH" HOME="$T/home" PVE_HOST="root@192.168.3.188" PVE_SCRIPT="/root/x;id" bash "$VSC" mistral 2>&1)"; rc=$?
-  check_sh "vscode-connect.sh rejects shell metacharacters in PVE_SCRIPT (#75)" '[ $rc -ne 0 ] && grep -q "invalid PVE_SCRIPT" <<<"$out"'
-  out="$(PATH="$T/vbin:$PATH" HOME="$T/home" PVE_HOST="root@192.168.3.188" PVE_KEY="/root/k;id" bash "$VSC" mistral 2>&1)"; rc=$?
-  check_sh "vscode-connect.sh rejects shell metacharacters in PVE_KEY (#75)" '[ $rc -ne 0 ] && grep -q "invalid PVE_KEY" <<<"$out"'
-fi
-DSK="$(dirname "$SRC")/ai-sandbox-desktop.sh"
-if [ -f "$DSK" ]; then
-  mkdir -p "$T/dbin" "$T/dhome/.ssh" "$T/dhome/.ai-sandbox"
-  : > "$T/dhome/.ssh/ai-sandbox-pve"
-  printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeDesktopKeyForTestsOnly000000000000000 desktop\n' > "$T/dhome/.ssh/ai-sandbox-pve.pub"
-  # Trailing whitespace in desktop.env must be trimmed (#76)
-  printf 'PVE_HOST=root@192.168.3.188   \nPVE_KEY=%s/dhome/.ssh/ai-sandbox-pve  \nPVE_DIR=/root \n' "$T" > "$T/dhome/.ai-sandbox/desktop.env"
-  # Seed ~/.ssh/config with an earlier Host * and a legacy Host ai-sandbox-claude followed by Match (#75/#76)
-  cat > "$T/dhome/.ssh/config" <<'EOF'
-Host *
-    StrictHostKeyChecking no
-    UserKnownHostsFile /dev/null
-
-Host ai-sandbox-claude
-    HostName 10.0.0.1
-
-Match host keepme.example
-    User alice
-EOF
-  cat > "$T/dbin/ssh" <<EOF
-#!/usr/bin/env bash
-printf '%s\n' "\$*" >> "$T/dssh.log"
-args=("\$@")
-for ((i=0; i<\${#args[@]}; i++)); do
-  if [ "\${args[\$i]}" = "--" ]; then
-    target="\${args[\$((i+1))]:-}"
-    cmd="\${args[\$((i+2))]:-}"
-    case "\$target" in
-      ai-sandbox-*) exit 0 ;;
-      root@192.168.3.188)
-        case "\$cmd" in
-          "sshinfo claude")
-            echo "Warning: Permanently added '192.168.3.188' to known hosts." >&2
-            printf 'ip=192.168.3.77\nhostkey=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeSandboxHostKeyForTests00000000000000\nuserkey=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeSandboxUserKeyForTests00000000000000\n'
-            exit 0 ;;
-          "key claude")
-            echo "Warning: Permanently added '192.168.3.188' to known hosts." >&2
-            printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nfake-sandbox-key\n-----END OPENSSH PRIVATE KEY-----\n'
-            exit 0 ;;
-          *) exit 0 ;;
-        esac ;;
-    esac
-  fi
-done
-exit 0
-EOF
-  cat > "$T/dbin/code" <<EOF
-#!/usr/bin/env bash
-printf '%s\n' "\$*" >> "$T/dcode.log"
-exit 0
-EOF
-  chmod +x "$T/dbin/ssh" "$T/dbin/code"
-  : > "$T/dssh.log"; : > "$T/dcode.log"
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" connect claude "/root/my work" 2>&1)"; rc=$?
-  check_sh "desktop connect trims trailing whitespace in desktop.env, isolates stderr from private key, prepends managed block before Host *, preserves Match, and encodes spaces in folder URI (#75/#76)" '[ $rc -eq 0 ] && ! grep -q "Permanently added" "$T/dhome/.ssh/ai-sandbox" && head -n 1 "$T/dhome/.ssh/config" | grep -q "^# BEGIN ai-sandbox-claude" && grep -q "^Match host keepme.example" "$T/dhome/.ssh/config" && ! grep -q "10.0.0.1" "$T/dhome/.ssh/config" && grep -q "vscode-remote://ssh-remote+ai-sandbox-claude/root/my%20work" "$T/dcode.log"'
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" ssh claude 2>&1)"; rc=$?
-  check_sh "desktop ssh with zero extra args works cleanly under set -u (#76)" '[ $rc -eq 0 ] && grep -q -- "-- ai-sandbox-claude$" "$T/dssh.log"'
-fi
 
 echo "== wave 6: remote dispatcher hardening (#80)"
 fresh
@@ -571,7 +426,7 @@ chmod 666 "$T/root/badclone/ai-sandbox.sh"
 out="$(IS "$T/copy.sh" "" 2>&1)"; rc=$?
 check_sh "install-script ignores world-writable git clone (#80)" '[ $rc -eq 0 ] && [ ! -L "$T/root/ai-sandbox.sh" ] && grep -q fresh-copy "$T/root/ai-sandbox.sh"'
 
-echo "== wave 7: per-agent SSH keys (#86) and expanded desktop/vscode-connect coverage (#84)"
+echo "== wave 7: per-agent SSH keys (#86)"
 fresh
 mkdir -p "$T/state/claude/ssh" "$T/state/mistral/ssh"
 printf 'SSH_KEY_SCOPE=per-agent\n' > "$T/state/config.env"; chmod 600 "$T/state/config.env"
@@ -584,109 +439,6 @@ out="$(R "key mistral" 2>&1)"; rc=$?
 check_sh "remote_key returns mistral's dedicated key under SSH_KEY_SCOPE=per-agent (#86)" '[ $rc -eq 0 ] && grep -q "mistral-only-key" <<<"$out"'
 out="$(R "key" 2>&1)"; rc=$?
 check_sh "remote_key without agent fails under SSH_KEY_SCOPE=per-agent (#86)" '[ $rc -ne 0 ] && grep -q "requires an agent name" <<<"$out"'
-
-DSK="$(dirname "$SRC")/ai-sandbox-desktop.sh"
-VSC="$(dirname "$SRC")/vscode-connect.sh"
-if [ -f "$DSK" ] && [ -f "$VSC" ]; then
-  fresh
-  mkdir -p "$T/dhome/.ssh" "$T/dhome/.ai-sandbox" "$T/dbin"
-  printf 'PVE_HOST=root@192.168.3.188\nPVE_KEY=%s/dhome/.ssh/ai-sandbox-pve\nPVE_DIR=/root\n' "$T" > "$T/dhome/.ai-sandbox/desktop.env"
-  printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nfake-pve-key\n-----END OPENSSH PRIVATE KEY-----\n' > "$T/dhome/.ssh/ai-sandbox-pve"
-  chmod 600 "$T/dhome/.ssh/ai-sandbox-pve"
-  printf 'profile_demo_meta() { PROFILE_CTID=1070; }\n' > "$T/demo.sh"
-  cat > "$T/dbin/ssh" <<EOF
-#!/usr/bin/env bash
-printf '%s\n' "\$*" >> "$T/dssh.log"
-args=("\$@")
-for ((i=0; i<\${#args[@]}; i++)); do
-  if [ "\${args[\$i]}" = "--" ]; then
-    target="\${args[\$((i+1))]:-}"
-    cmd="\${args[\$((i+2))]:-}"
-    case "\$target" in
-      ai-sandbox-*)
-        [ -f "$T/probe-fail" ] && exit 255
-        exit 0 ;;
-      root@192.168.3.188)
-        case "\$cmd" in
-          "bash -s")
-            cat > "$T/init-stdin.sh"
-            exit 0 ;;
-          "agents")
-            printf 'claude  CT 1052  Claude Code\n'
-            exit 0 ;;
-          "profile demo")
-            cat > "$T/profile-stdin.b64"
-            exit 0 ;;
-          "up claude"|"down claude"|"reset claude")
-            exit 0 ;;
-          "sshinfo claude"|"/root/ai-sandbox.sh sshinfo claude")
-            printf 'ip=192.168.3.88\nhostkey=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeWave7HostKey000000000000000000000000\nuserkey=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeWave7UserKey000000000000000000000000\nuser=agent\nkeyscope=per-agent\n'
-            exit 0 ;;
-          "key claude")
-            printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nwave7-per-agent-key\n-----END OPENSSH PRIVATE KEY-----\n'
-            exit 0 ;;
-          *) exit 0 ;;
-        esac ;;
-    esac
-  fi
-done
-exit 0
-EOF
-  cat > "$T/dbin/scp" <<EOF
-#!/usr/bin/env bash
-printf '%s\n' "\$*" >> "$T/dscp.log"
-dst="\${!#}"
-printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nwave7-scp-per-agent-key\n-----END OPENSSH PRIVATE KEY-----\n' > "\$dst"
-exit 0
-EOF
-  cat > "$T/dbin/code" <<EOF
-#!/usr/bin/env bash
-printf '%s\n' "\$*" >> "$T/dcode.log"
-exit 0
-EOF
-  chmod +x "$T/dbin/ssh" "$T/dbin/scp" "$T/dbin/code"
-  : > "$T/dssh.log"; : > "$T/dscp.log"; : > "$T/dcode.log"
-
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" up claude --code /home/agent/work 2>&1)"; rc=$?
-  check_sh "desktop up --code honors sshinfo user=agent & keyscope=per-agent and opens VS Code (#84/#86)" \
-    '[ $rc -eq 0 ] && grep -q "User agent" "$T/dhome/.ssh/config" && grep -q "IdentityFile ~/.ssh/ai-sandbox-claude" "$T/dhome/.ssh/config" && grep -q "wave7-per-agent-key" "$T/dhome/.ssh/ai-sandbox-claude" && grep -q "vscode-remote://ssh-remote+ai-sandbox-claude/home/agent/work" "$T/dcode.log"'
-
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" down claude 2>&1)"; rc=$?
-  check_sh "desktop down invokes remote down verb (#84)" '[ $rc -eq 0 ] && grep -q -- "root@192.168.3.188 down claude" "$T/dssh.log"'
-
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" reset claude 2>&1)"; rc=$?
-  check_sh "desktop reset invokes remote reset verb (#84)" '[ $rc -eq 0 ] && grep -q -- "root@192.168.3.188 reset claude" "$T/dssh.log"'
-
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" profile "$T/demo.sh" 2>&1)"; rc=$?
-  check_sh "desktop profile uploads base64 payload to remote profile verb (#84)" '[ $rc -eq 0 ] && [ -s "$T/profile-stdin.b64" ] && grep -q -- "root@192.168.3.188 profile demo" "$T/dssh.log"'
-
-  # vscode-connect.sh fast path (pinned entry exists & probe succeeds -> no host query)
-  : > "$T/dssh.log"; : > "$T/dcode.log"
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" PVE_HOST=root@192.168.3.188 bash "$VSC" claude "/home/agent/my repo" 2>&1)"; rc=$?
-  check_sh "vscode-connect.sh fast path skips host query on pinned entry and encodes folder URI (#84)" \
-    '[ $rc -eq 0 ] && ! grep -q "192.168.3.188" "$T/dssh.log" && grep -q "vscode-remote://ssh-remote+ai-sandbox-claude/home/agent/my%20repo" "$T/dcode.log"'
-
-  # vscode-connect.sh stale path (missing pinned entry -> fetches sshinfo + per-agent key via scp, pins hostkey & user=agent, defaults folder to /home/agent)
-  rm -f "$T/dhome/.ssh/config" "$T/dhome/.ssh/ai-sandbox-claude" "$T/dhome/.ssh/ai-sandbox-claude.known_hosts"
-  : > "$T/dssh.log"; : > "$T/dscp.log"; : > "$T/dcode.log"
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" PVE_HOST=root@192.168.3.188 bash "$VSC" claude 2>&1)"; rc=$?
-  check_sh "vscode-connect.sh stale path fetches per-agent PVE_KEY, pins hostkey, sets User agent, and defaults folder to /home/agent (#84/#86/#94)" \
-    '[ $rc -eq 0 ] && grep -q "/root/.ai-sandbox/claude/ssh/ai-sandbox" "$T/dscp.log" && grep -q "User agent" "$T/dhome/.ssh/config" && grep -q "IdentityFile ~/.ssh/ai-sandbox-claude" "$T/dhome/.ssh/config" && grep -q "^ai-sandbox-claude ssh-ed25519 " "$T/dhome/.ssh/ai-sandbox-claude.known_hosts" && grep -q "vscode-remote://ssh-remote+ai-sandbox-claude/home/agent$" "$T/dcode.log"'
-
-  # ai-sandbox-desktop.sh connect without explicit folder defaults to /home/agent for user=agent (#94)
-  : > "$T/dcode.log"
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/dhome" bash "$DSK" connect claude 2>&1)"; rc=$?
-  check_sh "desktop connect without explicit folder defaults to /home/agent when sshinfo reports user=agent (#94)" \
-    '[ $rc -eq 0 ] && grep -q "vscode-remote://ssh-remote+ai-sandbox-claude/home/agent$" "$T/dcode.log"'
-
-  # desktop init end-to-end with mocked ssh + pre-existing keypair (non-interactive)
-  rm -rf "$T/inithome"; mkdir -p "$T/inithome/.ssh"
-  : > "$T/dssh.log"
-  ssh-keygen -t ed25519 -N "" -C "ai-sandbox-remote" -f "$T/inithome/.ssh/ai-sandbox-pve" >/dev/null 2>&1
-  out="$(PATH="$T/dbin:$PATH" HOME="$T/inithome" bash "$DSK" init --pve-host root@192.168.3.188 2>&1)"; rc=$?
-  check_sh "desktop init uploads remote/main payloads, saves desktop.env (0600), and verifies restricted key (#84)" \
-    '[ $rc -eq 0 ] && [ -s "$T/init-stdin.sh" ] && grep -q "install-key" "$T/init-stdin.sh" && grep -q "^PVE_HOST=root@192.168.3.188$" "$T/inithome/.ai-sandbox/desktop.env" && [ "$(mode_of "$T/inithome/.ai-sandbox/desktop.env")" = "600" ]'
-fi
 
 echo
 echo "passed: $pass  failed: $fail"

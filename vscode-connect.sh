@@ -239,6 +239,7 @@ TMP_CLEAN+=("$tmp")
     awk 'NF { p = 1 } p' "$rest"
   fi
 } > "$tmp"
+rm -f "$rest"   # not left to the trap: launch ends in exec, which skips it
 chmod 600 "$tmp"
 mv -f "$tmp" "$CONFIG_FILE"
 note "ssh config updated: Host $SSH_ALIAS -> $new_ip, host key pinned (only the managed block was touched)."

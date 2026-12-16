@@ -699,6 +699,11 @@ hookscript; `DISK_GB` can grow the golden's disk size but not shrink it.
 and a missed run catches up at the next boot. Settings come from the
 config files at run time. Logs: `journalctl -u ai-sandbox-bake.service`.
 
+The weekly bake never updates the script by itself: `timer on` sets its
+`AUTO_UPDATE` to `check`, or to `off` if that is what you have. If you turned
+the timer on with an older copy of the script, run `timer on` once more to get
+that; `timer` tells you when it is needed.
+
 The timer runs the script at the path you ran `timer on` from: from a git
 checkout, that is whatever branch is checked out. A weekly bake fails,
 changing nothing, when both golden slots are busy: a sandbox has been
@@ -1417,20 +1422,26 @@ Mistral-specific:
 
 ## Tests
 
-Four automated test suites cover the host script, restricted dispatcher, desktop
-wrappers, and the `geminiproxy` loopback proxy:
+Five automated test suites cover the host script, restricted dispatcher, desktop
+scripts, and the `geminiproxy` loopback proxy:
 
 - `tests/run-tests.sh` dry-runs `ai-sandbox.sh` against offline mock `pct`,
   `pveam`, `pvesm`, `vzdump`, `curl`, `systemd-run`, and `systemctl` commands
   (requires root, bash, python3, and `ssh-keygen`; refuses to run on a real
-  Proxmox host):
+  Proxmox host). The scripts that `ai-sandbox.sh` runs inside a container do run
+  there, in a temporary folder that stands in for the container:
   ```bash
   sudo bash tests/run-tests.sh
   ```
-- `tests/run-remote-tests.sh` tests `ai-sandbox-remote.sh`,
-  `ai-sandbox-desktop.sh`, and `vscode-connect.sh` as any user:
+- `tests/run-remote-tests.sh` tests `ai-sandbox-remote.sh` as any user:
   ```bash
   bash tests/run-remote-tests.sh
+  ```
+- `tests/run-desktop-tests.sh` tests `ai-sandbox-desktop.sh` and
+  `vscode-connect.sh` on Linux and macOS, as any user. They run in the Bash that
+  you start it with, so on a Mac take its own:
+  ```bash
+  /bin/bash tests/run-desktop-tests.sh
   ```
 - `tests/test-gemini-proxy.mjs` tests the `geminiproxy` translation proxy
   (auth, routing, streaming, tool calls, schema depth, SSRF/redirect blocking,
@@ -1439,13 +1450,15 @@ wrappers, and the `geminiproxy` loopback proxy:
   node tests/test-gemini-proxy.mjs
   ```
 - `tests/test-powershell.ps1` runs runtime tests against `ai-sandbox.ps1` and
-  `vscode-connect.ps1` under `pwsh`:
+  `vscode-connect.ps1`, in the PowerShell that you start it with (Windows
+  PowerShell 5.1, or `pwsh` on Windows and Linux):
   ```powershell
-  pwsh -NoProfile -File tests/test-powershell.ps1
+  powershell -NoProfile -ExecutionPolicy Bypass -File tests\test-powershell.ps1
   ```
 
-CI (`.github/workflows/tests.yml`) runs all four suites on every push to `main`
-and every pull request, along with `bash -n`, `node --check`, ShellCheck
+CI (`.github/workflows/tests.yml`) runs all five suites on Linux on every push to
+`main` and every pull request, and the desktop ones also on Windows (PowerShell
+5.1 and 7) and macOS, along with `bash -n`, `node --check`, ShellCheck
 (`-S warning`), PowerShell parser + pinned `PSScriptAnalyzer`, and an
 executable-bit check. When writing a Bash test, use `check_sh "desc" 'a && b'`
 for a compound condition: `check "desc" a && b` only runs `a` inside the check,

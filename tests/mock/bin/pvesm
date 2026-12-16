@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Mock pvesm: `path <storage>:<volume>` -> /dev/pve/<volume> (lvm-style).
+# Mock pvesm: `path <storage>:<volume>` -> /dev/pve/<volume> (lvm-style), or
+# $MOCK_VOLUME.
 echo "pvesm $*" >> "$MOCK_T/calls.log"
-if [ "$1" = path ]; then
+if [ "$1" = path ] && [ -n "${MOCK_VOLUME:-}" ]; then
+  echo "$MOCK_VOLUME"
+elif [ "$1" = path ]; then
   case "$2" in
     *:*/*) echo "/dev/zvol/mock/${2##*/}" ;;
     *:*)   echo "/dev/pve/${2#*:}" ;;

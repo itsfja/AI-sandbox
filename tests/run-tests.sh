@@ -718,7 +718,7 @@ check_sh "bake refuses a golden slot that is an agent's CTID" '[ $rc -ne 0 ] && 
 out="$(B BAKE_AGENTS=bogus "$S" bake 2>&1)"; rc=$?
 check_sh "bake refuses an unknown agent in BAKE_AGENTS" '[ $rc -ne 0 ] && grep -q "unknown agent .bogus. in BAKE_AGENTS" <<<"$out"'
 : > "$T/calls.log"
-out="$(B "$S" bake 2>&1)"; rc=$?
+out="$(B MOCK_LEAK_PATH="/root/.ssh/authorized_keys /root/.cache/copilot/cli /root/.cache/pip/wheel /tmp/x/y /var/tmp/z" "$S" bake 2>&1)"; rc=$?
 check "first bake exits 0" [ $rc -eq 0 ]
 [ $rc -eq 0 ] || echo "$out" | tail -8
 G="$T/conf/1048.conf"
@@ -726,14 +726,17 @@ check "  ...builds in slot 1048 as ai-sandbox-golden" grep -q '^hostname: ai-san
 check "  ...tagged ai-sandbox;golden" grep -q '^tags: ai-sandbox;golden$' "$G"
 check "  ...is a template now, stopped" grep -q '^template: 1$' "$G"
 check_sh "  ...without a hookscript or pinned MAC" '! grep -qE "^hookscript:|hwaddr=" "$G"'
-check "  ...installs the baseline + every agent CLI, then verifies" grep -q 'https://mistral.ai/vibe/install.sh | bash' "$T/ct/1048/root/provision-base.sh"
-check "  ...provision script is valid bash" bash -n "$T/ct/1048/root/provision-base.sh"
-check "  ...strips SSH host keys, machine-id, authorized_keys" grep -qF 'rm -f /etc/ssh/ssh_host_*' "$T/calls.log"
-check "  ...and makes clones generate their own host keys at boot" grep -qF 'ExecStartPre=/usr/bin/ssh-keygen -A' "$T/calls.log"
+check "  ...installs the baseline + every agent CLI, then verifies" grep -q 'https://mistral.ai/vibe/install.sh | bash' "$T/ran/1048/provision-base.sh"
+check "  ...provision script is valid bash" bash -n "$T/ran/1048/provision-base.sh"
+# shellcheck disable=SC2034  # used inside check_sh strings
+I="$T/ct/1048"   # the image's own files
+check_sh "  ...strips SSH host keys, machine-id, authorized_keys and its own script" '! compgen -G "$I/etc/ssh/ssh_host_*" >/dev/null && [ -f "$I/etc/machine-id" ] && [ ! -s "$I/etc/machine-id" ] && [ ! -e "$I/root/.ssh/authorized_keys" ] && [ ! -e "$I/root/provision-base.sh" ]'
+check_sh "  ...temporary files and caches, but not the runtime that Copilot CLI keeps in one" '[ -z "$(ls -A "$I/tmp")$(ls -A "$I/var/tmp")" ] && [ "$(ls -A "$I/root/.cache")" = copilot ] && [ -e "$I/root/.cache/copilot/cli" ]'
+check_sh "  ...and makes clones generate their own host keys at boot" '[ "$(cat "$I/etc/systemd/system/ssh.service.d/10-ai-sandbox-hostkeys.conf")" = "$(printf "[Service]\nExecStartPre=\nExecStartPre=/usr/bin/ssh-keygen -A\nExecStartPre=/usr/sbin/sshd -t")" ]'
 check "  ...checks every credential path" bash -c "grep -qF '# ai-sandbox-leak-check' '$T/calls.log' && grep -qF 'mistral:/root/.vibe/.env' '$T/calls.log' && grep -qF 'common:/root/.netrc' '$T/calls.log'"
 check_sh "  ...never injects a credential or policy" '! grep -q "/root/.vibe/.env\|config.toml" <(find "$T/ct/1048" -type f)'
 check "  ...stamps the image" grep -q '^baked=.* ctid=1048 agents=claude,deepseek,gemini,mistral,vibedeepseek$' "$T/ct/1048/etc/ai-sandbox-golden"
-check "  ...with every agent's CLI (BAKE_AGENTS=all)" grep -q 'https://claude.ai/install.sh | bash' "$T/ct/1048/root/provision-base.sh"
+check "  ...with every agent's CLI (BAKE_AGENTS=all)" grep -q 'https://claude.ai/install.sh | bash' "$T/ran/1048/provision-base.sh"
 check "  ...records it as current on the host" [ "$(cat "$T/state/golden/current")" = 1048 ]
 check "  ...build-time firewall removed (the template never runs)" [ ! -e "$T/fw/1048.fw" ]
 check_sh "  ...stop happens before template" '[ $(grep -n "^pct stop 1048" "$T/calls.log" | cut -d: -f1) -lt $(grep -n "^pct template 1048" "$T/calls.log" | cut -d: -f1) ]'
@@ -802,6 +805,7 @@ check_sh "  ...and none of the golden's identity" '! grep -qE "^template:|golden
 check "  ...started after the settings were applied" bash -c "[ \$(grep -n '^pct set 1051 ' '$T/calls.log' | head -n1 | cut -d: -f1) -lt \$(grep -n '^pct start 1051' '$T/calls.log' | cut -d: -f1) ]"
 check "  ...skips the baseline/CLI provisioning (baked in)" calls_lack 'bash /root/provision-base.sh'
 check_sh "  ...regenerates SSH host keys in the CT" 'grep -q "^lxc-attach -n 1051 --clear-env -- env -i .* bash -c set -e$" "$T/calls.log" && grep -qx "ssh-keygen -A >/dev/null" "$T/calls.log"'
+check_sh "  ...which the golden itself does not have" '[ -s "$T/ct/1051/etc/ssh/ssh_host_ed25519_key" ] && [ ! -e "$T/ct/1048/etc/ssh/ssh_host_ed25519_key" ]'
 check_sh "  ...clears the start-rate limit and insists sshd runs" 'grep -q "^systemctl reset-failed ssh" "$T/calls.log" && grep -qx "systemctl restart ssh" "$T/calls.log" && grep -q "^systemctl is-active --quiet ssh" "$T/calls.log"'
 check_sh "  ...pushes root's authorized key" 'cmp -s "$T/state/ssh/ai-sandbox.pub" "$T/ct/1051/root/.ssh/authorized_keys"'
 check_sh "  ...injects the policy and marks it provisioned" '[ -f "$T/ct/1051/root/.vibe/config.toml" ] && [ "$(cat "$T/state/mistral/provisioned")" = 1051 ]'
@@ -866,13 +870,20 @@ fresh
 out="$(run "$S" timer 2>&1)"
 check "timer with no units: off, with a hint" grep -q 'bake timer: off (turn it on with: .* timer on)' <<<"$out"
 : > "$T/calls.log"
-out="$(run "$S" timer on 2>&1)"; rc=$?
+out="$(run AUTO_UPDATE=on "$S" timer on 2>&1)"; rc=$?
 check "timer on exits 0" [ $rc -eq 0 ]
-check_sh "  ...service runs this script's bake, oneshot" 'grep -qx "ExecStart=$S bake" "$T/units/ai-sandbox-bake.service" && grep -qx "Type=oneshot" "$T/units/ai-sandbox-bake.service"'
+check_sh "  ...service runs this script's bake, oneshot" 'grep -qx "ExecStart=\"$S\" bake" "$T/units/ai-sandbox-bake.service" && grep -qx "Type=oneshot" "$T/units/ai-sandbox-bake.service"'
+check "  ...and never updates the script by itself, even with AUTO_UPDATE=on (#99)" grep -qx 'Environment=AUTO_UPDATE=check' "$T/units/ai-sandbox-bake.service"
 check_sh "  ...timer: weekly default, persistent, jittered" 'grep -qx "OnCalendar=Sun \*-\*-\* 03:00:00" "$T/units/ai-sandbox-bake.timer" && grep -qx "Persistent=true" "$T/units/ai-sandbox-bake.timer" && grep -qx "RandomizedDelaySec=30min" "$T/units/ai-sandbox-bake.timer"'
 check_sh "  ...reloaded and enabled" 'grep -qx "systemctl daemon-reload" "$T/calls.log" && grep -qx "systemctl enable --now ai-sandbox-bake.timer" "$T/calls.log"'
 out="$(run "$S" timer 2>&1)"
-check_sh "timer shows schedule and next run" 'grep -q "^bake timer: on (Sun \*-\*-\* 03:00:00)" <<<"$out" && grep -q "ai-sandbox-bake.timer" <<<"$out"'
+check_sh "timer shows schedule and next run" 'grep -q "^bake timer: on (Sun \*-\*-\* 03:00:00)" <<<"$out" && grep -q "ai-sandbox-bake.timer" <<<"$out" && ! grep -q "older copy" <<<"$out"'
+sed -i '/^Environment=/d' "$T/units/ai-sandbox-bake.service"
+out="$(run "$S" timer 2>&1)"
+check "  ...and asks for another 'timer on' when an older script wrote the service (#99)" grep -q "older copy of this script: run '.* timer on' once" <<<"$out"
+run "$S" timer on >/dev/null 2>&1
+check "  ...which with AUTO_UPDATE=off does not look for a newer script either (#99)" grep -qx 'Environment=AUTO_UPDATE=off' "$T/units/ai-sandbox-bake.service"
+out="$(run "$S" timer 2>&1)"
 check "  ...and a bake that never ran as 'never run yet', not 'success'" grep -q 'last bake: never run yet' <<<"$out"
 echo exit-code > "$T/bake-ran"
 out="$(run "$S" timer 2>&1)"
@@ -883,6 +894,14 @@ check "status (all) mentions the timer" grep -q '^bake timer: on (Sun \*-\*-\* 0
 printf 'BAKE_SCHEDULE="Wed *-*-* 02:30:00"\n' > "$T/state/config.env"
 run "$S" timer on >/dev/null 2>&1
 check "BAKE_SCHEDULE from the config file" grep -qx 'OnCalendar=Wed \*-\*-\* 02:30:00' "$T/units/ai-sandbox-bake.timer"
+mkdir "$T/my tools"; cp "$S" "$T/my tools/50% ai.sh"
+out="$(run "$T/my tools/50% ai.sh" timer on 2>&1)"; rc=$?
+check_sh "a script path with spaces and a % stays one word for systemd (#99)" '[ $rc -eq 0 ] && grep -qxF "ExecStart=\"$T/my tools/50%% ai.sh\" bake" "$T/units/ai-sandbox-bake.service"'
+run "$S" timer on >/dev/null 2>&1
+chmod 777 "$T/units"
+out="$(run "$S" timer on 2>&1)"; rc=$?
+check_sh "a unit directory that others can write to is refused (#99)" '[ $rc -ne 0 ] && grep -q "refusing $T/units: group/other-writable" <<<"$out"'
+chmod 755 "$T/units"
 out="$(run BAKE_SCHEDULE='weekly
 ExecStartPre=/bin/evil' "$S" timer on 2>&1)"; rc=$?
 check_sh "a schedule that would inject unit lines is refused" '[ $rc -ne 0 ] && grep -q "invalid BAKE_SCHEDULE" <<<"$out" && ! grep -q evil "$T/units/ai-sandbox-bake.timer"'
@@ -896,6 +915,51 @@ out="$(run "$S" timer on 2>&1)"; rc=$?
 check_sh "a unit file not written by the script is never overwritten" '[ $rc -ne 0 ] && grep -q "refusing to overwrite" <<<"$out" && grep -qx "OnCalendar=daily" "$T/units/ai-sandbox-bake.timer"'
 out="$(run "$S" timer off 2>&1)"; rc=$?
 check_sh "...or removed" '[ $rc -ne 0 ] && grep -q "refusing to remove" <<<"$out" && [ -e "$T/units/ai-sandbox-bake.timer" ]'
+
+echo "== Debian template: found and fetched by itself (#99)"
+fresh
+out="$(run TEMPLATE= "$S" up mistral 2>&1)"; rc=$?
+check_sh "with no TEMPLATE, the newest Debian 12 on offer is fetched and used" '[ $rc -eq 0 ] && grep -qx "pveam download local debian-12-standard_12.7-1_amd64.tar.zst" "$T/calls.log" && grep -q "^pct create 1051 local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst --" "$T/calls.log"'
+check "  ...with its progress on screen, not in the template's name" grep -q '^calculating checksum...OK' <<<"$out"
+run TEMPLATE= FORCE=1 RESCUE=0 "$S" up mistral >/dev/null 2>&1
+check_sh "  ...once: the next build uses the copy that is there" '[ "$(grep -c "^pct create 1051 " "$T/calls.log")" = 2 ] && [ "$(grep -c "^pveam download " "$T/calls.log")" = 1 ]'
+fresh
+out="$(run TEMPLATE= MOCK_PVEAM=none "$S" up mistral 2>&1)"; rc=$?
+check_sh "no Debian 12 on offer: says so, and creates nothing" '[ $rc -ne 0 ] && grep -q "no debian-12 template found; set TEMPLATE manually" <<<"$out" && calls_lack "^pct create "'
+out="$(run TEMPLATE= MOCK_PVEAM=fail "$S" up mistral 2>&1)"; rc=$?
+check_sh "a failed download stops the build there, with its reason above" '[ $rc -ne 0 ] && grep -q "unable to resolve host" <<<"$out" && grep -q "could not download the Debian template debian-12-standard_12.7-1" <<<"$out" && calls_lack "^pct create "'
+
+echo "== shell, reset, HOOK=off, CLOBBER=off and zero (#99)"
+fresh
+out="$(run "$S" shell mistral 2>&1)"; rc=$?
+check_sh "shell refuses when the sandbox is not running" '[ $rc -ne 0 ] && grep -q "mistral sandbox not running; run .* up mistral" <<<"$out"'
+run "$S" up mistral >/dev/null 2>&1
+out="$(run "$S" shell mistral 2>&1)"; rc=$?
+check_sh "shell opens the running sandbox" '[ $rc -eq 0 ] && grep -qx "pct enter 1051" "$T/calls.log"'
+: > "$T/calls.log"
+out="$(run MOCK_WORK="  /root/proj: 1 modified, 0 new, 0 unpushed" RESCUE=0 "$S" reset mistral 2>&1 < /dev/null)"; rc=$?
+check_sh "reset stops at the work guard, like down" '[ $rc -ne 0 ] && grep -q "/root/proj: 1 modified" <<<"$out" && calls_lack "^pct (stop|destroy|create) "'
+out="$(run FORCE=1 RESCUE=0 "$S" reset mistral 2>&1)"; rc=$?
+check_sh "reset parks the sandbox and builds a new one" '[ $rc -eq 0 ] && grep -q "^mistral sandbox parked" <<<"$out" && grep -q "^sandbox ready\." <<<"$out" && [ "$(grep -oE "^pct (stop|destroy|create|start) 1051" "$T/calls.log" | cut -d" " -f2 | paste -sd" " -)" = "stop destroy create destroy create start" ]'
+check_sh "  ...running and provisioned" '[ -e "$T/run/1051" ] && [ "$(cat "$T/state/mistral/provisioned")" = 1051 ]'
+: > "$T/calls.log"
+out="$(run CLOBBER=off FORCE=1 RESCUE=0 "$S" down mistral 2>&1)"; rc=$?
+check_sh "CLOBBER=off leaves the old disk as it is" '[ $rc -eq 0 ] && grep -q "(CLOBBER=off)" <<<"$out" && grep -q "^pct destroy 1051 " "$T/calls.log" && calls_lack "^(blkdiscard|dd) "'
+run "$S" up mistral >/dev/null 2>&1; : > "$T/calls.log"
+out="$(run FORCE=1 RESCUE=0 "$S" down mistral 2>&1)"; rc=$?
+check_sh "  ...where the default discards it, before it is destroyed" '[ $rc -eq 0 ] && [ "$(grep -oE "^(blkdiscard -f /dev/pve/vm-1051-disk-0|pct destroy 1051)" "$T/calls.log" | cut -d" " -f1 | paste -sd" " -)" = "blkdiscard pct" ]'
+# a block device with the number that no driver ever has; dd is a mock as well
+run "$S" up mistral >/dev/null 2>&1; : > "$T/calls.log"; mknod "$T/disk" b 0 0
+out="$(run MOCK_VOLUME="/dev/..$T/disk" CLOBBER=zero FORCE=1 RESCUE=0 "$S" down mistral 2>&1)"; rc=$?
+check_sh "CLOBBER=zero writes zeros over the old disk, before it is destroyed" '[ $rc -eq 0 ] && grep -q "^clobber: zero-filling /dev/" <<<"$out" && [ "$(grep -oE "^(dd if=/dev/zero of=/dev/\.\.$T/disk |pct destroy 1051)" "$T/calls.log" | cut -d" " -f1 | paste -sd" " -)" = "dd pct" ] && calls_lack "^blkdiscard "'
+fresh
+out="$(run HOOK=off "$S" up mistral 2>&1)"; rc=$?
+check_sh "HOOK=off builds without the GUI hook, and writes no hook script" '[ $rc -eq 0 ] && ! grep -q "^hookscript:" "$T/conf/1051.conf" && [ -z "$(ls -A "$T/snip")" ]'
+out="$(run HOOK=off FORCE=1 RESCUE=0 "$S" down mistral 2>&1)"; rc=$?
+check_sh "  ...and down still parks it: its name and tag are enough for the guard" '[ $rc -eq 0 ] && grep -q "^mistral sandbox parked" <<<"$out" && ! grep -q "^hookscript:" "$T/conf/1051.conf"'
+printf 'hostname: wordpress\ntags: web\n' > "$T/conf/1051.conf"; touch "$T/run/1051"; : > "$T/calls.log"
+out="$(run "$S" shell mistral 2>&1)"; rc=$?
+check_sh "shell refuses someone else's container with that ID" '[ $rc -ne 0 ] && grep -q "refusing to touch CT 1051" <<<"$out" && calls_lack "^pct enter "'
 
 echo "== claude profile (#10)"
 fresh
@@ -995,7 +1059,7 @@ out="$(run AGENT_MCP=on AGENT_AUTO_APPROVE=on FORCE=1 RESCUE=0 "$S" up codex 2>&
 check_sh "  ...everything on: a valid TOML with no requirements" 'python3 -c "import tomllib,sys; assert tomllib.load(open(sys.argv[1],\"rb\"))=={}" "$R"'
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-check_sh "bake includes the drop-in agent (BAKE_AGENTS=all)" '[ $rc -eq 0 ] && grep -q "agents=claude,codex,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@openai/codex" "$T/ct/1048/root/provision-base.sh"'
+check_sh "bake includes the drop-in agent (BAKE_AGENTS=all)" '[ $rc -eq 0 ] && grep -q "agents=claude,codex,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@openai/codex" "$T/ran/1048/provision-base.sh"'
 # --- refusals: each one stops the whole run, hooks included (fail closed)
 refused() {   # $1 = expected message (grep -E); runs `agents`
   out="$(run "$S" agents 2>&1)"; rc=$?
@@ -1084,7 +1148,7 @@ out="$(run "$S" export deepseek 2>&1)"
 check "export suggests the Claude Code VS Code extension" grep -q 'anthropic.claude-code' <<<"$out"
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-G="$T/ct/1048/root/provision-base.sh"
+G="$T/ran/1048/provision-base.sh"
 check_sh "bake with claude + deepseek installs Claude Code once" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && [ "$(grep -c "claude.ai/install.sh" "$G")" = 1 ] && grep -q "same installer as an agent above" "$G" && [ "$(grep -c "^claude --version$" "$G")" = 2 ]'
 rm -f "$PD"/*.sh
 
@@ -1172,7 +1236,7 @@ out="$(run "$S" export vibedeepseek 2>&1)"
 check "export suggests the Vibe VS Code extension" grep -q 'mistralai.mistral-vibe-code' <<<"$out"
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-G="$T/ct/1048/root/provision-base.sh"
+G="$T/ran/1048/provision-base.sh"
 check_sh "bake with mistral + vibedeepseek installs Vibe once" '[ $rc -eq 0 ] && [ "$(grep -c "mistral.ai/vibe/install.sh" "$G")" = 1 ] && [ "$(grep -c "^vibe --version$" "$G")" = 2 ]'
 
 echo "== DeepSeek key check: a refused key is a warning in the build output"
@@ -1302,7 +1366,7 @@ out="$(run FORCE=1 RESCUE=0 "$S" up opencode 2>&1)"; rc=$?
 check_sh "no key and no LOCAL_LLM_URL fails clearly" '[ $rc -ne 0 ] && grep -q "no DEEPSEEK_API_KEY line" <<<"$out"'
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-check_sh "bake includes opencode and never bakes its credential" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral,opencode,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@opencode/cli" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/opencode/opencode.json" ]'
+check_sh "bake includes opencode and never bakes its credential" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral,opencode,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@opencode/cli" "$T/ran/1048/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/opencode/opencode.json" ]'
 rm -f "$PD"/*.sh
 
 echo "== example drop-in: Codex CLI on DeepSeek (codexdeepseek)"
@@ -1348,7 +1412,7 @@ check_sh "a key with characters a key never contains is refused" '[ $rc -ne 0 ] 
 dropin codex < "$(cd "$HERE/../.." && pwd)/examples/profiles/codex.sh"
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-G="$T/ct/1048/root/provision-base.sh"
+G="$T/ran/1048/provision-base.sh"
 check_sh "bake with codex + codexdeepseek installs Codex once and never bakes the key" '[ $rc -eq 0 ] && grep -q "agents=claude,codex,codexdeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && [ "$(grep -c "@openai/codex" "$G")" = 1 ] && [ "$(grep -c "^codex --version$" "$G")" = 2 ] && [ ! -e "$T/ct/1048/root/.codex/config.toml" ]'
 rm -f "$PD"/*.sh
 
@@ -1398,7 +1462,7 @@ check_sh "a key Crush would expand (\$VAR) is refused" '[ $rc -ne 0 ] && grep -q
 printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/crushdeepseek/secrets.env"
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-check_sh "bake includes crushdeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,crushdeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@charmland/crush" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/crush/crush.json" ]'
+check_sh "bake includes crushdeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,crushdeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@charmland/crush" "$T/ran/1048/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/crush/crush.json" ]'
 rm -f "$PD"/*.sh
 
 echo "== example drop-in: GitHub Copilot CLI on DeepSeek (copilotdeepseek)"
@@ -1473,7 +1537,7 @@ check_sh "  ...and a model id that could break the JSON is refused" '[ $rc -ne 0
 rm -f "$T/state/copilotdeepseek/config.env"
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-check_sh "bake includes copilotdeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,copilotdeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@github/copilot" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.copilot/providers.json" ]'
+check_sh "bake includes copilotdeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,copilotdeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@github/copilot" "$T/ran/1048/provision-base.sh" && [ ! -e "$T/ct/1048/root/.copilot/providers.json" ]'
 rm -f "$PD"/*.sh
 
 echo "== example drop-in: Qwen Code on DeepSeek (qwencodedeepseek)"
@@ -1522,7 +1586,7 @@ check_sh "  ...and one Qwen would expand (\$VAR) is refused" '[ $rc -ne 0 ] && g
 rm -f "$T/state/qwencodedeepseek/config.env"
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-check_sh "bake includes qwencodedeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral,qwencodedeepseek,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@qwen-code/qwen-code" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.qwen/.env" ]'
+check_sh "bake includes qwencodedeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,mistral,qwencodedeepseek,vibedeepseek$" "$T/state/golden/stamp" && grep -q "@qwen-code/qwen-code" "$T/ran/1048/provision-base.sh" && [ ! -e "$T/ct/1048/root/.qwen/.env" ]'
 rm -f "$PD"/*.sh
 
 echo "== example drop-in: Cline CLI on DeepSeek (clinedeepseek)"
@@ -1565,7 +1629,7 @@ check_sh "  ...and a model id that could break the JSON is refused" '[ $rc -ne 0
 rm -f "$T/state/clinedeepseek/config.env"
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-check_sh "bake includes clinedeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,clinedeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -qx "npm install -g --no-fund --no-audit cline" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.cline/data/settings/providers.json" ]'
+check_sh "bake includes clinedeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,clinedeepseek,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -qx "npm install -g --no-fund --no-audit cline" "$T/ran/1048/provision-base.sh" && [ ! -e "$T/ct/1048/root/.cline/data/settings/providers.json" ]'
 rm -f "$PD"/*.sh
 
 echo "== example drop-in: Aider on DeepSeek (aiderdeepseek)"
@@ -1605,7 +1669,7 @@ check_sh "  ...and a model id that could break the YAML is refused" '[ $rc -ne 0
 rm -f "$T/state/aiderdeepseek/config.env"
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-check_sh "bake includes aiderdeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=aiderdeepseek,claude,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "aider-chat$" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.aider.conf.yml" ]'
+check_sh "bake includes aiderdeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=aiderdeepseek,claude,deepseek,gemini,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "aider-chat$" "$T/ran/1048/provision-base.sh" && [ ! -e "$T/ct/1048/root/.aider.conf.yml" ]'
 rm -f "$PD"/*.sh
 
 echo "== example drop-in: Goose on DeepSeek (goosedeepseek)"
@@ -1649,7 +1713,7 @@ check_sh "  ...and so is a context size that is not a number" '[ $rc -ne 0 ] && 
 rm -f "$T/state/goosedeepseek/config.env"
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-check_sh "bake includes goosedeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,goosedeepseek,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "download_cli.sh" "$T/ct/1048/root/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/goose/secrets.yaml" ]'
+check_sh "bake includes goosedeepseek and never bakes its key" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,goosedeepseek,mistral,vibedeepseek$" "$T/state/golden/stamp" && grep -q "download_cli.sh" "$T/ran/1048/provision-base.sh" && [ ! -e "$T/ct/1048/root/.config/goose/secrets.yaml" ]'
 rm -f "$PD"/*.sh
 
 echo "== wave 2: SECRETS_FILE & ct_push_stdin (#52), guard_ct tags (#53), drop-ins (#54), goosedeepseek AGENT_HARDEN=off (#55), failed bake stop (#56)"
@@ -1895,7 +1959,7 @@ rm -f "$T/state/geminiproxy/config.env"
 printf 'DEEPSEEK_API_KEY=sk-test_not.real\n' > "$T/state/geminiproxy/secrets.env"
 printf 'lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n' > "$T/storage.cfg"
 out="$(run STORAGE_CFG="$T/storage.cfg" "$S" bake 2>&1)"; rc=$?
-G="$T/ct/1048/root/provision-base.sh"
+G="$T/ran/1048/provision-base.sh"
 check_sh "bake with gemini + geminiproxy installs @google/gemini-cli once and never bakes credentials" '[ $rc -eq 0 ] && grep -q "agents=claude,deepseek,gemini,geminiproxy,mistral,vibedeepseek$" "$T/state/golden/stamp" && [ "$(grep -c "@google/gemini-cli" "$G")" = 1 ] && [ "$(grep -c "^gemini --version$" "$G")" = 2 ] && [ ! -e "$T/ct/1048/etc/ai-sandbox-gemini-proxy/upstream.env" ] && [ ! -e "$T/ct/1048/root/.gemini/.env" ]'
 rm -f "$PD"/*.sh
 
@@ -2145,6 +2209,15 @@ printf 'MISTRAL_API_KEY=test-key\n' > "$T/state/mistral/secrets.env"; chmod 600 
 out="$(run SANDBOX_USER=agent "$S" up mistral 2>&1)"; rc=$?
 check_sh "SANDBOX_USER=agent writes PermitRootLogin no, AllowUsers agent, and /home/agent/.ssh/authorized_keys (#86/#94)" \
   '[ $rc -eq 0 ] && grep -qx "PermitRootLogin no" "$T/ct/1051/etc/ssh/sshd_config.d/05-ai-sandbox-user.conf" && grep -qx "AllowUsers agent" "$T/ct/1051/etc/ssh/sshd_config.d/05-ai-sandbox-user.conf" && [ -f "$T/ct/1051/home/agent/.ssh/authorized_keys" ]'
+check_sh "  ...the agent's settings and key move to its home, and root's own key is gone (#99)" \
+  '[ "$(cat "$T/ct/1051/home/agent/.vibe/.env")" = "MISTRAL_API_KEY=test-key" ] && [ -s "$T/ct/1051/home/agent/.vibe/config.toml" ] && [ ! -e "$T/ct/1051/root/.vibe" ] && [ ! -e "$T/ct/1051/root/.ssh/authorized_keys" ]'
+check_sh "  ...which has the skeleton files, with ~/.local/bin on the PATH (#99)" \
+  '[ "$(cat "$T/ct/1051/home/agent/.bashrc")" = "$(printf "%s\n" "# skel .bashrc" "" "export PATH=\"\$HOME/.local/bin:\$PATH\"")" ]'
+check "  ...and cannot become root: sudo loses its setuid bit (#99)" [ "$(stat -c %a "$T/ct/1051/usr/bin/sudo")" = 755 ]
+out="$(run SANDBOX_USER=games FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "SANDBOX_USER may not be one of the system's own accounts (#99)" \
+  '[ $rc -ne 0 ] && grep -q "SANDBOX_USER=games is a system account (uid=5)" <<<"$out" && grep -q "refused to configure SANDBOX_USER=.games." <<<"$out" && [ ! -e "$T/ct/1051/home/games" ]'
+run SANDBOX_USER=agent FORCE=1 RESCUE=0 "$S" up mistral >/dev/null 2>&1
 mkdir -p "$T/ct/1051/etc/ssh"
 printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeAgentUserHostKeyWave70000000000000000 root@ct\n' > "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub"
 out="$(run SANDBOX_USER=agent "$S" sshinfo mistral 2>&1)"; rc=$?
@@ -2187,6 +2260,18 @@ out="$(run MOCK_VZDUMP_FAIL=1 STORAGE_CFG="$T/storage.cfg" MOCK_DUMPDIR="$T/vz/d
 check_sh "MOCK_VZDUMP_FAIL causes rescue_archive failure and preserves CT (#84)" '[ $rc -ne 0 ] && [ -f "$T/conf/1051.conf" ] && grep -q "nothing was destroyed" <<<"$out"'
 out="$(MOCK_T="$T" "$HERE/bin/curl" -fsS https://example.invalid/unmocked 2>&1)"; rc=$?
 check_sh "mock curl fails closed (exit 22) for unmocked URLs instead of touching live network (#84)" '[ $rc -eq 22 ]'
+# the pct mock runs a container's scripts on $T/ct/<id>: never one that could reach this machine
+in_ct() { MOCK_T="$T" "$HERE/bin/lxc-attach" -n 1051 -- bash -c "$@" 2>&1; }
+out="$(in_ct 'echo hi > /etc/x; cat /etc/x "$1"; echo "in $HOME, $1"' bash /etc/x)"
+check_sh "mock pct moves a script's paths into the container's folder, and back in what it prints (#99)" '[ "$out" = "$(printf "hi\nhi\nin /root, /etc/x")" ] && [ -f "$T/ct/1051/etc/x" ]'
+bad_scripts=0
+for script in 'ls /' 'cd / && ls' 'd=/; ls "$d"etc' 'ls "/$x"' 'ls /*' 'ls //etc' 'ls /root/../..' 'cd ../.. && ls'; do
+  out="$(in_ct "$script")"; rc=$?
+  if [ $rc -ne 97 ] || ! grep -q "not running a script" <<<"$out"; then bad_scripts=$((bad_scripts+1)); echo "    ran: $script"; fi
+done
+check "  ...refuses one with a path that it cannot move (#99)" [ "$bad_scripts" -eq 0 ]
+out="$(in_ct 'ls /etc >/dev/null && date')"; rc=$?
+check_sh "  ...and gives them only a few harmless commands (#99)" '[ $rc -eq 127 ] && grep -q "date: command not found" <<<"$out"'
 
 echo "== wave 8A: detached post-stop hook_lock (#92), ct_push_stdin dir modes (#93), SANDBOX_USER (#94), clobber & firewall timing (#95)"
 # #92: detached post-stop (non-descendant PID, like systemd pve-container@<CTID>) passes through when live lifecycle holder owns lock
@@ -2232,7 +2317,7 @@ mkdir -p "$T/state/codexdeepseek"
 printf 'DEEPSEEK_API_KEY=sk-test-wave8a\n' > "$T/state/codexdeepseek/secrets.env"; chmod 600 "$T/state/codexdeepseek/secrets.env"
 out="$(run SANDBOX_USER=agent DEEPSEEK_KEY_CHECK=off "$S" up codexdeepseek 2>&1)"; rc=$?
 check_sh "codexdeepseek sets model_catalog_json to /home/agent/.codex/models.json under SANDBOX_USER=agent (#94)" \
-  '[ $rc -eq 0 ] && grep -q '\''model_catalog_json = "/home/agent/.codex/models.json"'\'' "$T/ct/1058/root/.codex/config.toml"'
+  '[ $rc -eq 0 ] && grep -q '\''model_catalog_json = "/home/agent/.codex/models.json"'\'' "$T/ct/1058/home/agent/.codex/config.toml"'
 rm -f "$PD"/*.sh
 
 # #95: CLOBBER validation, CLOBBER=zero refuses non-block path, firewall reload runs AFTER pct create, and proxmox-firewall.service works

@@ -1,4 +1,25 @@
 #!/usr/bin/env bash
-echo "pveam $*" >> "$MOCK_T/calls.log"
-[ "$1" = path ] && echo /dev/mock-thin-$RANDOM
-exit 0
+# Mock pveam: two Debian 12 templates on offer. `download` is as talkative on
+# stdout as the real one, and `list local` shows what it fetched.
+#   MOCK_PVEAM=none   no Debian 12 template on offer
+#   MOCK_PVEAM=fail   the download fails
+T="${MOCK_T:?}"
+echo "pveam $*" >> "$T/calls.log"
+case "$1 ${2:-}" in
+  "update ") echo "update successful" ;;
+  "available --section")
+    echo "system          alpine-3.20-default_20240908_amd64.tar.xz"
+    if [ "${MOCK_PVEAM:-}" != none ]; then
+      echo "system          debian-12-standard_12.2-1_amd64.tar.zst"
+      echo "system          debian-12-standard_12.7-1_amd64.tar.zst"
+    fi ;;
+  "list local")
+    echo "NAME                                                         SIZE"
+    sed 's#.*#local:vztmpl/&         120.29MB#' "$T/templates" 2>/dev/null || true ;;
+  "download local")
+    echo "downloading http://download.proxmox.com/images/system/$3 to /var/lib/vz/template/cache/$3"
+    if [ "${MOCK_PVEAM:-}" = fail ]; then echo "download failed: wget: unable to resolve host address" >&2; exit 255; fi
+    echo "calculating checksum...OK, checksum verified"
+    echo "$3" >> "$T/templates" ;;
+  *) echo "mock pveam: unhandled $*" >&2; exit 3 ;;
+esac

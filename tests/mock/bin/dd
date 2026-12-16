@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Mock dd: CLOBBER=zero writes over a whole disk with it, so here it never runs.
+echo "dd $*" >> "${MOCK_T:?}/calls.log"
