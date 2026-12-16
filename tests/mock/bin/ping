@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Mock ping: a packet makes the kernel ask who has an address again. With
+# $MOCK_T/neigh.after in place, that is what the bridge's table then says.
+T="${MOCK_T:?}"
+echo "ping $*" >> "$T/calls.log"
+[ -f "$T/neigh.after" ] && mv -f "$T/neigh.after" "$T/neigh"
+exit 0

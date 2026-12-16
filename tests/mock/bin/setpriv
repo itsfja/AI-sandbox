@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Mock setpriv: record whose rights a command gets, then run it. As root
+# with the real setpriv at hand (CI) they are really dropped; anywhere else
+# the command just runs as you.
+echo "setpriv $*" >> "${MOCK_T:?}/calls.log"
+if [ "$(id -u)" -eq 0 ] && [ -x /usr/bin/setpriv ]; then exec /usr/bin/setpriv "$@"; fi
+while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+exec "$@"

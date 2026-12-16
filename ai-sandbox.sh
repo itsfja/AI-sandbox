@@ -1221,6 +1221,11 @@ CT_ENV=(env -i HOME=/root USER=root LOGNAME=root SHELL=/bin/bash TERM=dumb
   LANG=C.UTF-8 PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin)
 ct_run() { ct_attach "$CTID" "${CT_ENV[@]}" "$@"; }
 
+# Text from inside a sandbox on its way to your terminal: tabs, newlines and
+# printable ASCII; every other byte becomes "?". That includes all of UTF-8:
+# U+009B (bytes c2 9b) starts an escape sequence just as ESC [ does.
+printable() { LC_ALL=C tr -c '\11\12\40-\176' '?'; }
+
 # Stream stdin into a file inside the CT as root:root with the given mode,
 # creating the destination directory. Streams through `lxc-attach` (stdin)
 # rather than `pct push`: push takes the CT's config lock, which Proxmox
@@ -1303,17 +1308,67 @@ ct_attach() {   # $1 = CTID, then the command; like `pct exec`, minus the Perl s
 ct_exists()  { [ -f "${PVE_LXC_DIR}/${CTID}.conf" ]; }
 ct_running() { ct_id_running "$CTID"; }
 
-sandbox_ip_for() {   # $1 = vmid; validated bare IP (never raw untrusted guest output)
-  local vmid="$1" ip=""
-  # Prefer host-side netlink lookup so guest binaries are never trusted
-  ip="$(lxc-info -n "$vmid" -iH 2>/dev/null | head -n 1)" || true
-  if [ -z "$ip" ]; then
-    ip="$(ct_attach "$vmid" sh -c 'hostname -I 2>/dev/null | cut -d" " -f1' 2>/dev/null)" || true
-    [[ "$ip" != *$'\n'* ]] || return 0
+ct_net0() {   # $1 = CTID, $2 = key (hwaddr, bridge); that setting of its net0
+  ct_conf "$1" | awk -v key="$2=" '
+    /^net0:/ {
+      sub(/^net0: */, "")
+      n = split($0, part, ",")
+      for (i = 1; i <= n; i++) if (index(part[i], key) == 1) { print substr(part[i], length(key) + 1); exit }
+    }'
+}
+
+# The sandbox's address, as the host sees it: lxc-info reads the kernel's
+# list, and nothing inside the container is run. But the sandbox's root
+# decides what is in that list, so it could name another machine's address
+# (and copy that machine's public SSH host key) to have you log in there
+# instead. So an address is used only if a sandbox could be reached at it,
+# it is not this host's own, and the bridge does not already know it as
+# another machine's, going by the MAC pinned on the CT. One the host has not
+# talked to yet is in no table, and is taken as reported.
+sandbox_ip_for() {   # $1 = vmid; prints the address, or nothing
+  local ip mac bridge
+  mac="$(ct_net0 "$1" hwaddr)" || true
+  bridge="$(ct_net0 "$1" bridge)" || true
+  while IFS= read -r ip; do
+    ip="${ip%$'\r'}"
+    [[ "$ip" != */* ]] && validate_cidr_or_ip "$ip" && is_routable_ip "$ip" || continue
+    ip_belongs_to_ct "$1" "$ip" "${mac,,}" "$bridge" || continue
+    printf '%s' "$ip"
+    return 0
+  done < <(lxc-info -n "$1" -iH 2>/dev/null | head -n 16)
+  return 0
+}
+
+# rc 1 for loopback, unspecified, link-local, multicast and reserved
+# addresses. An IPv6 address whose first group is 0 is loopback,
+# unspecified, or an IPv4 address in disguise (::ffff:127.0.0.1).
+is_routable_ip() {   # $1 = a bare IP that validate_cidr_or_ip accepted
+  local g
+  if [[ "$1" == *:* ]]; then
+    g=$((16#0${1%%:*}))
+    (( g != 0 && (g & 0xffc0) != 0xfe80 && (g & 0xff00) != 0xff00 )) || return 1
+    return 0
   fi
-  ip="${ip%$'\r'}"
-  [[ "$ip" != */* ]] && validate_cidr_or_ip "$ip" || return 0
-  printf '%s' "$ip"
+  case "$1" in 0.*|127.*|169.254.*|22[4-9].*|2[345][0-9].*) return 1 ;; esac
+}
+
+ip_belongs_to_ct() {   # $1 = vmid, $2 = IP, $3 = its MAC, $4 = its bridge; says why not
+  local seen try
+  if [[ "$(ip route get "$2" 2>/dev/null)" == local\ * ]]; then
+    echo "warning: CT $1 reports $2, which is this host's own address: not using it" >&2
+    return 1
+  fi
+  [ -n "$3" ] && [ -n "$4" ] || return 0
+  for try in 1 2; do
+    seen="$(ip neigh show to "$2" dev "$4" 2>/dev/null \
+      | awk '{for (i = 1; i < NF; i++) if ($i == "lladdr") {print tolower($(i + 1)); exit}}')" || true
+    [ -n "$seen" ] && [ "$seen" != "$3" ] || return 0
+    # perhaps an old entry, from when the address was another machine's: a
+    # packet makes the kernel ask again (within about ten seconds)
+    [ "$try" = 2 ] || ping -c 1 -W 1 "$2" >/dev/null 2>&1 || true
+  done
+  echo "warning: CT $1 reports $2, but on $4 that address answers from $seen, not from the sandbox ($3): not using it. If the address has only just moved to the sandbox, try again in ten seconds" >&2
+  return 1
 }
 
 sandbox_ip() { sandbox_ip_for "$CTID"; }
@@ -1347,10 +1402,11 @@ ensure_template() {
 wait_for_ip() {
   local ip=""
   for _ in $(seq 1 45); do
-    ip="$(sandbox_ip)"
+    ip="$(sandbox_ip 2>/dev/null)"
     [ -n "$ip" ] && { echo "$ip"; return 0; }
     sleep 2
   done
+  sandbox_ip >/dev/null   # an address it would not use: say why, once
   return 1
 }
 
@@ -1373,20 +1429,28 @@ wait_for_ip() {
 # Tool caches are never work, so repos under node_modules, .cache or .tmp
 # are skipped: the Codex VS Code extension, for one, keeps a local-only
 # plugin repo in ~/.codex/.tmp/plugins, which would stop every rebuild.
-# The scan runs as root, and Git refuses a repo another user owns
-# ("detected dubious ownership") unless safe.directory allows it: with
-# that error discarded, such a repo looked clean. Git honours -c
-# safe.directory from 2.38 (Debian 12 has 2.39). Repo-controlled hooks,
-# fsmonitor, pagers, and external protocols are disabled on every git call,
-# each call is bounded by a timeout, and a failed scan fails closed.
+# Git refuses a repo another user owns ("detected dubious ownership")
+# unless safe.directory allows it: with that error discarded, such a repo
+# looked clean. Git honours -c safe.directory from 2.38 (Debian 12 has 2.39).
+# Comparing files can run commands the repo's own config names (a clean
+# filter), and under /home that config may be an unprivileged agent's
+# (SANDBOX_USER). So there git runs as whoever owns that home directory,
+# which only root can change, and as root only in /root: this goes by what
+# the CT looks like, because a GUI Stop does not know the SANDBOX_USER you
+# gave `up`. Hooks, fsmonitor, pagers and external protocols are off, no
+# global or system git config is read, each call is bounded by a timeout,
+# and a repo or a scan that could not be checked is a finding, not a pass.
 sandbox_work_findings() {   # echoes findings for a running CT; empty = clean
   ct_running || return 0
   local out rc=0
   out="$(ct_run bash -c '
     command -v git >/dev/null 2>&1 || exit 0
-    if command -v timeout >/dev/null 2>&1; then
-      git_safe() {
-        timeout 10 git \
+    root_home="$1" homes="$2" limit=()
+    command -v timeout >/dev/null 2>&1 && limit=(timeout -k 5 10)
+    git_safe() {
+      "${limit[@]}" "${run_as[@]}" \
+        env HOME="$home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        git --no-optional-locks \
           -c safe.directory="*" \
           -c core.fsmonitor=false \
           -c core.hooksPath=/dev/null \
@@ -1394,24 +1458,23 @@ sandbox_work_findings() {   # echoes findings for a running CT; empty = clean
           -c core.sshCommand=false \
           -c protocol.ext.allow=never \
           "$@"
-      }
-    else
-      git_safe() {
-        command git \
-          -c safe.directory="*" \
-          -c core.fsmonitor=false \
-          -c core.hooksPath=/dev/null \
-          -c core.pager=cat \
-          -c core.sshCommand=false \
-          -c protocol.ext.allow=never \
-          "$@"
-      }
-    fi
-    find /root /home -maxdepth 4 \( -name node_modules -o -name .cache -o -name .tmp \) -prune \
-      -o \( -type d -o -type f \) -name .git -print 2>/dev/null |
-    while IFS= read -r g; do
-      repo="${g%/.git}"
-      safe_repo="$(printf "%s" "$repo" | tr -cd "[:print:]")"
+    }
+    find "$root_home" "$homes" -maxdepth 4 \( -name node_modules -o -name .cache -o -name .tmp \) -prune \
+      -o \( -type d -o -type f \) -name .git -print0 2>/dev/null |
+    while IFS= read -r -d "" g; do
+      repo="${g%/.git}" home="$root_home" owner="0 0" run_as=()
+      safe_repo="$(printf "%s" "$repo" | LC_ALL=C tr -c "[:print:]" "?")"
+      if [[ "$repo" == "$homes"/* ]]; then
+        home="${repo#"$homes"/}"
+        home="$homes/${home%%/*}"
+        owner="$(stat -c "%u %g" "$home" 2>/dev/null)"
+        [ "${owner%% *}" != 0 ] || owner="$(stat -c "%u %g" "$g" 2>/dev/null)"
+      fi
+      case "$owner" in
+        "0 "*) ;;
+        [1-9]*" "[0-9]*) run_as=(setpriv --reuid="${owner% *}" --regid="${owner#* }" --clear-groups --no-new-privs --) ;;
+        *) printf "  %s: cannot tell whose it is, so it was not checked\n" "$safe_repo"; continue ;;
+      esac
       cd "$repo" 2>/dev/null || { printf "  %s: cannot enter directory, so it was not checked\n" "$safe_repo"; continue; }
       if ! status_out="$(git_safe status --porcelain 2>/dev/null)"; then
         printf "  %s: git cannot read it, so it was not checked\n" "$safe_repo"
@@ -1420,20 +1483,22 @@ sandbox_work_findings() {   # echoes findings for a running CT; empty = clean
       dirty="$(printf "%s\n" "$status_out" | grep -cvE "^(\?\?|$)")" || true
       new="$(printf "%s\n" "$status_out" | grep "^??" |
         grep -cvE "(\.pytest_cache|__pycache__|node_modules|\.venv|\.mypy_cache|\.ruff_cache|/dist/|/build/|\.DS_Store)")" || true
-      if ! unpushed="$(git_safe rev-list --count --all HEAD --not --remotes 2>/dev/null)"; then
-        unpushed="$(git_safe rev-list --count --all --not --remotes 2>/dev/null)" || unpushed=0
+      # --all is every ref, the stash and a detached HEAD; 0 when there is no commit yet
+      if ! unpushed="$(git_safe rev-list --count --all --not --remotes 2>/dev/null)"; then
+        printf "  %s: git cannot count its commits, so it was not checked\n" "$safe_repo"
+        continue
       fi
       [ "${dirty:-0}" -gt 0 ] || [ "${new:-0}" -gt 0 ] ||
         [ "${unpushed:-0}" -gt 0 ] || continue
       printf "  %s: %s modified, %s new, %s unpushed\n" \
         "$safe_repo" "${dirty:-0}" "${new:-0}" "${unpushed:-0}"
     done
-  ' 2>/dev/null)" || rc=$?
+  ' work-scan /root /home </dev/null 2>/dev/null)" || rc=$?
   if [ "$rc" -ne 0 ]; then
     printf '  CT %s: work-guard scan failed (exit %s); refusing to assume clean\n' "$CTID" "$rc"
     return 0
   fi
-  [ -n "$out" ] && printf '%s\n' "$out" | tr -d '\000-\010\013-\037\177'
+  [ -n "$out" ] && printf '%s\n' "$out" | printable
   return 0
 }
 
@@ -3468,18 +3533,36 @@ cmd_agents() {   # [$1 = --meta]
   esac
 }
 
+# The sandbox's SSH host key, read from inside the container: every rebuild
+# mints a new one, so whoever connects pins this instead of trusting
+# whatever answers at the sandbox's address.
+sandbox_hostkey() {   # prints "ssh-ed25519 <base64>", without the comment
+  local key re='^ssh-ed25519 [A-Za-z0-9+/]+=*( .*)?$'
+  key="$(ct_run cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | head -n 1)" || true
+  [[ "$key" =~ $re ]] \
+    || die "could not read the $AGENT sandbox's SSH host key (/etc/ssh/ssh_host_ed25519_key.pub in CT $CTID); rebuild it: $0 up $AGENT"
+  cut -d' ' -f1,2 <<<"$key"
+}
+
 # ssh into the sandbox with the managed key: `ssh <agent> [command...]`.
-# Host keys rotate on every rebuild; build paths purge the stale
-# known_hosts entry, and accept-new records the fresh key on first use
-# (a key CHANGING under a live sandbox would still be refused).
+# The only host key ssh accepts is the one just read from the container. It
+# goes in a file of its own, in the lock directory (gone at the next boot,
+# rewritten by every `ssh`): your own known_hosts is neither read nor changed.
 cmd_ssh() {   # "$@" = optional remote command
   ct_running || die "$AGENT sandbox not running; run '$0 up $AGENT' first"
   guard_ct
-  local ip keyargs=()
+  local ip hostkey known tmp keyargs=()
   ip="$(sandbox_ip)"
   [ -n "$ip" ] || die "no IP for the $AGENT sandbox (check ${BRIDGE}/DHCP)"
+  hostkey="$(sandbox_hostkey)" || exit 1
+  ensure_lock_dir
+  known="${LOCK_DIR}/ai-sandbox.${AGENT}.known_hosts"
+  tmp="$(mktemp "${LOCK_DIR}/.known_hosts.XXXXXX")" || die "cannot write to $LOCK_DIR"
+  printf '%s %s\n' "$CTHOST" "$hostkey" > "$tmp" && mv -f "$tmp" "$known" \
+    || { rm -f "$tmp"; die "cannot write $known"; }
   [ -z "$SSH_PUBKEY" ] && keyargs=(-i "$SSH_KEY_FILE" -o IdentitiesOnly=yes)
-  exec ssh "${keyargs[@]}" -o StrictHostKeyChecking=accept-new -- "${SANDBOX_USER}@${ip}" "$@"
+  exec ssh "${keyargs[@]}" -o HostKeyAlias="$CTHOST" -o UserKnownHostsFile="$known" \
+    -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -- "${SANDBOX_USER}@${ip}" "$@"
 }
 
 cmd_shell() {
@@ -3499,14 +3582,12 @@ cmd_shell() {
 cmd_sshinfo() {
   ct_running || die "$AGENT sandbox not running; run '$0 up $AGENT' first"
   guard_ct
-  local ip hostkey re='^ssh-ed25519 [A-Za-z0-9+/]+=*( .*)?$'
+  local ip hostkey
   ip="$(sandbox_ip)"
   [ -n "$ip" ] || die "no IP for the $AGENT sandbox (check ${BRIDGE}/DHCP)"
-  hostkey="$(ct_run cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | head -n 1)" || true
-  [[ "$hostkey" =~ $re ]] \
-    || die "could not read the $AGENT sandbox's SSH host key (/etc/ssh/ssh_host_ed25519_key.pub in CT $CTID); rebuild it: $0 up $AGENT"
+  hostkey="$(sandbox_hostkey)" || exit 1
   printf 'ip=%s\n' "$ip"
-  printf 'hostkey=%s\n' "$(cut -d' ' -f1,2 <<<"$hostkey")"
+  printf 'hostkey=%s\n' "$hostkey"
   if [ -z "$SSH_PUBKEY" ] && [ -f "${SSH_KEY_FILE}.pub" ]; then
     printf 'userkey=%s\n' "$(head -n 1 "${SSH_KEY_FILE}.pub" | cut -d' ' -f1,2)"
   fi

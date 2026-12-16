@@ -219,6 +219,44 @@ rm -rf "$T/ct/1051/home/dev/proj"; mkdir -p "$T/ct/1051/home/dev/broken/.git"
 out="$(run MOCK_GITSCAN=1 GIT_CEILING_DIRECTORIES="$T" "$S" down mistral 2>&1)"; rc=$?
 check_sh "a repo git cannot read is a finding, not a pass" '[ $rc -ne 0 ] && grep -q "/home/dev/broken: git cannot read it, so it was not checked" <<<"$out"'
 
+echo "== work guard: git never runs as root in a home directory that is not root's (#96)"
+fresh
+run "$S" up mistral >/dev/null 2>&1
+AG="$T/ct/1051/home/agent"; RO="$T/ct/1051/root"
+mkrepo "$AG/proj"; mkrepo "$RO/mine"
+# a clean filter is a command git runs to compare a file whose size has not
+# changed: here it records who runs it, where anyone may write
+mkdir "$T/seen"; chmod 777 "$T/seen"; chmod 711 "$T"
+printf 'a.txt filter=spy\n' > "$AG/proj/.gitattributes"; echo one > "$AG/proj/a.txt"
+git -C "$AG/proj" add . 2>/dev/null
+git -C "$AG/proj" -c user.name=t -c user.email=t@example.invalid commit -q -m files
+git -C "$AG/proj" config filter.spy.clean "id -u > '$T/seen/uid'; cat"
+echo two > "$AG/proj/a.txt"
+chown -R 1234:1234 "$AG" 2>/dev/null   # as root (CI): a real user to drop to
+# shellcheck disable=SC2034  # used inside check_sh strings
+uid="$(stat -c %u "$AG")"
+: > "$T/calls.log"
+out="$(run MOCK_GITSCAN=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "a repo's own clean filter runs as the owner of that home directory, not as root" '[ $rc -ne 0 ] && [ "$uid" != 0 ] && [ "$(cat "$T/seen/uid")" = "$uid" ] && grep -q "^setpriv --reuid=$uid .*--no-new-privs" "$T/calls.log"'
+check_sh "  ...whose work is still found, and root's own too" 'grep -q "/home/agent/proj: 1 modified, 0 new, 2 unpushed" <<<"$out" && grep -q "/root/mine: 0 modified, 0 new, 1 unpushed" <<<"$out"'
+rm -rf "$AG"; : > "$T/calls.log"
+run MOCK_GITSCAN=1 "$S" down mistral >/dev/null 2>&1
+check "  ...but nothing under /root needs another user" calls_lack '^setpriv '
+rm -rf "$RO/mine"; mkrepo "$RO/damaged"
+git -C "$RO/damaged" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m y
+o="$(git -C "$RO/damaged" rev-parse HEAD~1)"; rm -f "$RO/damaged/.git/objects/${o:0:2}/${o:2}"
+out="$(run MOCK_GITSCAN=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "commits git cannot count are a finding, not none" '[ $rc -ne 0 ] && grep -q "/root/damaged: git cannot count its commits, so it was not checked" <<<"$out"'
+rm -rf "$RO/damaged"; git -c init.defaultBranch=main init -q "$RO/empty"
+out="$(run MOCK_GITSCAN=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "  ...and a repo without a commit yet has none" '[ $rc -eq 0 ] && ! grep -q "work guard" <<<"$out"'
+run "$S" up mistral >/dev/null 2>&1
+out="$(run MOCK_WORK=$'  /root/caf\xc3\xa9 \xc2\x9b31m: 1 modified, 0 new, 0 unpushed' "$S" down mistral 2>&1)"; rc=$?
+check_sh "no byte above ASCII from the sandbox reaches your terminal (UTF-8 can carry escape sequences)" '[ $rc -ne 0 ] && grep -q "/root/caf?? ??31m: 1 modified" <<<"$out" && ! LC_ALL=C grep -q "[^[:print:][:space:]]" <<<"$out"'
+mkrepo "$RO/one"; mv "$RO/one" "$RO/one"$'\n'"two"
+out="$(run MOCK_GITSCAN=1 "$S" down mistral 2>&1)"; rc=$?
+check_sh "a line break in a path does not split it in two" '[ $rc -ne 0 ] && grep -q "/root/one?two: 0 modified, 0 new, 1 unpushed" <<<"$out"'
+
 echo "== rescue retention: only archives the rescue made are pruned"
 fresh
 WORK='  /root/proj: 0 modified, 0 new, 2 unpushed'
@@ -395,13 +433,23 @@ fresh
 out="$(run "$S" ssh mistral 2>&1)"
 check "ssh refuses when the sandbox is not running" grep -q 'mistral sandbox not running' <<<"$out"
 run "$S" up mistral >/dev/null 2>&1
+HK='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockHostKeyForTestsOnly000000000000000'
+KH="$T/lock/ai-sandbox.mistral.known_hosts"
+PIN="-o HostKeyAlias=ai-sandbox-mistral -o UserKnownHostsFile=$KH -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes"
+: > "$T/calls.log"
+out="$(run "$S" ssh mistral 2>&1)"; rc=$?
+check_sh "ssh refuses a sandbox whose host key it cannot read, instead of trusting the first one it meets (#96)" '[ $rc -ne 0 ] && grep -q "could not read the mistral sandbox.s SSH host key" <<<"$out" && calls_lack "^ssh "'
 check "up prints the ssh shortcut" bash -c "grep -q 'or on this host: .* ssh mistral' <<<\"\$(cat)\"" < <(run "$S" up mistral 2>&1)
+mkdir -p "$T/ct/1051/etc/ssh"; echo "$HK root@ai-sandbox-mistral" > "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub"
 : > "$T/calls.log"
 run "$S" ssh mistral uname -a >/dev/null 2>&1
-check "ssh <agent> uses the managed key, accept-new, and passes the command" grep -qx "ssh -i $T/state/ssh/ai-sandbox -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -- root@192.168.3.77 uname -a" "$T/calls.log"
+check "ssh <agent> uses the managed key, accepts only the pinned host key, and passes the command" grep -qxF -- "ssh -i $T/state/ssh/ai-sandbox -o IdentitiesOnly=yes $PIN -- root@192.168.3.77 uname -a" "$T/calls.log"
+check_sh "  ...the one read from the container, in a file of its own (#96)" '[ "$(cat "$KH")" = "ai-sandbox-mistral $HK" ] && [ -z "$(ls -A "$T/lock" | grep "^\.known_hosts")" ]'
+echo "${HK/Mock/Next} root@ai-sandbox-mistral" > "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub"   # a rebuild mints a new one
 : > "$T/calls.log"
 run AGENT=mistral "$S" ssh >/dev/null 2>&1
-check "ssh takes the agent from AGENT= too" grep -qx "ssh -i $T/state/ssh/ai-sandbox -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -- root@192.168.3.77" "$T/calls.log"
+check "ssh takes the agent from AGENT= too" grep -qxF -- "ssh -i $T/state/ssh/ai-sandbox -o IdentitiesOnly=yes $PIN -- root@192.168.3.77" "$T/calls.log"
+check "  ...and reads the host key afresh each time" grep -qxF "ai-sandbox-mistral ${HK/Mock/Next}" "$KH"
 out="$(run "$S" 2>&1)"
 check "usage starts with the description, no shebang or rule lines" bash -c "head -n1 <<<\"\$1\" | grep -q '^ai-sandbox.sh ' && ! grep -qE '^#!|====' <<<\"\$1\"" _ "$out"
 check "usage lists ssh" grep -q '^  ssh     <agent>' <<<"$out"
@@ -485,6 +533,36 @@ echo "$HK" > "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub"
 ssh-keygen -q -t ed25519 -N "" -C mine -f "$T/mykey" >/dev/null
 out="$(run SSH_PUBKEY="$T/mykey.pub" "$S" sshinfo mistral 2>&1)"; rc=$?
 check_sh "with SSH_PUBKEY (no managed key) sshinfo leaves userkey out" '[ $rc -eq 0 ] && grep -qx "hostkey=$HK" <<<"$out" && ! grep -q "^userkey=" <<<"$out"'
+
+echo "== the sandbox's address: checked on the host, never asked of the sandbox (#96)"
+fresh
+run "$S" up mistral >/dev/null 2>&1
+mac="$(cat "$T/state/mistral/mac")"
+: > "$T/calls.log"
+out="$(run MOCK_IP= "$S" ip mistral 2>&1)"; rc=$?
+check_sh "with no address from lxc-info there is none: the sandbox is not asked" '[ $rc -eq 0 ] && [ -z "$out" ] && calls_lack "^lxc-attach "'
+for a in 127.0.0.1 0.0.0.0 169.254.7.7 224.0.0.251 255.255.255.255 ::1 :: fe80::1 ff02::1 ::ffff:127.0.0.1; do
+  out="$(run MOCK_IP="$a" "$S" ip mistral 2>&1)"
+  check_sh "$a is never a sandbox's address" '[ -z "$out" ]'
+done
+out="$(run MOCK_IP=$'169.254.7.7\n2001:db8::77' "$S" ip mistral 2>&1)"
+check_sh "  ...the next one it reports is used" '[ "$out" = 2001:db8::77 ]'
+echo "192.168.3.77 vmbr0 $mac REACHABLE" > "$T/neigh"
+out="$(run "$S" ip mistral 2>&1)"
+check_sh "an address the bridge knows by the sandbox's MAC is used" '[ "$out" = 192.168.3.77 ]'
+echo "192.168.3.77 vmbr0 bc:24:11:00:00:01 REACHABLE" > "$T/neigh"; : > "$T/calls.log"
+out="$(run "$S" ssh mistral 2>&1)"; rc=$?
+check_sh "one it knows by another MAC is another machine's: ssh does not go there" '[ $rc -ne 0 ] && grep -q "on vmbr0 that address answers from bc:24:11:00:00:01, not from the sandbox ($mac)" <<<"$out" && calls_lack "^ssh "'
+check "  ...after asking the network once more" grep -q '^ping .*192.168.3.77$' "$T/calls.log"
+echo "192.168.3.77 vmbr0 $mac REACHABLE" > "$T/neigh.after"
+out="$(run "$S" ip mistral 2>&1)"
+check_sh "  ...which settles an old entry for an address that has moved to the sandbox" '[ "$out" = 192.168.3.77 ]'
+rm -f "$T/neigh"; echo 192.168.3.77 > "$T/hostips"
+out="$(run "$S" sshinfo mistral 2>&1)"; rc=$?
+check_sh "the host's own address is never the sandbox's" '[ $rc -ne 0 ] && grep -q "192.168.3.77, which is this host.s own address" <<<"$out" && ! grep -q "^ip=" <<<"$out"'
+mkdir -p "$T/fast"; printf '#!/bin/sh\n' > "$T/fast/sleep"; chmod +x "$T/fast/sleep"   # up waits 90 seconds
+out="$(PATH="$T/fast:$PATH" run FORCE=1 RESCUE=0 "$S" up mistral 2>&1)"; rc=$?
+check_sh "  ...and up, which waits for one, says why it got none, once" '[ $rc -ne 0 ] && [ "$(grep -c "this host.s own address" <<<"$out")" -eq 1 ] && grep -q "container started but no IP" <<<"$out"'
 
 echo "== IPv6: EGRESS_DENY and the public-IPv6 warning"
 fresh

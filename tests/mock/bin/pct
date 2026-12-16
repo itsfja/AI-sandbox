@@ -170,9 +170,10 @@ case "$cmd" in
           printf '%s\n' "$MOCK_WORK"; exit 0
         fi
         # MOCK_GITSCAN=1: run the real git scan on the CT's files under $T/ct/<id>
+        # (its arguments are the two places it looks in: /root and /home)
         if [ "$2" = "-c" ] && [ -n "${MOCK_GITSCAN:-}" ] && [[ "$3" == *"rev-list"* ]]; then
           r="$T/ct/$id"
-          bash -c "${3//\/root \/home/$r/root $r/home}" | sed "s|$r||"
+          bash -c "$3" "$4" "$r$5" "$r$6" | sed "s|$r||"
           exit 0
         fi
         [ "$2" = "-c" ] && exit 0
