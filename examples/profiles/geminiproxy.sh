@@ -49,6 +49,8 @@
 #   - Google-only server tools (googleSearch / urlContext) are stripped so the
 #     upstream does not reject requests; shell/file tools and fallback fetch work.
 #   - :countTokens returns a local character-based token estimate.
+#   - The proxy handles 16 requests, and 40 MB of their bodies, at a time.
+#     Beyond that it answers 503, which Gemini CLI retries.
 #
 # A drop-in is sourced as root on every run, so ai-sandbox.sh refuses it
 # unless it is root-owned and not group/other-writable, and it may only
@@ -143,6 +145,14 @@ const TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || '300000');
 const STREAM_USAGE = (process.env.UPSTREAM_STREAM_USAGE || 'on') !== 'off';
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
 const MAX_UPSTREAM_BYTES = 20 * 1024 * 1024;
+// The service has 512 MB (MemoryMax), and a request takes several times its
+// size while it is parsed and rewritten. So only so many are handled at once,
+// and they hold only so much data between them; one that does not fit gets a
+// 503, to be tried again.
+const MAX_IN_FLIGHT = 16;
+const MAX_HELD_BYTES = 40 * 1024 * 1024;
+const MAX_ERROR_BYTES = 64 * 1024;
+const MAX_ERROR_CHARS = 2000;
 const MAX_SSE_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_TOOL_CALLS = 128;
 const MAX_TOOL_ARGS_BYTES = 2 * 1024 * 1024;
@@ -154,6 +164,10 @@ if (!UPSTREAM_BASE || !DEFAULT_MODEL || !PROXY_TOKEN) {
 }
 
 const TOKEN_DIGEST = crypto.createHash('sha256').update(PROXY_TOKEN).digest();
+
+// This server's own names. A request under any other one comes from a web page
+// whose name was pointed at 127.0.0.1 (DNS rebinding), or from a mistake.
+const OWN_HOSTS = new Set([HOST, '127.0.0.1', 'localhost', '[::1]'].map((h) => `${h}:${PORT}`));
 
 function tokenValid(req, url) {
   let got = req.headers['x-goog-api-key'];
@@ -178,6 +192,49 @@ function geminiError(code, message) {
   return { error: { code, message: String(message || 'Upstream error'), status: map[code] || 'INTERNAL' } };
 }
 
+// What the upstream said about an error, fit to pass on: one line, not too
+// long, and without the upstream key, which some servers quote.
+function upstreamMessage(text, fallback) {
+  let msg = text;
+  try {
+    const parsed = JSON.parse(text);
+    msg = parsed?.error?.message || (typeof parsed?.error === 'string' && parsed.error) || parsed?.message || text;
+  } catch {}
+  if (typeof msg !== 'string') msg = JSON.stringify(msg) || '';
+  if (UPSTREAM_KEY.length >= 8) msg = msg.split(UPSTREAM_KEY).join('[key]');
+  msg = msg.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+  if (msg.length > MAX_ERROR_CHARS) msg = `${msg.slice(0, MAX_ERROR_CHARS)}...`;
+  return msg || fallback || 'Upstream error';
+}
+
+let inFlight = 0;
+let heldBytes = 0;
+
+// Run fn with one of the MAX_IN_FLIGHT slots; what it holds is given back
+// when it is done, however it ends.
+async function withSlot(req, fn) {
+  if (inFlight >= MAX_IN_FLIGHT) {
+    req.resume();   // take in the body, so the client gets to read the answer
+    throw httpError(503, 'Proxy is busy (too many requests at once); try again');
+  }
+  const slot = { bytes: 0 };
+  inFlight++;
+  try {
+    return await fn(slot);
+  } finally {
+    inFlight--;
+    heldBytes -= slot.bytes;
+  }
+}
+
+function hold(slot, bytes) {
+  if (heldBytes + bytes > MAX_HELD_BYTES) {
+    throw httpError(503, 'Proxy is busy (too much data at once); try again');
+  }
+  slot.bytes += bytes;
+  heldBytes += bytes;
+}
+
 function sendJson(res, status, obj, extraHeaders = {}) {
   if (res.writableEnded || res.destroyed) return;
   const buf = Buffer.from(JSON.stringify(obj));
@@ -185,19 +242,25 @@ function sendJson(res, status, obj, extraHeaders = {}) {
   res.end(buf);
 }
 
-function readBody(req) {
+function readBody(req, slot) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
     let settled = false;
-    req.on('data', (c) => {
+    const fail = (err) => {
       if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      reject(err);
+    };
+    req.on('data', (c) => {
+      if (settled) return;   // keep reading, and drop it
       total += c.length;
-      if (total > MAX_BODY_BYTES) {
-        settled = true;
-        chunks.length = 0;
-        req.resume();
-        reject(httpError(413, 'Request body too large'));
+      try {
+        if (total > MAX_BODY_BYTES) throw httpError(413, 'Request body too large');
+        hold(slot, c.length);
+      } catch (err) {
+        fail(err);
         return;
       }
       chunks.push(c);
@@ -205,13 +268,13 @@ function readBody(req) {
     req.on('end', () => {
       if (!settled) { settled = true; resolve(Buffer.concat(chunks).toString('utf8')); }
     });
-    req.on('error', (err) => {
-      if (!settled) { settled = true; reject(err); }
-    });
+    req.on('error', fail);
+    // a client that leaves halfway through its body never gets to 'end'
+    req.on('close', () => fail(httpError(400, 'Client closed the connection')));
   });
 }
 
-async function readUpstreamText(upstream, maxBytes) {
+async function readUpstreamText(upstream, slot, maxBytes, cut = false) {   // cut: stop at maxBytes instead of failing
   const reader = upstream.body?.getReader();
   if (!reader) return '';
   const chunks = [];
@@ -220,11 +283,13 @@ async function readUpstreamText(upstream, maxBytes) {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw httpError(502, 'Upstream response too large');
+      if (total + value.byteLength > maxBytes) {
+        if (!cut) throw httpError(502, 'Upstream response too large');
+        chunks.push(Buffer.from(value.subarray(0, maxBytes - total)));
+        break;
       }
+      total += value.byteLength;
+      hold(slot, value.byteLength);
       chunks.push(Buffer.from(value));
     }
   } finally {
@@ -289,7 +354,7 @@ function serializeToolResponse(resp) {
 }
 
 function safeParseArgs(str) {
-  if (str && typeof str === 'object') return str;
+  if (str && typeof str === 'object') return Array.isArray(str) ? { value: str } : str;
   const s = String(str || '').trim();
   if (!s) return {};
   try {
@@ -492,7 +557,7 @@ function openAIResponseToGemini(data, modelVersion) {
       parts.push({
         functionCall: {
           id: tc.id || undefined,
-          name: tc.function.name,
+          name: String(tc.function.name),
           args: safeParseArgs(tc.function.arguments),
         },
       });
@@ -511,13 +576,12 @@ function openAIResponseToGemini(data, modelVersion) {
   return out;
 }
 
-async function handleGenerate(req, res, url, rawModel, stream) {
+async function handleGenerate(req, res, slot, url, rawModel, stream) {
   let body;
   try {
-    body = JSON.parse(await readBody(req) || '{}');
+    body = JSON.parse(await readBody(req, slot) || '{}');
   } catch (err) {
-    const code = err.statusCode || 400;
-    return sendJson(res, code, geminiError(code, err.message), code === 413 ? { connection: 'close' } : {});
+    throw err.statusCode ? err : httpError(400, err.message);
   }
 
   const upstreamModel = resolveModel(rawModel);
@@ -546,24 +610,23 @@ async function handleGenerate(req, res, url, rawModel, stream) {
 
   if (!upstream.ok) {
     let errText = '';
-    try { errText = await readUpstreamText(upstream, MAX_UPSTREAM_BYTES); } catch {}
+    try { errText = await readUpstreamText(upstream, slot, MAX_ERROR_BYTES, true); } catch {}
     clearTimeout(timer);
-    let msg = errText || upstream.statusText;
-    try {
-      const parsed = JSON.parse(errText);
-      msg = parsed?.error?.message || parsed?.message || msg;
-    } catch {}
-    return sendJson(res, upstream.status, geminiError(upstream.status, msg));
+    // only an error status is passed on: a 304, say, cannot carry the message
+    const code = upstream.status >= 400 && upstream.status <= 599 ? upstream.status : 502;
+    const fallback = `Upstream answered HTTP ${upstream.status}`;
+    return sendJson(res, code, geminiError(code, upstreamMessage(errText, fallback)));
   }
 
   if (!stream) {
     try {
-      const rawText = await readUpstreamText(upstream, MAX_UPSTREAM_BYTES);
+      const rawText = await readUpstreamText(upstream, slot, MAX_UPSTREAM_BYTES);
       const data = JSON.parse(rawText);
       clearTimeout(timer);
       return sendJson(res, 200, openAIResponseToGemini(data, upstreamModel));
     } catch (err) {
       clearTimeout(timer);
+      if (err?.statusCode) throw err;
       return sendJson(res, 502, geminiError(502, `Invalid upstream JSON: ${err?.message || err}`));
     }
   }
@@ -579,6 +642,20 @@ async function handleGenerate(req, res, url, rawModel, stream) {
     }
   };
   let emitCount = 0;
+  // Resolves once the client has taken in what was written, or is gone: a
+  // slow client slows the upstream down, instead of filling this process.
+  const clientReady = () => new Promise((resolve) => {
+    if (!res.writableNeedDrain || ac.signal.aborted) return resolve();
+    const done = () => {
+      res.off('drain', done);
+      res.off('close', done);
+      ac.signal.removeEventListener('abort', done);
+      resolve();
+    };
+    res.on('drain', done);
+    res.on('close', done);
+    ac.signal.addEventListener('abort', done);
+  });
 
   if (res.writableEnded || res.destroyed) {
     clearTimeout(timer);
@@ -636,6 +713,7 @@ async function handleGenerate(req, res, url, rawModel, stream) {
     }
     let evt;
     try { evt = JSON.parse(dataStr); } catch { return; }
+    if (!evt || typeof evt !== 'object') return;   // "data: null" is valid JSON
     if (evt.model) modelVersion = evt.model;
     if (evt.usage) lastUsage = evt.usage;
 
@@ -656,7 +734,8 @@ async function handleGenerate(req, res, url, rawModel, stream) {
     }
     if (Array.isArray(delta.tool_calls)) {
       for (const tc of delta.tool_calls) {
-        const idx = typeof tc.index === 'number' ? tc.index : 0;
+        if (!tc || typeof tc !== 'object') continue;
+        const idx = Number.isInteger(tc.index) ? tc.index : 0;
         let entry = toolAcc.get(idx);
         if (!entry) {
           if (toolAcc.size >= MAX_TOOL_CALLS) throw new Error('Too many tool calls in upstream stream');
@@ -669,6 +748,7 @@ async function handleGenerate(req, res, url, rawModel, stream) {
           if (entry.name.length > 1024) throw new Error('Tool name too large in upstream stream');
         }
         if (typeof tc.function?.arguments === 'string') {
+          hold(slot, tc.function.arguments.length);
           entry.args += tc.function.arguments;
           if (entry.args.length > MAX_TOOL_ARGS_BYTES) throw new Error('Tool arguments too large in upstream stream');
         }
@@ -692,7 +772,10 @@ async function handleGenerate(req, res, url, rawModel, stream) {
       if (buf.length > MAX_SSE_LINE_BYTES) throw new Error('Upstream SSE line too large');
       const lines = buf.split(/\r?\n/);
       buf = lines.pop() || '';
-      for (const line of lines) processLine(line);
+      for (const line of lines) {
+        processLine(line);
+        await clientReady();
+      }
     }
     buf += decoder.decode();
     if (buf.trim()) processLine(buf);
@@ -711,23 +794,24 @@ async function handleGenerate(req, res, url, rawModel, stream) {
   }
 }
 
-async function handleCountTokens(req, res) {
-  let raw = '';
-  try {
-    raw = await readBody(req);
-  } catch (err) {
-    const code = err.statusCode || 400;
-    return sendJson(res, code, geminiError(code, err.message), code === 413 ? { connection: 'close' } : {});
-  }
+async function handleCountTokens(req, res, slot) {
+  const raw = await readBody(req, slot);
   const est = Math.max(1, Math.ceil(raw.length / 4));
   return sendJson(res, 200, { totalTokens: est });
 }
 
 const server = http.createServer(async (req, res) => {
   try {
+    if (!OWN_HOSTS.has(String(req.headers.host || '').toLowerCase())) {
+      return sendJson(res, 403, geminiError(403, 'Unexpected Host header'));
+    }
+    // a path, and not "//name/path", which would be read as another host's URL
+    if (!/^\/(?![/\\])/.test(req.url || '')) {
+      return sendJson(res, 400, geminiError(400, 'Malformed request URL'));
+    }
     let url;
     try {
-      url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
+      url = new URL(req.url, `http://${HOST}:${PORT}`);
     } catch {
       return sendJson(res, 400, geminiError(400, 'Malformed request URL'));
     }
@@ -741,8 +825,9 @@ const server = http.createServer(async (req, res) => {
     const m = url.pathname.match(/^\/v1(?:beta)?\/models\/(.+?):(generateContent|streamGenerateContent|countTokens)$/);
     if (req.method === 'POST' && m) {
       const [, modelPath, action] = m;
-      if (action === 'countTokens') return await handleCountTokens(req, res);
-      return await handleGenerate(req, res, url, modelPath, action === 'streamGenerateContent');
+      return await withSlot(req, (slot) => (action === 'countTokens'
+        ? handleCountTokens(req, res, slot)
+        : handleGenerate(req, res, slot, url, modelPath, action === 'streamGenerateContent')));
     }
 
     if (req.method === 'GET' && /^\/v1(?:beta)?\/models\/?$/.test(url.pathname)) {
@@ -770,7 +855,8 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     const code = err?.statusCode || 500;
     if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-      sendJson(res, code, geminiError(code, err?.message || 'Internal proxy error'));
+      const headers = { 413: { connection: 'close' }, 503: { 'retry-after': '1' } }[code];
+      sendJson(res, code, geminiError(code, err?.message || 'Internal proxy error'), headers);
     } else if (!res.writableEnded && !res.destroyed) {
       res.end();
     }
@@ -778,7 +864,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.headersTimeout = 30000;
+server.requestTimeout = 60000;   // for a whole request to arrive, over loopback
 server.keepAliveTimeout = 60000;
+server.maxConnections = 64;
 
 server.listen(PORT, HOST, () => {
   console.log(`gemini-openai-proxy listening on http://${HOST}:${PORT} -> ${UPSTREAM_BASE} (model=${DEFAULT_MODEL}, small=${SMALL_MODEL})`);
@@ -928,7 +1016,7 @@ EOF
     chmod 700 /etc/ai-sandbox-gemini-proxy
     chmod 600 /etc/ai-sandbox-gemini-proxy/upstream.env
     touch /etc/environment
-    grep -v "^GOOGLE_GEMINI_BASE_URL=" /etc/environment > /etc/environment.tmp || true
+    grep -v "^GOOGLE_GEMINI_BASE_URL=" /etc/environment > /etc/environment.tmp || [ $? -eq 1 ]
     printf "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:%s\n" "$port" >> /etc/environment.tmp
     chmod 644 /etc/environment.tmp
     mv /etc/environment.tmp /etc/environment

@@ -43,7 +43,7 @@ profile_aiderdeepseek_meta() {
 profile_aiderdeepseek_install() {
   cat <<'EOF'
 if ! command -v uv >/dev/null 2>&1; then
-  curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh
 fi
 UV_TOOL_DIR=/opt/uv/tools UV_TOOL_BIN_DIR=/usr/local/bin UV_PYTHON_INSTALL_DIR=/opt/uv/python uv tool install --no-cache --python 3.12 aider-chat
 EOF
@@ -90,6 +90,15 @@ profile_aiderdeepseek_credentials_hint() {
 profile_aiderdeepseek_policy() {
   local vars=(AIDER_ANALYTICS_DISABLE=true AIDER_CHECK_UPDATE=false AIDER_DISABLE_PLAYWRIGHT=true)
   [ "$AGENT_AUTO_APPROVE" = on ] && vars+=(AIDER_YES_ALWAYS=true)
-  ct_run bash -c 'for v; do grep -qx "$v" /etc/environment 2>/dev/null || echo "$v" >> /etc/environment; done' bash "${vars[@]}" || return 1
+  # in place of any earlier lines for these, so a setting that is off now is
+  # gone; the new file is written whole, then renamed over the old one
+  ct_run bash -c '
+    set -eu
+    f=/etc/environment
+    touch "$f"
+    { grep -vE "^AIDER_(ANALYTICS_DISABLE|CHECK_UPDATE|DISABLE_PLAYWRIGHT|YES_ALWAYS)=" "$f" || [ $? -eq 1 ]; printf "%s\n" "$@"; } > "$f.tmp"
+    chmod 644 "$f.tmp"
+    mv "$f.tmp" "$f"
+  ' bash "${vars[@]}" || return 1
   echo "hardening: ${vars[*]} in /etc/environment (defaults a user can change)"
 }

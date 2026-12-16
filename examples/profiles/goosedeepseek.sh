@@ -42,7 +42,7 @@ profile_goosedeepseek_meta() {
 profile_goosedeepseek_install() {
   cat <<'EOF'
 command -v bzip2 >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 bzip2; }
-curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | GOOSE_BIN_DIR=/usr/local/bin CONFIGURE=false bash
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | GOOSE_BIN_DIR=/usr/local/bin CONFIGURE=false bash
 EOF
 }
 
