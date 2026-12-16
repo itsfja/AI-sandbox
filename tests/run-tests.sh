@@ -1950,12 +1950,16 @@ check_sh "sshinfo emits keyscope=per-agent when SSH_KEY_SCOPE=per-agent (#86)" '
 # 3. cmd_export pins container host key (StrictHostKeyChecking yes + .known_hosts) when readable,
 #    and falls back to accept-new (never StrictHostKeyChecking no + /dev/null) when unreadable
 out="$(run SSH_KEY_SCOPE=per-agent "$S" export mistral 2>&1)"; rc=$?
+check_sh "export says that the bundle pins the host key, and to export again after a rebuild (#100)" \
+  'grep -q "the bundle pins the sandbox.s SSH host key" <<<"$out" && grep -q "copy ai-sandbox-mistral.known_hosts again" <<<"$out" && ! grep -q "StrictHostKeyChecking no" <<<"$out" && ! grep -q "only the IP changes" <<<"$out"'
 check_sh "cmd_export pins host key in .known_hosts with StrictHostKeyChecking yes and per-agent key name (#86)" \
   '[ $rc -eq 0 ] && [ -f "$T/export/ai-sandbox-mistral.known_hosts" ] && grep -q "StrictHostKeyChecking yes" "$T/export/ssh-config" && grep -q "HostKeyAlias ai-sandbox-mistral" "$T/export/ssh-config" && grep -q "IdentityFile ~/.ssh/ai-sandbox-mistral" "$T/export/ssh-config" && ! grep -q "StrictHostKeyChecking no" "$T/export/ssh-config" && tar -tzf "$T/export/ai-sandbox-mistral-desktop.tar.gz" | grep -qx "ai-sandbox-mistral.known_hosts"'
 rm -f "$T/ct/1051/etc/ssh/ssh_host_ed25519_key.pub" "$T/export/ai-sandbox-mistral.known_hosts"
 out="$(run SSH_KEY_SCOPE=per-agent "$S" export mistral 2>&1)"; rc=$?
 check_sh "cmd_export without readable host key falls back to accept-new (never StrictHostKeyChecking no) (#86)" \
   '[ $rc -eq 0 ] && grep -q "StrictHostKeyChecking accept-new" "$T/export/ssh-config" && ! grep -q "StrictHostKeyChecking no" "$T/export/ssh-config" && ! grep -q "/dev/null" "$T/export/ssh-config"'
+check_sh "export warns when it could not read the host key to pin it (#100)" \
+  'grep -q "warning: could not read the sandbox.s SSH host key" <<<"$out" && grep -q "accept-new" <<<"$out" && ! grep -q "the bundle pins" <<<"$out" && ! grep -q "StrictHostKeyChecking no" <<<"$out"'
 
 # 4. SANDBOX_USER=agent isolates SSH, emits user=agent in sshinfo, uses agent@ in cmd_ssh, and excludes /home/agent creds in rescue_archive
 fresh

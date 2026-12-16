@@ -38,8 +38,19 @@ hardening a deployment:
      modify `/etc/*` Layer-1 agent policies inside its own CT.
    - Set `SANDBOX_USER=agent` (in `/root/.ai-sandbox/config.env` or per-agent
      `config.env`) to run SSH/VS Code and the agent as an unprivileged user with
-     `PermitRootLogin no` and no passwordless `sudo`, keeping `/etc/*` managed
-     policies (mode `444`, root-owned) tamper-resistant.
+     `PermitRootLogin no` and no passwordless `sudo`. That user cannot change the
+     managed policies in `/etc` (mode `444`, root-owned).
+   - **The Layer-1 policy stays a guardrail, even then.** Containers run with
+     `--features nesting=1`, which systemd inside them needs, so any user in the
+     container can make a user and mount namespace of its own
+     (`unshare -Urm`), mount another file over `/etc/...` there, and start the
+     agent's CLI against that. The real policy file is not changed, and file
+     permissions still hold (the `_geminiproxy` key below stays unreadable), but
+     the CLI no longer reads the policy. Vibe's policy is not in `/etc` at all:
+     it is `~/.vibe/config.toml`, which belongs to the user that runs Vibe.
+     What an agent must not be able to do at all has to be stopped outside the
+     container: by the container boundary, the host firewall (item 1), and the
+     connector settings of your account at the provider.
    - In `examples/profiles/geminiproxy.sh`, `ai-sandbox-gemini-proxy.service`
      runs as a dedicated `_geminiproxy` system user (`ProtectSystem=strict`,
      `ProtectHome=yes`, `PrivateTmp=yes`) owning

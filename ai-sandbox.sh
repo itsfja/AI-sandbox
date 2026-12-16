@@ -3131,10 +3131,11 @@ cmd_purge() {
 
 # Desktop bundle: copy the managed keypair + an ssh-config snippet +
 # per-OS instructions, so the sandbox can be used from a desktop (Windows
-# or Linux) instead of the PVE console. The keypair is permanent, so one
-# export unlocks every future rebuild; only the embedded IP may go stale
-# per rebuild — unless a DHCP reservation pins it (the MAC is retained
-# across rebuilds, so one reservation holds forever).
+# or Linux) instead of the PVE console. The keypair is permanent. What a
+# rebuild changes is the SSH host key, which the bundle pins (so export
+# again, or let the desktop scripts pin the new one), and the embedded IP,
+# unless a DHCP reservation holds it (the MAC is retained across rebuilds,
+# so one reservation holds forever).
 # Honest cost: the private key then also exists in $EXPORT_DIR and on the
 # desktop — delete the export dir after fetching the tarball.
 cmd_export() {
@@ -3238,7 +3239,10 @@ REBUILDS AND HOST KEYS
   key was pinned in ${CTHOST}.known_hosts, StrictHostKeyChecking yes
   refuses MITM or stale keys; re-run 'export' (or use ai-sandbox.ps1 /
   ai-sandbox-desktop.sh, which re-pin automatically via sshinfo) after a
-  rebuild. If you use accept-new instead, recover after a rebuild with:
+  rebuild. From a new export, copy ${CTHOST}.known_hosts over the old one.
+  If the IP changed too, replace the old 'Host ${CTHOST}' block in your ssh
+  config: ssh uses the first one it finds, so a second one does nothing.
+  If you use accept-new instead, recover after a rebuild with:
     ssh-keygen -R $ip
 
 PuTTY instead of OpenSSH
@@ -3272,9 +3276,15 @@ EOF
   echo "  then follow the README.txt inside; connect with: ssh ${CTHOST}"
   echo "recommended: set a DHCP reservation for the sandbox MAC ${mac:-unknown} -"
   echo "  it is retained across rebuilds, so the IP stays stable forever"
-  echo "note: without a reservation, re-run 'export' after each rebuild - only the IP changes; the key is permanent"
-  echo "note: rebuilds mint a fresh host key; the bundled ssh-config pins"
-  echo "  StrictHostKeyChecking no for the sandbox Host, so desktop connects survive rebuilds"
+  if [ "$pinned" -eq 1 ]; then
+    echo "note: the bundle pins the sandbox's SSH host key, and every rebuild mints a new one. After a rebuild,"
+    echo "  re-run 'export' and copy ${CTHOST}.known_hosts again (without a reservation, the IP in ssh-config"
+    echo "  can change too), or use ai-sandbox.ps1 / ai-sandbox-desktop.sh, which do this by themselves."
+    echo "  The sandbox keypair is permanent."
+  else
+    echo "warning: could not read the sandbox's SSH host key, so the bundle does not pin it: ssh trusts the key it" >&2
+    echo "  meets on the first connect (accept-new) and refuses the new one after a rebuild. Re-run 'export' then." >&2
+  fi
   if [ -n "${PROFILE_VSCODE_EXT:-}" ]; then
     echo "VS Code Remote-SSH: add the $PROFILE_LABEL extension to your desktop settings.json"
     echo "  so it installs itself on every connect: \"remote.SSH.defaultExtensions\": [\"$PROFILE_VSCODE_EXT\"]"
