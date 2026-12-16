@@ -71,9 +71,17 @@ a rebuilt desktop does not need them again.
 `/root/.ai-sandbox/config.env`):
 
 ```powershell
+# Windows
 .\ai-sandbox.ps1 profile examples\profiles\crushdeepseek.sh
 .\ai-sandbox.ps1 secret crushdeepseek       # paste the DeepSeek key
 .\ai-sandbox.ps1 up crushdeepseek -Code
+```
+
+```bash
+# Linux / macOS
+./ai-sandbox-desktop.sh profile examples/profiles/crushdeepseek.sh
+./ai-sandbox-desktop.sh secret crushdeepseek
+./ai-sandbox-desktop.sh up crushdeepseek --code
 ```
 
 The drop-ins without a VS Code extension run in VS Code's terminal:
@@ -83,8 +91,15 @@ The drop-ins without a VS Code extension run in VS Code's terminal:
 `deepseek-v4-pro`, and `/model` also lists `deepseek-flash`.
 
 ```powershell
+# Windows
 .\ai-sandbox.ps1 secret vibedeepseek        # paste the DeepSeek key
 .\ai-sandbox.ps1 up vibedeepseek -Code
+```
+
+```bash
+# Linux / macOS
+./ai-sandbox-desktop.sh secret vibedeepseek
+./ai-sandbox-desktop.sh up vibedeepseek --code
 ```
 
 A DeepSeek key in the `mistral` sandbox also adds DeepSeek's models there, but
@@ -95,14 +110,18 @@ that sandbox keeps starting on Mistral. A model picked inside a sandbox, with
 
 - `secret` asks at a hidden prompt. In the classic PowerShell window paste
   with a **right-click** (Ctrl+V may not reach a hidden prompt), or copy the
-  key first and run `.\ai-sandbox.ps1 secret <agent> -FromClipboard`.
-- Never paste a key at the normal `PS>` prompt: it lands in your history.
+  key first and run `.\ai-sandbox.ps1 secret <agent> -FromClipboard`
+  (Linux/macOS: `./ai-sandbox-desktop.sh secret <agent> --from-clipboard`).
+- Never paste a key at the normal `PS>` or `$` prompt: it lands in your
+  history.
 - If `up` warns that DeepSeek **rejected** the key, it's the wrong key: run
   the `secret` command the warning shows, then `up` again.
 
 ## Setting up a new or rebuilt desktop
 
-Nothing on the host needs redoing. On the desktop:
+Nothing on the host needs redoing.
+
+### Windows
 
 1. Install the tools, then open a new PowerShell window:
    ```powershell
@@ -133,14 +152,40 @@ Nothing on the host needs redoing. On the desktop:
    `.\ai-sandbox.ps1 up deepseek -Code`. VS Code may ask once to trust the
    host; pick **Linux**.
 
-Don't `ssh-add` the desktop key (`~\.ssh\ai-sandbox-pve`): a plain
-`ssh root@<host>` would then get only the sandbox commands, not a shell.
+### Linux or macOS
+
+1. Install git, ssh and [VS Code](https://code.visualstudio.com/download).
+   On Debian or Ubuntu, `sudo apt install git openssh-client` gets the first
+   two; macOS has ssh, and offers to install git the first time you run
+   `git`. On macOS, also open VS Code once, press **Cmd+Shift+P** and run
+   **Shell Command: Install 'code' command in PATH**. Then:
+   ```bash
+   code --install-extension ms-vscode-remote.remote-ssh
+   ```
+2. Clone the repo:
+   ```bash
+   git clone https://github.com/itsfja/AI-sandbox.git ~/AI-sandbox
+   cd ~/AI-sandbox
+   ```
+3. If the old desktop's key is gone, remove it on the host **first**: step 3
+   above.
+4. Make the new desktop key (asks for the root password once; give the key
+   a passphrase):
+   ```bash
+   ./ai-sandbox-desktop.sh init --pve-host root@<proxmox address>
+   ```
+5. Check: `./ai-sandbox-desktop.sh agents` lists the agents. Then
+   `./ai-sandbox-desktop.sh up deepseek --code`.
+
+On either one, don't `ssh-add` the desktop key (`ai-sandbox-pve` in your
+`.ssh` folder): a plain `ssh root@<host>` would then get only the sandbox
+commands, not a shell.
 
 ## On the Proxmox host (root shell)
 
 | Command | Does |
 | --- | --- |
-| `cd /root/AI-sandbox && git pull` | update everything (only once `main`'s CI is green); then `git pull` in `$HOME\AI-sandbox` on the desktop |
+| `cd /root/AI-sandbox && git pull` | update everything (only once `main`'s CI is green); then `git pull` in your clone on the desktop (`$HOME\AI-sandbox` or `~/AI-sandbox`) |
 | `/root/ai-sandbox.sh agents` | list the agents |
 | `/root/ai-sandbox.sh status` | every sandbox: state, IP, provisioned (`status <agent>` adds firewall) |
 | `/root/ai-sandbox.sh up <agent>` / `down <agent>` | same as from the desktop |

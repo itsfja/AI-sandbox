@@ -20,7 +20,7 @@ and that several agents can run side by side.
 | Gemini CLI | `gemini` | available |
 | Claude Code on DeepSeek | `deepseek` | available |
 | Mistral Vibe on DeepSeek | `vibedeepseek` | available |
-| anything else (examples: OpenAI Codex CLI, OpenCode, Crush, Copilot, Qwen Code, Cline, Aider, Goose) | drop-in profile | available (see [Writing a profile](#writing-a-profile)) |
+| anything else (examples: OpenAI Codex CLI, OpenCode, Crush, Copilot, Qwen Code, Cline, Aider, Goose, and Gemini CLI on DeepSeek or another OpenAI-compatible API, `geminiproxy`) | drop-in profile | available (see [Writing a profile](#writing-a-profile)) |
 
 See [Roadmap](#roadmap) for what is coming and the design decisions behind it.
 For day-to-day commands on one page, see [cheatsheet.md](cheatsheet.md).
@@ -57,7 +57,8 @@ For day-to-day commands on one page, see [cheatsheet.md](cheatsheet.md).
 - **One instance per agent** — each agent has its own CTID, hostname
   (`ai-sandbox-<agent>`), MAC, credential store, and lock, so a Mistral
   sandbox and a Claude sandbox can run at the same time without
-  touching each other. One SSH keypair serves every instance.
+  touching each other. One SSH keypair serves every instance, unless you
+  ask for one each (`SSH_KEY_SCOPE=per-agent`).
 - **Profiles** — everything agent-specific (CLI install, version check,
   credential injection, default-deny policy config, VS Code extension ID)
   lives in a small set of `profile_<agent>_*` functions; everything else
@@ -115,14 +116,18 @@ For day-to-day commands on one page, see [cheatsheet.md](cheatsheet.md).
 - Proxmox VE 8.x; run on the host as root (uses `pct` / `pveam` / `pvesm`).
 - A bridge with DHCP (default `vmbr0`).
 - A storage pool for the rootfs (default `local-lvm`).
+- The Proxmox firewall turned on for the Datacenter. It is off on a new
+  Proxmox install, and `up` refuses to start a sandbox without it (see
+  [step 3](#3-check-four-host-settings-a-few-minutes)).
 - Internet access from the host (the build downloads the container
   template, the toolchain, and the agent CLI).
 
 ## Quick start (step by step)
 
 Every command below runs in a root shell on the Proxmox VE host itself.
-(To run the lifecycle from a Windows desktop instead, set this up once and
-then see [Driving it from your desktop](#driving-it-from-your-desktop-restricted-key).)
+(To run the lifecycle from a Windows, Linux or macOS desktop instead, set
+this up once and then see
+[Driving it from your desktop](#driving-it-from-your-desktop-restricted-key).)
 The examples use the `mistral` agent; `/root/ai-sandbox.sh agents`
 lists every agent this copy of the script knows.
 
@@ -159,13 +164,26 @@ What goes in `secrets.env` depends on the agent; see
 into issues, PRs, chats, or screenshots. If you skip this step, builds
 still work, but the agent falls back to its own interactive sign-in.
 
-### 3. Check three host settings (two minutes)
+### 3. Check four host settings (a few minutes)
 
 ```bash
 pct list       # the agent's CTID (mistral: 1051) must not already be in use
 pvesm status   # find your rootfs storage name; default expected: local-lvm
 ip -br link show type bridge    # list bridges; default expected: vmbr0
+pve-firewall status             # must say enabled/running, not disabled
 ```
+
+**If the firewall is disabled, turn it on.** The rules that keep a sandbox
+off your LAN are Proxmox firewall rules, and Proxmox ignores them while its
+own firewall is off. So `up` stops with `refusing to start an unfiltered
+sandbox` until you set, in the Proxmox web UI, **Datacenter > Firewall >
+Options > Firewall: Yes**. From then on Proxmox also protects the host
+itself: its web UI (8006) and SSH (22) stay open to the host's own network,
+and everything else is blocked. Read
+[what to allow first](#2-host-enforced-proxmox-lxc-firewall-outside-container-control)
+if you reach the host from another network, such as a VPN, or if it serves
+anything else, such as a file share. Your other VMs and containers are not
+affected, unless you gave them firewall rules of their own.
 
 Confirm the bridge actually carries working DHCP. Best signal: what your
 existing CTs already use:
@@ -299,7 +317,8 @@ the Proxmox task status does not show (see
   provider, through its OpenAI-compatible API: `/model` lists
   `deepseek-v4-pro` and `deepseek-flash` beside Mistral's models. Set the
   key from the desktop with
-  `.\ai-sandbox.ps1 secret mistral -Name DEEPSEEK_API_KEY` (it leaves
+  `.\ai-sandbox.ps1 secret mistral -Name DEEPSEEK_API_KEY` (Linux/macOS:
+  `./ai-sandbox-desktop.sh secret mistral --name DEEPSEEK_API_KEY`; it leaves
   `MISTRAL_API_KEY` alone), or add a `DEEPSEEK_API_KEY=<key>` line on the
   host; then `up mistral`. The key stays in `/root/.vibe/.env`, and
   `config.toml` only names it. Vibe starts on its usual default model
@@ -439,8 +458,9 @@ More examples run other coding agents on DeepSeek, with the same
 end to end in a sandbox before it was added, on `deepseek-v4-pro`: a task
 that writes a file and runs a shell command (Aider, which only suggests
 commands, created one file and changed another). A tool that does not
-work is written up as an issue instead, like
-[Gemini CLI on DeepSeek](https://github.com/itsfja/AI-sandbox/issues/38).
+work is written up as an issue instead, as
+[Gemini CLI on DeepSeek](https://github.com/itsfja/AI-sandbox/issues/38)
+was until `geminiproxy`, below, gave it a proxy.
 Most of these tools have no settings an admin can lock, so for them the
 sandbox only sets safer defaults; each row below says which.
 From the desktop, each is three
@@ -448,9 +468,17 @@ commands (the `profile` command needs `REMOTE_PROFILES=on` on the host,
 see [Driving it from your desktop](#driving-it-from-your-desktop-restricted-key)):
 
 ```powershell
+# Windows (PowerShell)
 .\ai-sandbox.ps1 profile examples\profiles\codexdeepseek.sh
 .\ai-sandbox.ps1 secret codexdeepseek          # paste the DeepSeek key
 .\ai-sandbox.ps1 up codexdeepseek -Code
+```
+
+```bash
+# Linux / macOS
+./ai-sandbox-desktop.sh profile examples/profiles/codexdeepseek.sh
+./ai-sandbox-desktop.sh secret codexdeepseek   # paste the DeepSeek key
+./ai-sandbox-desktop.sh up codexdeepseek --code
 ```
 
 | Example | CT | Tool | Notes |
@@ -538,8 +566,15 @@ DeepSeek Platform key; no Mistral account is involved. It reuses the
 installs Vibe once. From the desktop:
 
 ```powershell
+# Windows (PowerShell)
 .\ai-sandbox.ps1 secret vibedeepseek        # paste the DeepSeek key (DEEPSEEK_API_KEY)
 .\ai-sandbox.ps1 up vibedeepseek -Code
+```
+
+```bash
+# Linux / macOS
+./ai-sandbox-desktop.sh secret vibedeepseek
+./ai-sandbox-desktop.sh up vibedeepseek --code
 ```
 
 (or, on the host, a `DEEPSEEK_API_KEY=<key>` line in
@@ -598,7 +633,7 @@ wins, then the agent's file, then the global one.
 | `SSH_KEY_SCOPE` | `shared` | `shared` (one keypair for all agents) or `per-agent` (`STATE_DIR/<agent>/ssh/ai-sandbox`, saved on desktops as `~/.ssh/ai-sandbox-<agent>`) |
 | `SSH_KEY_FILE` | `STATE_DIR/ssh/ai-sandbox` (or `STATE_DIR/<agent>/ssh/ai-sandbox` when `SSH_KEY_SCOPE=per-agent`) | where the managed keypair lives |
 | `PIDS_MAX` | `512` | host-enforced `lxc.cgroup2.pids.max` per CT (`32`..`65535`, or `off`) to stop fork bombs |
-| `SANDBOX_USER` | `root` | `root` (default) or an unprivileged Linux user inside the CT (e.g. `agent`), enabling `PermitRootLogin no` and keeping `/etc/*` managed policies tamper-resistant |
+| `SANDBOX_USER` | `root` | `root` (default) or an unprivileged Linux user inside the CT (e.g. `agent`), enabling `PermitRootLogin no` and keeping it from changing the `/etc/*` managed policies (still a guardrail, see [layer 1](#1-in-container-agent-policy-automated-on-every-rebuild)) |
 | `MAC_FILE`, `CT_MAC` | `STATE_DIR/<agent>/mac` | retained MAC store / pin a specific MAC |
 | `SECRETS_FILE` | `STATE_DIR/<agent>/secrets.env` | the agent's credential store |
 | `HOOK` | `on` | attach the GUI lifecycle hookscript |
@@ -632,6 +667,33 @@ wins, then the agent's file, then the global one.
 | `BAKE_SCHEDULE` | `Sun *-*-* 03:00:00` | when `timer on` bakes: a systemd `OnCalendar` expression (global config only) |
 | `TOPUP` | `off` | `on` = re-run the agent's CLI installer on a clone at spawn, for the latest release |
 | `DEEPSEEK_KEY_CHECK` | `on` | `off` = don't ask DeepSeek during the build whether it accepts `DEEPSEEK_API_KEY` (see [Claude Code on DeepSeek](#claude-code-on-deepseek-deepseek)) |
+
+### Examples to copy
+
+Each line below goes in `/root/.ai-sandbox/config.env`, for every agent, or
+in `/root/.ai-sandbox/<agent>/config.env`, for one. Take the ones you want,
+then run `up <agent>` once (not a GUI Start: a parked sandbox was made with
+the old settings).
+
+```bash
+# Run the agent as an ordinary user instead of root in its container. Its
+# files are then in /home/agent, and VS Code opens there.
+echo 'SANDBOX_USER=agent' >> /root/.ai-sandbox/config.env
+
+# One SSH key pair per agent, so the key of one sandbox opens no other. The
+# desktop scripts fetch the new key by themselves.
+echo 'SSH_KEY_SCOPE=per-agent' >> /root/.ai-sandbox/config.env
+
+# Let only these addresses ssh into a sandbox: your desktop, and the Proxmox
+# host itself (for '/root/ai-sandbox.sh ssh <agent>').
+echo 'INGRESS_SSH_ALLOW=192.168.3.20,192.168.3.188' >> /root/.ai-sandbox/config.env
+
+# Allow more processes at once, for example for a big parallel build.
+echo 'PIDS_MAX=2048' >> /root/.ai-sandbox/config.env
+```
+
+If the file already has a line for a setting, change that line instead: when
+a setting is there twice, the first one counts.
 
 ## Golden template (bake)
 
@@ -755,7 +817,13 @@ neither (`/root/ai-sandbox.sh update` brings that copy up to date later).
 With a git clone elsewhere, or several of them, name it yourself:
 
 ```powershell
+# Windows (PowerShell)
 .\ai-sandbox.ps1 init -PveHost root@192.168.3.188 -PveScript /opt/AI-sandbox/ai-sandbox.sh
+```
+
+```bash
+# Linux / macOS
+./ai-sandbox-desktop.sh init --pve-host root@192.168.3.188 --pve-script /opt/AI-sandbox/ai-sandbox.sh
 ```
 
 That replaces a standalone `/root/ai-sandbox.sh` with a link (the old file
@@ -769,19 +837,29 @@ copy it next to the clone first, as the message says.
 After that, for example for Claude Code on DeepSeek:
 
 ```powershell
+# Windows (PowerShell)
 .\ai-sandbox.ps1 secret deepseek                         # asks for DEEPSEEK_API_KEY, hidden
 .\ai-sandbox.ps1 up deepseek -Code                       # build, then VS Code inside it
 .\ai-sandbox.ps1 ssh deepseek                            # or a terminal (or command) inside it
 .\ai-sandbox.ps1 down deepseek
 ```
 
-On Linux/macOS, `./ai-sandbox-desktop.sh` takes the same verbs with GNU-style
-flags (`--code`, `--name VAR`, `--from-clipboard`, `--stdin`, `--pve-host`,
-`--pve-script`).
+```bash
+# Linux / macOS
+./ai-sandbox-desktop.sh secret deepseek
+./ai-sandbox-desktop.sh up deepseek --code
+./ai-sandbox-desktop.sh ssh deepseek
+./ai-sandbox-desktop.sh down deepseek
+```
+
+`ai-sandbox-desktop.sh` takes the same verbs as `ai-sandbox.ps1`, with
+GNU-style flags (`--code`, `--name VAR`, `--from-clipboard`, `--stdin`,
+`--pve-host`, `--pve-script`).
 
 A drop-in such as [`examples/profiles/codex.sh`](examples/profiles/codex.sh)
 is installed the same way first, with
-`.\ai-sandbox.ps1 profile examples\profiles\codex.sh` (needs
+`.\ai-sandbox.ps1 profile examples\profiles\codex.sh` or
+`./ai-sandbox-desktop.sh profile examples/profiles/codex.sh` (needs
 `REMOTE_PROFILES=on`, below).
 
 | Desktop command | What runs on the host |
@@ -828,10 +906,10 @@ What the desktop key can and cannot do:
 - **Do not load the desktop key into ssh-agent** (`ssh-add`). ssh offers
   agent keys before your identity files, so a plain `ssh root@<host>` would
   log in with it and get only the sandbox verbs, not a shell. `ai-sandbox.ps1`
-  names the key itself on every call, so it never needs the agent; it warns
-  when the key is loaded (`ssh-add -d ~\.ssh\ai-sandbox-pve` removes it),
-  and `init` and `vscode-connect.ps1` then log in to the host without the
-  agent's keys.
+  and `ai-sandbox-desktop.sh` name the key themselves on every call, so they
+  never need the agent; they warn when the key is loaded
+  (`ssh-add -d ~/.ssh/ai-sandbox-pve` removes it), and `init` and
+  `vscode-connect.*` then log in to the host without the agent's keys.
 - Key changes are written in place (on Proxmox, `authorized_keys` is a link
   into the cluster filesystem) and only after the new content is checked: a
   failed read or write, such as a full `/tmp`, leaves the file as it was.
@@ -848,29 +926,34 @@ console; day-to-day ssh sessions can run from your desktop. After `up`:
 ```
 
 writes a desktop bundle to `/root/ai-sandbox-export/mistral`: a copy of
-the sandbox keypair, an `ssh-config` snippet (`ssh ai-sandbox-mistral`),
-and a README.txt with per-OS instructions (Linux/macOS, Windows built-in
-OpenSSH, and a PuTTY `.ppk` conversion). It prints the `scp` command to
-fetch the tarball (on multi-homed hosts, override the printed address
-with `HOST_IP=<reachable-address>`), then:
+the sandbox keypair, the sandbox's SSH host key
+(`ai-sandbox-mistral.known_hosts`), an `ssh-config` snippet
+(`ssh ai-sandbox-mistral`), and a README.txt with per-OS instructions
+(Linux/macOS, Windows built-in OpenSSH, and a PuTTY `.ppk` conversion). It
+prints the `scp` command to fetch the tarball (on multi-homed hosts,
+override the printed address with `HOST_IP=<reachable-address>`), then:
 
 ```text
-mkdir -p ~/.ssh && chmod 700 ~/.ssh          # Linux/macOS
-cp ai-sandbox ai-sandbox.pub ~/.ssh/
+tar -xzf ai-sandbox-mistral-desktop.tar.gz   # Linux/macOS
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+cp ai-sandbox ai-sandbox.pub ai-sandbox-mistral.known_hosts ~/.ssh/
+chmod 600 ~/.ssh/ai-sandbox
 cat ssh-config >> ~/.ssh/config
 ssh ai-sandbox-mistral
 ```
 
-The keypair is shared by every agent, so exporting a second agent only
-adds its `Host ai-sandbox-<agent>` block.
+By default every agent shares one keypair, so exporting a second agent only
+adds its `Host ai-sandbox-<agent>` block and its `.known_hosts` file. With
+`SSH_KEY_SCOPE=per-agent` each bundle has a key of its own,
+`ai-sandbox-<agent>`.
 
 ### Fix the IP on your DHCP server (recommended)
 
 Each instance gets its address over DHCP, so the IP can change on every
 rebuild — but its **MAC is permanent**: retained on the host and pinned on
 every rebuild. Create one DHCP reservation per agent for its MAC, and the
-same IP comes back for every future rebuild; `ssh ai-sandbox-<agent>`
-then works without touching your ssh config again.
+same IP comes back for every future rebuild, so your ssh config stays right.
+What still changes is the sandbox's SSH host key (see the notes below).
 
 ```bash
 cat /root/.ai-sandbox/mistral/mac       # the retained MAC
@@ -885,15 +968,20 @@ universally-administered MAC, or set `CT_MAC` in the agent's config.env.
 
 Notes:
 
-- **The keypair is permanent**: one export unlocks every future rebuild.
-  Only the IP in `ssh-config` can go stale — re-run `export`, or use the
-  DHCP reservation above.
-- **Rebuilds mint fresh SSH host keys**, so the bundled `ssh-config`
-  sets `StrictHostKeyChecking no` for the sandbox Host only: it accepts
-  whatever answers at the sandbox's IP. The desktop scripts
-  (`ai-sandbox.ps1`, `vscode-connect.*`) pin each rebuild's real host key
-  instead, so prefer them where you can. With a hand-rolled config, expect
-  `REMOTE HOST IDENTIFICATION HAS CHANGED` after each rebuild; clear it with
+- **The keypair is permanent**: the exported key opens every future rebuild.
+- **The host key is pinned, and every rebuild mints a new one.** `export`
+  reads it from inside the container, and the bundled `ssh-config` accepts
+  no other (`StrictHostKeyChecking yes`). After a rebuild, ssh therefore
+  refuses with `Host key verification failed` until you run `export` again
+  and copy the new `ai-sandbox-<agent>.known_hosts` over the old one. If the
+  IP changed too, replace the old `Host ai-sandbox-<agent>` block in your ssh
+  config: ssh uses the first one it finds, so adding a second does nothing.
+- **The desktop scripts do all of that by themselves** (`ai-sandbox.ps1`,
+  `ai-sandbox-desktop.sh`, `vscode-connect.*`), so prefer them where you can.
+- If `export` cannot read the host key, it says so, and the `ssh-config`
+  trusts the key that ssh meets on the first connect (`accept-new`). With
+  that, or with a config you wrote yourself, expect `REMOTE HOST
+  IDENTIFICATION HAS CHANGED` after each rebuild; clear it with
   `ssh-keygen -R <ip>`.
 - `export` needs a running sandbox (it embeds the current IP) and the
   managed keypair; with an `SSH_PUBKEY` override, export your own key.
@@ -966,7 +1054,8 @@ What a run does:
   in your ssh config (other hosts and other agents' blocks are untouched),
   fetches the private key when it is missing or no longer matches the
   host's, waits for ssh, then opens
-  `code --folder-uri vscode-remote://ssh-remote+ai-sandbox-<agent>/root`.
+  `code --folder-uri vscode-remote://ssh-remote+ai-sandbox-<agent>/root`
+  (`/home/<user>` when the host sets `SANDBOX_USER`).
 
 Overrides: `AGENT` (instead of the first argument), `PVE_SCRIPT`,
 `PVE_KEY`, `SSH_ALIAS`. The account at `PVE_HOST` must be able to read
@@ -1094,10 +1183,14 @@ config.env; `AGENT_HARDEN=off` skips injection entirely:
 AGENT_MCP=on /root/ai-sandbox.sh up mistral
 ```
 
-Honest caveat: the agent runs as `root` inside the CT, so this is a
-**guardrail** against implicit connector use and auto-approved execution,
-not a tamper-proof boundary against a malicious root process. Layers 2
-and 3 enforce the hard boundary outside the CT.
+Honest caveat: by default the agent runs as `root` inside the CT, so this
+is a **guardrail** against implicit connector use and auto-approved
+execution, not a tamper-proof boundary against a malicious root process.
+With `SANDBOX_USER=agent` the agent can no longer change the files in
+`/etc`, but it is still a guardrail: the CT runs with `nesting=1`, so any
+user in it can open a namespace of its own (`unshare -Urm`) and mount
+something else over the policy there (see [SECURITY.md](SECURITY.md)).
+Layers 2 and 3 enforce the hard boundary outside the CT.
 
 ### 2. Host-enforced Proxmox LXC firewall (outside container control)
 
@@ -1139,9 +1232,8 @@ get port 53:
 echo 'EGRESS_DNS=192.168.3.1' >> /root/.ai-sandbox/config.env   # your resolver(s), comma-separated
 ```
 
-`up` and GUI Start warn when `strict` runs without `EGRESS_DNS`, and
-when a sandbox's resolver is missing from it, since its lookups would
-then be dropped.
+`up` and GUI Start warn when `EGRESS_DNS` is empty, and when a sandbox's
+resolver is missing from it, since its lookups would then be dropped.
 
 An `EGRESS_ALLOW` entry is an address or CIDR, which opens **every** port
 on it, or the same with a port, which opens just that one:
@@ -1158,12 +1250,29 @@ EGRESS_POLICY=strict EGRESS_ALLOW=192.168.3.10:3128 /root/ai-sandbox.sh up mistr
 ```
 
 **Datacenter firewall prerequisite:** Proxmox ignores per-CT `.fw` rules
-unless the Datacenter firewall is enabled. The script never enables it
-for you (that could lock you out of SSH or the web UI); `up` warns and
-`status` reports it. To enable it safely: make sure management access
-to ports `22` and `8006` is allowed, set **Datacenter > Firewall >
-Options > Firewall: Yes**, then confirm `status <agent>` shows
-`firewall: lan-block (enforced)`.
+unless its own firewall is on. So `up`, `bake` and a GUI Start stop with
+`refusing to start an unfiltered sandbox` unless all of these are true:
+
+- the **Datacenter** firewall is on (a new Proxmox install has it off);
+- the **node's** firewall has not been turned off (it is on by default);
+- `pve-firewall.service`, or the newer `proxmox-firewall.service`, runs.
+
+The script never turns a firewall on for you, since that could lock you out
+of SSH or the web UI. To turn it on safely:
+
+1. Keep an SSH session to the host open while you do this.
+2. Proxmox leaves SSH (`22`) and the web UI (`8006`) open to the host's own
+   network only. If you reach the host from another network (a VPN, say),
+   first add that network to an IP set named `management`
+   (**Datacenter > Firewall > IPSet**). If the host serves anything else (a
+   file share, say), first add a rule that allows it.
+3. Set **Datacenter > Firewall > Options > Firewall: Yes**.
+4. Run `up <agent>`, and confirm that `status <agent>` shows
+   `firewall: lan-block (enforced)`.
+
+`FIREWALL_REQUIRE_HOST=off` in `config.env` starts sandboxes anyway. `up`
+then only warns, and until the firewall is on a sandbox can reach your whole
+LAN.
 
 ### 3. Account-level connectors (manual, per provider)
 
@@ -1287,9 +1396,10 @@ PVE hookscript.)
   half-built CT and run `up` again.
 - `must run as root` or `permission denied` — `sudo -i` first.
 - `warning: DeepSeek rejected DEEPSEEK_API_KEY` — DeepSeek refuses the key
-  in that agent's `secrets.env`. Replace it with the command the warning
-  shows (`.\ai-sandbox.ps1 secret <agent> -Name DEEPSEEK_API_KEY` from the
-  desktop) and run `up` again. `...balance cannot pay for requests` means
+  in that agent's `secrets.env`. Replace it from the desktop
+  (`.\ai-sandbox.ps1 secret <agent> -Name DEEPSEEK_API_KEY`, or
+  `./ai-sandbox-desktop.sh secret <agent> --name DEEPSEEK_API_KEY`) and run
+  `up` again. `...balance cannot pay for requests` means
   the key is fine but the account needs topping up at platform.deepseek.com.
 - `another ai-sandbox operation is running on the <agent> sandbox` — a
   build or teardown of that agent is in progress; operations are serial
@@ -1359,8 +1469,10 @@ PVE hookscript.)
 - `Host key verification failed` when VS Code or `ssh ai-sandbox-<agent>`
   connects from the desktop — the sandbox was rebuilt (from the GUI, or on
   the host) since the desktop pinned its host key. Run
-  `.\ai-sandbox.ps1 connect <agent>` (or `ssh <agent>`, or
-  `vscode-connect`) to pin the new key.
+  `.\ai-sandbox.ps1 connect <agent>` or
+  `./ai-sandbox-desktop.sh connect <agent>` (or `ssh <agent>`, or
+  `vscode-connect`) to pin the new key. With an `export` bundle, run
+  `export` again and copy the new `ai-sandbox-<agent>.known_hosts`.
 - `'sshinfo' is not allowed over this key` from the desktop — the host's
   dispatcher is older than the desktop scripts. Run `git pull` in the
   host's clone. If the message stays, `/root/ai-sandbox-remote.sh` is a
@@ -1384,9 +1496,14 @@ PVE hookscript.)
   backups of the CT, and any rescue archive you protect in the GUI, are
   never pruned. Rescue archives made by an older copy of the script are not
   on its list: delete those yourself when you no longer need them.
-- `warning: Proxmox Datacenter firewall is disabled` — per-CT egress
-  rules are written but not enforced; see the
-  [prerequisite](#2-host-enforced-proxmox-lxc-firewall-outside-container-control).
+- `firewall: Proxmox Datacenter firewall is disabled ... refusing to start
+  an unfiltered sandbox` (or the same about the node firewall or
+  `pve-firewall.service`) — Proxmox would ignore the sandbox's firewall
+  rules. Turn its firewall on as described under the
+  [prerequisite](#2-host-enforced-proxmox-lxc-firewall-outside-container-control)
+  and run `up` again. With `FIREWALL_REQUIRE_HOST=off` this is only a
+  warning (`... per-CT egress rules ... are NOT enforced`), and the sandbox
+  can reach your LAN.
 - `warning: the <agent> sandbox has public IPv6 address(es)` — your
   network hands out public IPv6, which `lan-block`'s private ranges do
   not cover. Set `EGRESS_DENY` to your delegated prefix (see
@@ -1417,7 +1534,8 @@ Mistral-specific:
   `DEEPSEEK_API_KEY` in `/root/.ai-sandbox/mistral/secrets.env` (a build
   that found one prints `deepseek: Vibe lists deepseek-v4-pro and
   deepseek-flash under /model`). Set it with
-  `.\ai-sandbox.ps1 secret mistral -Name DEEPSEEK_API_KEY` and
+  `.\ai-sandbox.ps1 secret mistral -Name DEEPSEEK_API_KEY` or
+  `./ai-sandbox-desktop.sh secret mistral --name DEEPSEEK_API_KEY`, and
   `up mistral` again.
 
 ## Tests
@@ -1549,8 +1667,11 @@ model. Key points and explicit caveats:
   and the agent runs as container root (meaning it could edit `/etc/*` Layer-1
   policies inside its own CT). Set `SANDBOX_USER=agent` to isolate sessions
   under an unprivileged user (`PermitRootLogin no`, no passwordless `sudo`),
-  keeping `/etc/*` policies (`444 root:root`) and `geminiproxy`'s
-  `_geminiproxy`-owned `upstream.env` (`600`) tamper-resistant.
+  which can neither change the `/etc/*` policies (`444 root:root`) nor read
+  `geminiproxy`'s `_geminiproxy`-owned `upstream.env` (`600`). Because of
+  nesting, it can still hide a policy from a CLI that it starts itself
+  (`unshare -Urm`, see [SECURITY.md](SECURITY.md)), so Layer 1 stays a
+  guardrail; the container and the host firewall are the boundary.
 - **Sandbox SSH key scope (`SSH_KEY_SCOPE`):** default `SSH_KEY_SCOPE=shared`
   uses one keypair across all sandboxes. Set `SSH_KEY_SCOPE=per-agent` to keep
   separate keypairs per agent (`STATE_DIR/<agent>/ssh/ai-sandbox` on the host,
